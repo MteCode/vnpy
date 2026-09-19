@@ -57,6 +57,9 @@ from factor_signal import calculate_composite_signal                # noqa: E402
 # 因子最长回看窗口为120个交易日，额外多加载一段历史数据用于预热
 EXTENDED_DAYS: int = 250
 
+# 全市场股票池的存储键名，需要与下载脚本保持一致
+MARKET_UNIVERSE_KEY: str = "ASHARE"
+
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数"""
@@ -89,6 +92,8 @@ def parse_args() -> argparse.Namespace:
     # 运行控制
     parser.add_argument("--workers", type=int, default=4, help="因子计算的并行进程数")
     parser.add_argument("--no-chart", action="store_true", help="不弹出图表窗口")
+    parser.add_argument("--save-dataset", action="store_true", help="保存因子数据集，全市场规模下会产生数GB文件")
+    parser.add_argument("--use-saved-signal", action="store_true", help="跳过因子计算，直接读取上次保存的信号")
 
     return parser.parse_args()
 
@@ -142,7 +147,18 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace) -> tuple[AlphaDataset
     dataset.add_processor("learn", partial(process_cs_norm, names=["label"], method="zscore"))
 
     # 计算因子（只保留股票在指数成分股中的时间段）
-    filters: dict = lab.load_component_filters(universe, start, end)
+    #
+    # 全市场股票池跳过这一步，有两个原因：
+    # 1. 正确性：全市场的"成分"本来就是按每只股票K线的实际起止日期按月生成的，
+    #    再按月份边界去截断反而会把上市当月和最后一个月的数据切掉；
+    # 2. 性能：prepare_data的筛选是逐股票全表扫描，沪深300是564次扫描110万行，
+    #    全市场变成5000多次扫描900万行，慢两个数量级。
+    filters: dict | None = None
+
+    if universe != MARKET_UNIVERSE_KEY:
+        filters = lab.load_component_filters(universe, start, end)
+    else:
+        logger.info("全市场股票池，跳过成分股时间段筛选")
 
     dataset.prepare_data(filters, max_workers=args.workers)
     dataset.process_data()
@@ -244,16 +260,39 @@ def main() -> None:
 
     lab: AlphaLab = AlphaLab(args.lab)
 
-    # 因子计算
-    dataset, component_symbols = build_dataset(lab, args)
-
-    # 信号合成
-    signal: pl.DataFrame = build_signal(dataset, args)
-    logger.info(f"信号数据共{signal.height}行")
-
     name: str = f"ashare_multi_factor_{args.signal}"
-    lab.save_signal(name, signal)
-    lab.save_dataset(name, dataset)
+
+    # 直接复用上次保存的信号，用于快速迭代策略参数
+    # 全市场的因子计算要接近一小时，只为调一下top_k就重算一遍不划算
+    if args.use_saved_signal:
+        universe: str = args.universe or args.index
+
+        loaded: pl.DataFrame | None = lab.load_signal(name)
+        if loaded is None:
+            raise RuntimeError(f"找不到已保存的信号{name}，请先不加--use-saved-signal运行一次")
+
+        signal: pl.DataFrame = loaded
+        component_symbols: list[str] = lab.load_component_symbols(universe, args.train[0], args.test[1])
+
+        logger.info(f"复用已保存的信号，共{signal.height}行")
+    else:
+        # 因子计算
+        dataset, component_symbols = build_dataset(lab, args)
+
+        # 信号合成
+        signal = build_signal(dataset, args)
+        logger.info(f"信号数据共{signal.height}行")
+
+        lab.save_signal(name, signal)
+
+        # 因子数据集默认不保存：它包含4份完整的特征矩阵，
+        # 全市场规模下pickle会超过7GB并直接把序列化撑爆，
+        # 而且保存失败不应该让已经算完的回测前功尽弃
+        if args.save_dataset:
+            try:
+                lab.save_dataset(name, dataset)
+            except Exception as ex:                             # noqa: BLE001
+                logger.warning(f"保存因子数据集失败（不影响回测）：{type(ex).__name__} {ex}")
 
     # 策略回测
     engine: BacktestingEngine = run_backtesting(lab, signal, component_symbols, args)

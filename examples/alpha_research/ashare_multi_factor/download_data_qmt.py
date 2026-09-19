@@ -106,8 +106,19 @@ def to_xt_symbol(vt_symbol: str) -> str:
     return f"{vt_symbol.split('.')[0]}.{to_market_suffix(vt_symbol)}"
 
 
-def load_market_data(xt_symbols: list[str], start: str, end: str, dividend_type: str) -> dict[str, pd.DataFrame]:
-    """读取本地行情数据"""
+def load_market_data(
+    xt_symbols: list[str],
+    start: str,
+    end: str,
+    *,
+    dividend_type: str
+) -> dict[str, pd.DataFrame]:
+    """
+    读取本地行情数据
+
+    dividend_type 强制用关键字传入：写错复权方式不会报错，只会让因子静默失效，
+    位置参数太容易看漏（标定必须用none，因子计算必须用back）。
+    """
     return xtdata.get_market_data_ex(
         field_list=BAR_FIELDS,
         stock_list=xt_symbols,
@@ -128,7 +139,7 @@ def calibrate(xt_symbol: str, start: str, end: str) -> tuple[int, int]:
     """
     xtdata.download_history_data(xt_symbol, period="1d", start_time=start, end_time=end)
 
-    data: dict[str, pd.DataFrame] = load_market_data([xt_symbol], start, end, "none")
+    data: dict[str, pd.DataFrame] = load_market_data([xt_symbol], start, end, dividend_type="none")
     df: pd.DataFrame | None = data.get(xt_symbol)
 
     if df is None or df.empty:
@@ -262,7 +273,7 @@ def main() -> None:
         batch_vt: list[str] = vt_symbols[i:i + BATCH_SIZE]
         batch_xt: list[str] = xt_symbols[i:i + BATCH_SIZE]
 
-        data: dict[str, pd.DataFrame] = load_market_data(batch_xt, start, end, "back")
+        data: dict[str, pd.DataFrame] = load_market_data(batch_xt, start, end, dividend_type="back")
 
         for vt_symbol, xt_symbol in zip(batch_vt, batch_xt, strict=True):
             df: pd.DataFrame | None = data.get(xt_symbol)
@@ -283,7 +294,7 @@ def main() -> None:
             lab.save_bar_data(bars)
 
     # 5. 基准指数日线（指数不需要复权）
-    index_data: dict[str, pd.DataFrame] = load_market_data([xt_index], start, end, "none")
+    index_data: dict[str, pd.DataFrame] = load_market_data([xt_index], start, end, dividend_type="none")
     index_df: pd.DataFrame | None = index_data.get(xt_index)
 
     if index_df is not None and not index_df.empty:

@@ -13,6 +13,8 @@
     miniQMT      100.29          6.79        手 / 元
 """
 
+import math
+
 from vnpy.trader.constant import Exchange
 from vnpy.trader.object import BarData
 
@@ -112,10 +114,17 @@ def calibrate_units(
     ratios.sort()
     ratio: float = ratios[len(ratios) // 2]
 
-    # 在候选组合中取比值最接近的一个（用相对偏差比较，跨越多个数量级时更稳健）
+    if ratio <= 0:
+        logger.warning("标定样本的比值非正，退回使用数据源声明的单位")
+        return expected or (1, 1)
+
+    # 在候选组合中取比值最接近的一个。
+    # 必须用对数距离：候选值之间是成倍数关系（0.001 / 0.1 / 1 / 100），
+    # 相对偏差 |ratio / cand - 1| 不对称（候选值偏大时上界只有1，偏小时无上界），
+    # 会系统性地偏向大候选，把错误输入蒙对成正确答案，掩盖问题。
     best: tuple[int, int] = min(
         UNIT_CANDIDATES,
-        key=lambda vt: abs(ratio / (vt[0] / vt[1]) - 1)
+        key=lambda vt: abs(math.log(ratio) - math.log(vt[0] / vt[1]))
     )
 
     deviation: float = abs(ratio / (best[0] / best[1]) - 1)

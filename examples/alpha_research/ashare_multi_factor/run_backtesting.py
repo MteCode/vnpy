@@ -107,6 +107,7 @@ def parse_args() -> argparse.Namespace:
     # 运行控制
     parser.add_argument("--workers", type=int, default=4, help="因子计算的并行进程数")
     parser.add_argument("--no-chart", action="store_true", help="不弹出图表窗口")
+    parser.add_argument("--export-charts", default="", help="把回测图表导出为HTML文件的目录，后台运行时用这个代替弹窗")
     parser.add_argument("--save-dataset", action="store_true", help="保存因子数据集，全市场规模下会产生数GB文件")
     parser.add_argument("--use-saved-signal", action="store_true", help="跳过因子计算，直接读取上次保存的信号")
 
@@ -234,6 +235,47 @@ def build_signal(dataset: AlphaDataset, args: argparse.Namespace) -> pl.DataFram
     return test_df.select(["datetime", "vt_symbol", "signal"])
 
 
+def export_charts(engine: BacktestingEngine, output_dir: str, benchmark_symbol: str) -> list[Path]:
+    """
+    把回测图表导出为HTML文件
+
+    vnpy.alpha没有图形界面，引擎的show_chart / show_performance直接调用
+    plotly的fig.show()弹浏览器，后台运行或远程执行时用不了。
+    这里临时替换Figure.show，把图表落盘成可交互的HTML。
+    """
+    import plotly.graph_objects as go       # type: ignore
+
+    path: Path = Path(output_dir)
+    path.mkdir(parents=True, exist_ok=True)
+
+    names: list[str] = ["backtesting_result", "performance_analysis"]
+    saved: list[Path] = []
+
+    original = go.Figure.show
+
+    def capture(fig, *args, **kwargs) -> None:
+        """把本应弹窗的图表写入文件"""
+        index: int = len(saved)
+        name: str = names[index] if index < len(names) else f"chart_{index + 1}"
+
+        file_path: Path = path.joinpath(f"{name}.html")
+        fig.write_html(str(file_path))
+        saved.append(file_path)
+
+    go.Figure.show = capture        # type: ignore[method-assign]
+
+    try:
+        engine.show_chart()
+        engine.show_performance(benchmark_symbol=benchmark_symbol)
+    finally:
+        go.Figure.show = original   # type: ignore[method-assign]
+
+    for file_path in saved:
+        logger.info(f"图表已导出：{file_path}")
+
+    return saved
+
+
 def run_backtesting(
     lab: AlphaLab,
     signal: pl.DataFrame,
@@ -340,7 +382,9 @@ def main() -> None:
     engine: BacktestingEngine = run_backtesting(lab, signal, component_symbols, args)
 
     # 绩效图表
-    if not args.no_chart:
+    if args.export_charts:
+        export_charts(engine, args.export_charts, args.index)
+    elif not args.no_chart:
         engine.show_chart()
         engine.show_performance(benchmark_symbol=args.index)
 

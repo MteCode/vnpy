@@ -159,3 +159,85 @@ def test_calibrate_falls_back_when_no_sample() -> None:
     """没有可用样本时退回数据源声明的单位，而不是崩溃"""
     result = calibrate_units([], [], [], expected=(100, 1))
     assert result == (100, 1)
+
+
+# ----------------------------------------------------------------------
+# 板块识别
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(("vt_symbol", "expected"), [
+    ("600000.SSE", "沪市主板"),
+    ("601398.SSE", "沪市主板"),
+    ("603288.SSE", "沪市主板"),
+    ("688981.SSE", "科创板"),
+    ("689009.SSE", "科创板"),
+    ("000001.SZSE", "深市主板"),
+    ("002415.SZSE", "深市主板"),
+    ("300750.SZSE", "创业板"),
+    ("301236.SZSE", "创业板"),
+    ("830799.BSE", "北交所"),
+    ("920008.BSE", "北交所"),      # 北交所新代码以920开头，前缀匹配会漏
+])
+def test_get_board(vt_symbol: str, expected: str) -> None:
+    """板块识别要覆盖北交所的新老代码"""
+    from download_common import get_board
+
+    assert get_board(vt_symbol).value == expected
+
+
+def test_filter_boards_excludes_star_and_bse() -> None:
+    """10万本金开不了科创板和北交所权限，必须能从股票池剔除"""
+    from download_common import Board, filter_boards
+
+    symbols = ["600000.SSE", "688981.SSE", "300750.SZSE", "830799.BSE", "000001.SZSE"]
+    kept = filter_boards(symbols, {Board.STAR, Board.BSE})
+
+    assert kept == ["600000.SSE", "300750.SZSE", "000001.SZSE"]
+
+
+def test_filter_boards_empty_exclude_keeps_all() -> None:
+    """不排除任何板块时原样返回"""
+    from download_common import filter_boards
+
+    symbols = ["600000.SSE", "688981.SSE"]
+    assert filter_boards(symbols, set()) == symbols
+
+
+def test_parse_boards() -> None:
+    """命令行简称解析"""
+    from download_common import Board, parse_boards
+
+    assert parse_boards("star,bse") == {Board.STAR, Board.BSE}
+    assert parse_boards(" STAR , chinext ") == {Board.STAR, Board.CHINEXT}
+    assert parse_boards("") == set()
+
+
+def test_parse_boards_rejects_unknown() -> None:
+    """无法识别的板块名要报错，而不是静默忽略"""
+    from download_common import parse_boards
+
+    with pytest.raises(ValueError, match="无法识别的板块"):
+        parse_boards("star,创业板")
+
+
+def test_board_limit_pct_matches_exchange_rules() -> None:
+    """涨跌幅上限：主板10%、创业板科创板20%、北交所30%"""
+    from download_common import BOARD_LIMIT_PCT, Board
+
+    assert BOARD_LIMIT_PCT[Board.SSE_MAIN] < 0.10
+    assert BOARD_LIMIT_PCT[Board.SZSE_MAIN] < 0.10
+    assert 0.10 < BOARD_LIMIT_PCT[Board.CHINEXT] < 0.20
+    assert 0.10 < BOARD_LIMIT_PCT[Board.STAR] < 0.20
+    assert 0.20 < BOARD_LIMIT_PCT[Board.BSE] < 0.30
+
+
+def test_strategy_uses_shared_board_logic() -> None:
+    """策略的涨跌停判断必须复用同一套板块识别，避免两处规则不一致"""
+    pytest.importorskip("polars")
+
+    from ashare_strategy import AShareMultiFactorStrategy
+    from download_common import BOARD_LIMIT_PCT, get_board
+
+    for vt_symbol in ["600000.SSE", "688981.SSE", "300750.SZSE", "830799.BSE"]:
+        expected = BOARD_LIMIT_PCT[get_board(vt_symbol)]
+        actual = AShareMultiFactorStrategy.get_limit_pct(None, vt_symbol)
+        assert actual == expected, f"{vt_symbol} 涨跌幅上限不一致"

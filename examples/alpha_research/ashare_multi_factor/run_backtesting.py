@@ -50,6 +50,7 @@ from vnpy.alpha.strategy import BacktestingEngine
 sys.path.insert(0, str(Path(__file__).parent))
 
 from ashare_dataset import AShareMultiFactor, FACTOR_DIRECTIONS     # noqa: E402
+from download_common import Board, filter_boards, parse_boards       # noqa: E402
 from ashare_strategy import AShareMultiFactorStrategy               # noqa: E402
 from factor_signal import calculate_composite_signal                # noqa: E402
 
@@ -70,6 +71,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index", default="000300.SSE", help="基准指数代码，用于计算超额收益")
     parser.add_argument("--universe", default="", help="股票池在研究实验室中的键名，默认与--index相同；全市场用ASHARE")
     parser.add_argument("--generate-demo", action="store_true", help="生成模拟数据自测，不能用于评估策略表现")
+    parser.add_argument(
+        "--exclude-boards",
+        default="star,bse",
+        help="排除的板块，逗号分隔，可选 sse/szse/chinext/star/bse。"
+             "默认排除科创板和北交所：两者开户都要求50万资产+2年交易经验，小资金开不了权限。"
+             "传空字符串表示不排除"
+    )
 
     # 数据区间
     parser.add_argument("--train", nargs=2, default=["2018-01-01", "2022-12-31"], metavar=("START", "END"))
@@ -116,6 +124,21 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace) -> tuple[AlphaDataset
     component_symbols: list[str] = lab.load_component_symbols(universe, start, end)
     if not component_symbols:
         raise RuntimeError(f"股票池为空，请检查{args.lab}中是否有{universe}的成分股数据")
+
+    # 剔除不可交易的板块。这一步要放在因子计算之前：
+    # 横截面排序应当只在真正可交易的股票之间进行，
+    # 否则排名会被买不了的股票稀释
+    exclude: set[Board] = parse_boards(args.exclude_boards)
+
+    if exclude:
+        before: int = len(component_symbols)
+        component_symbols = filter_boards(component_symbols, exclude)
+
+        names: str = "、".join(b.value for b in exclude)
+        logger.info(f"排除{names}，股票池 {before} -> {len(component_symbols)} 只")
+
+    if not component_symbols:
+        raise RuntimeError("排除板块后股票池为空")
 
     logger.info(f"股票池共{len(component_symbols)}只股票")
 

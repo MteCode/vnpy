@@ -31,6 +31,8 @@ from vnpy.trader.utility import floor_to
 
 from vnpy.alpha import AlphaStrategy
 
+from download_common import BOARD_LIMIT_PCT, get_board
+
 from risk_manager import RiskManager
 
 
@@ -322,19 +324,13 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # A股交易规则检查
     # ------------------------------------------------------------------
     def get_limit_pct(self, vt_symbol: str) -> float:
-        """获取股票的涨跌幅限制比例"""
-        symbol: str = vt_symbol.split(".")[0]
+        """
+        获取股票的涨跌幅限制比例
 
-        # 创业板（300/301）与科创板（688/689）为20%
-        if symbol.startswith(("300", "301", "688", "689")):
-            return 0.195
-
-        # 北交所（43/83/87/92开头）为30%
-        if symbol.startswith(("43", "83", "87", "92")):
-            return 0.295
-
-        # 主板为10%（ST股票为5%，仅凭行情数据无法识别，此处不做区分）
-        return 0.098
+        主板10%、创业板与科创板20%、北交所30%。
+        ST股票为5%，仅凭行情数据无法识别，此处不做区分。
+        """
+        return BOARD_LIMIT_PCT[get_board(vt_symbol)]
 
     def is_suspended(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
         """判断是否停牌（当日没有K线推送或成交量为零）"""

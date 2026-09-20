@@ -14,6 +14,7 @@
 """
 
 import math
+from enum import Enum
 
 from vnpy.trader.constant import Exchange
 from vnpy.trader.object import BarData
@@ -39,6 +40,93 @@ UNIT_CANDIDATES: dict[tuple[int, int], str] = {
     (1, 1000): "成交量=股，成交额=千元",
     (100, 1000): "成交量=手，成交额=千元",
 }
+
+
+class Board(Enum):
+    """A股板块"""
+
+    SSE_MAIN = "沪市主板"
+    SZSE_MAIN = "深市主板"
+    CHINEXT = "创业板"
+    STAR = "科创板"
+    BSE = "北交所"
+
+
+# 各板块的涨跌幅限制。这里用略小于真实值的阈值判断是否涨跌停，
+# 留出取整和浮点误差的余量。ST股票为5%，仅凭行情数据无法识别。
+BOARD_LIMIT_PCT: dict[Board, float] = {
+    Board.SSE_MAIN: 0.098,
+    Board.SZSE_MAIN: 0.098,
+    Board.CHINEXT: 0.195,
+    Board.STAR: 0.195,
+    Board.BSE: 0.295,
+}
+
+# 各板块的开户资金门槛。10万本金开不了科创板和北交所权限，
+# 回测里买了也是幻觉，因此小资金应当把这两个板块排除出股票池。
+BOARD_CAPITAL_THRESHOLD: dict[Board, int] = {
+    Board.SSE_MAIN: 0,
+    Board.SZSE_MAIN: 0,
+    Board.CHINEXT: 100_000,
+    Board.STAR: 500_000,
+    Board.BSE: 500_000,
+}
+
+# 命令行使用的板块简称
+BOARD_ALIASES: dict[str, Board] = {
+    "sse": Board.SSE_MAIN,
+    "szse": Board.SZSE_MAIN,
+    "chinext": Board.CHINEXT,
+    "star": Board.STAR,
+    "bse": Board.BSE,
+}
+
+
+def get_board(vt_symbol: str) -> Board:
+    """
+    判断股票所属板块
+
+    用交易所后缀而不是代码前缀来识别北交所：北交所的新代码以920开头，
+    只按43/83/87/92做前缀匹配会漏掉一部分。
+    """
+    symbol, exchange_str = vt_symbol.split(".")
+
+    if exchange_str == Exchange.BSE.value:
+        return Board.BSE
+
+    if exchange_str == Exchange.SSE.value:
+        return Board.STAR if symbol.startswith(("688", "689")) else Board.SSE_MAIN
+
+    return Board.CHINEXT if symbol.startswith(("300", "301")) else Board.SZSE_MAIN
+
+
+def filter_boards(vt_symbols: list[str], exclude: set[Board]) -> list[str]:
+    """剔除指定板块的股票"""
+    if not exclude:
+        return vt_symbols
+
+    return [s for s in vt_symbols if get_board(s) not in exclude]
+
+
+def parse_boards(text: str) -> set[Board]:
+    """把命令行的板块简称解析成板块集合"""
+    if not text:
+        return set()
+
+    boards: set[Board] = set()
+
+    for name in text.split(","):
+        name = name.strip().lower()
+        if not name:
+            continue
+
+        board: Board | None = BOARD_ALIASES.get(name)
+        if board is None:
+            raise ValueError(f"无法识别的板块：{name}，可选：{', '.join(BOARD_ALIASES)}")
+
+        boards.add(board)
+
+    return boards
 
 
 def to_vt_symbol(code: str) -> str:

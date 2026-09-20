@@ -1,5 +1,5 @@
 """
-A股多因子选股策略
+A股多因子选股策略（含风控）
 
 在vnpy.alpha的AlphaStrategy模板之上实现，针对A股市场的交易规则做了完整适配：
 
@@ -8,9 +8,14 @@ A股多因子选股策略
 * 涨跌停限制    ：涨停不买、跌停不卖，并按主板/创业板科创板/北交所区分涨跌幅上限
 * 停牌处理      ：当日无K线推送的股票不参与交易
 * 最小交易单位  ：买入数量向下取整到100股（一手）
-* 流动性过滤    ：成交额低于阈值的股票不买入，避免回测中出现无法成交的冲击成本
-* 单票权重上限  ：控制个股集中度
-* 组合止损      ：个股浮亏超过阈值时强制卖出（可选）
+* 最低佣金      ：每笔委托金额不低于min_order_value，否则5元最低佣金会把
+                  实际费率推高到名义费率的数倍（详见该参数说明）
+* 买得起        ：一手金额超过单票预算的高价股直接跳过，小资金尤其重要
+* 流动性过滤    ：成交额低于阈值的股票不买入
+
+风控由risk_manager.RiskManager提供，分两层：
+    个股层：浮亏超过stop_loss立即卖出，不等调仓日
+    组合层：回撤超过reduce_drawdown降仓，超过max_drawdown清仓并进入冷静期
 
 调仓逻辑采用"缓冲区 + 分批淘汰"的方式（top_k / n_drop），
 相比每期全部重构组合可以显著降低换手率和交易成本。
@@ -26,25 +31,36 @@ from vnpy.trader.utility import floor_to
 
 from vnpy.alpha import AlphaStrategy
 
+from risk_manager import RiskManager
+
 
 class AShareMultiFactorStrategy(AlphaStrategy):
     """A股多因子选股策略（纯多头）"""
 
     # ---------------- 组合构建参数 ----------------
-    top_k: int = 30                     # 目标持仓股票数量
-    n_drop: int = 3                     # 每个调仓日最多淘汰的股票数量
+    top_k: int = 10                     # 目标持仓股票数量
+    n_drop: int = 2                     # 每个调仓日最多淘汰的股票数量
     buffer_ratio: float = 1.5           # 缓冲区倍数，排名在top_k * buffer_ratio内的持仓不主动卖出
     rebalance_days: int = 5             # 调仓周期（交易日）
     min_days: int = 5                   # 最短持有天数（含T+1约束）
-    max_weight: float = 0.10            # 单只股票的最大权重
+    max_weight: float = 0.15            # 单只股票的最大权重
     cash_ratio: float = 0.95            # 资金使用率
 
     # ---------------- A股交易规则参数 ----------------
     min_volume: int = 100               # 最小交易单位（一手100股）
     min_turnover: float = 5_000_000     # 买入所需的最小日成交额（流动性过滤）
 
-    # ---------------- 风险控制参数 ----------------
-    stop_loss: float = 0.0              # 个股止损线，如-0.15表示浮亏15%卖出，0表示关闭
+    # 单笔委托的最小金额。券商普遍有5元最低佣金，万五费率下5元对应1万元委托，
+    # 低于这个金额实际费率就会高于万五：3000元的单子收5元，等于千分之1.7，
+    # 是名义费率的3.3倍。小资金必须靠减少持仓数来保证每笔足够大。
+    min_order_value: float = 10_000
+
+    # ---------------- 风控参数 ----------------
+    stop_loss: float = -0.15            # 个股止损线
+    max_drawdown: float = -0.15         # 组合最大回撤线，触发后清仓
+    reduce_drawdown: float = -0.10      # 组合减仓线
+    reduce_scale: float = 0.5           # 触发减仓线后的仓位比例
+    cooldown_days: int = 10             # 清仓后暂停开仓的交易日数
 
     # ---------------- 交易成本参数 ----------------
     open_rate: float = 0.0005           # 买入费率（佣金）
@@ -57,6 +73,18 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         self.entry_prices: dict[str, float] = {}            # 个股持仓成本
         self.pre_closes: dict[str, float] = {}              # 个股上一交易日收盘价
         self.bar_count: int = 0                             # 已回放的K线数量
+
+        # 待清仓的股票。跌停或停牌时卖不掉，必须跨日保留这个意图，
+        # 否则每根K线重新同步目标仓位时止损指令就被抹掉了。
+        self.exit_symbols: set[str] = set()
+
+        self.risk: RiskManager = RiskManager(
+            stop_loss=self.stop_loss,
+            max_drawdown=self.max_drawdown,
+            reduce_drawdown=self.reduce_drawdown,
+            reduce_scale=self.reduce_scale,
+            cooldown_days=self.cooldown_days
+        )
 
         self.write_log("A股多因子策略初始化完成")
 
@@ -80,6 +108,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if not self.get_pos(trade.vt_symbol):
                 self.holding_days.pop(trade.vt_symbol, None)
                 self.entry_prices.pop(trade.vt_symbol, None)
+                self.exit_symbols.discard(trade.vt_symbol)
 
     def on_bars(self, bars: dict[str, BarData]) -> None:
         """K线切片回调"""
@@ -88,7 +117,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if pos:
                 self.holding_days[vt_symbol] += 1
 
-        # 获取当日模型信号
+        # 更新组合净值与风控档位
+        self.risk.update(self.get_portfolio_value())
+
         signal: pl.DataFrame = self.get_signal()
 
         if not signal.is_empty():
@@ -97,22 +128,76 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             # 默认将目标仓位同步为当前持仓，避免历史目标残留导致重复下单
             self.sync_targets()
 
-            # 到达调仓周期时执行组合再平衡
-            if self.bar_count % self.rebalance_days == 0:
-                self.rebalance(bars, signal)
+            if self.risk.should_liquidate():
+                # 组合回撤触发清仓，本日不做任何调仓
+                self.liquidate_all()
+            else:
+                if self.bar_count % self.rebalance_days == 0:
+                    self.rebalance(bars, signal)
 
-            # 每日执行风险控制（放在调仓之后，确保止损指令优先级最高）
-            self.check_risk(bars)
+                # 个股止损每日检查，优先级高于调仓
+                self.check_stop_loss(bars)
 
             self.bar_count += 1
 
-            # 执行交易
+            # 未成交的清仓意图在这里统一落实到目标仓位
+            self.apply_exits(bars)
+
             self.execute_trading(bars, price_add=self.price_add)
 
         # 记录当日收盘价，用于下一交易日的涨跌停判断
         for vt_symbol, bar in bars.items():
             if bar.close_price:
                 self.pre_closes[vt_symbol] = bar.close_price
+
+    # ------------------------------------------------------------------
+    # 风控
+    # ------------------------------------------------------------------
+    def check_stop_loss(self, bars: dict[str, BarData]) -> None:
+        """个股止损检查"""
+        for vt_symbol in self.get_pos_symbols():
+            if vt_symbol in self.exit_symbols:
+                continue
+
+            bar: BarData | None = bars.get(vt_symbol)
+            if not bar or not bar.close_price:
+                continue
+
+            entry_price: float = self.entry_prices.get(vt_symbol, 0)
+
+            if not self.risk.check_stop_loss(bar.close_price, entry_price):
+                continue
+
+            self.exit_symbols.add(vt_symbol)
+            self.write_log(
+                f"{vt_symbol}触发止损，成本{entry_price:.2f} "
+                f"现价{bar.close_price:.2f} 浮亏{bar.close_price / entry_price - 1:.2%}"
+            )
+
+    def liquidate_all(self) -> None:
+        """组合回撤触发，清空全部持仓"""
+        pos_symbols: list[str] = self.get_pos_symbols()
+
+        if pos_symbols and not self.exit_symbols.issuperset(pos_symbols):
+            self.write_log(f"组合风控触发清仓：{self.risk.describe()}")
+
+        self.exit_symbols.update(pos_symbols)
+
+    def apply_exits(self, bars: dict[str, BarData]) -> None:
+        """把待清仓意图落实到目标仓位"""
+        for vt_symbol in list(self.exit_symbols):
+            if not self.get_pos(vt_symbol):
+                self.exit_symbols.discard(vt_symbol)
+                continue
+
+            # T+1：当日买入不可卖出。跌停和停牌卖不掉，保留意图次日继续尝试
+            if self.holding_days[vt_symbol] < 1:
+                continue
+
+            if self.is_suspended(vt_symbol, bars) or self.is_limit_down(vt_symbol, bars):
+                continue
+
+            self.set_target(vt_symbol, 0)
 
     # ------------------------------------------------------------------
     # 组合再平衡
@@ -126,7 +211,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # ---------- 1. 生成卖出清单 ----------
         sell_symbols: set[str] = set()
 
-        # 1.1 已经不在股票池（如调出指数成分股）的持仓，优先卖出
+        # 1.1 已经不在股票池（如调出指数成分股、退市）的持仓，优先卖出
         for vt_symbol in pos_symbols:
             if vt_symbol not in signal_ranks:
                 sell_symbols.add(vt_symbol)
@@ -138,7 +223,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             vt_symbol for vt_symbol in pos_symbols
             if vt_symbol in signal_ranks and signal_ranks[vt_symbol] >= buffer_size
         ]
-        outside.sort(key=lambda s: signal_ranks[s], reverse=True)   # 排名最差的优先淘汰
+        outside.sort(key=lambda s: signal_ranks[s], reverse=True)
 
         for vt_symbol in outside[:self.n_drop]:
             sell_symbols.add(vt_symbol)
@@ -146,30 +231,31 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # 1.3 过滤掉当日不可卖出的股票（停牌、跌停、未满最短持有期）
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s, bars)}
 
-        # ---------- 2. 生成买入清单 ----------
+        # ---------- 2. 计算目标市值 ----------
+        portfolio_value: float = self.get_portfolio_value()
+        scale: float = self.risk.get_position_scale()
+
+        target_value: float = portfolio_value * self.cash_ratio * scale / max(self.top_k, 1)
+        target_value = min(target_value, portfolio_value * self.max_weight)
+
+        # ---------- 3. 生成买入清单 ----------
         hold_count: int = len(pos_symbols) - len(sell_symbols)
         buy_quantity: int = self.top_k - hold_count
 
         buy_symbols: list[str] = []
 
-        if buy_quantity > 0:
+        if buy_quantity > 0 and self.risk.can_open():
             for vt_symbol in signal_symbols:
                 if len(buy_symbols) >= buy_quantity:
                     break
 
-                if self.get_pos(vt_symbol):         # 跳过已经持有的股票
+                if self.get_pos(vt_symbol):
                     continue
 
-                if not self.is_buyable(vt_symbol, bars):
+                if not self.is_buyable(vt_symbol, bars, target_value):
                     continue
 
                 buy_symbols.append(vt_symbol)
-
-        # ---------- 3. 计算目标市值 ----------
-        portfolio_value: float = self.get_portfolio_value()
-
-        target_value: float = portfolio_value * self.cash_ratio / max(self.top_k, 1)
-        target_value = min(target_value, portfolio_value * self.max_weight)
 
         # ---------- 4. 执行卖出 ----------
         available: float = self.get_cash_available()
@@ -181,24 +267,26 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             self.set_target(vt_symbol, 0)
 
             # 估算卖出后可用的现金（回测引擎在下一个交易日开盘才实际成交）
-            turnover: float = bar.close_price * volume
-            available += turnover * (1 - self.close_rate)
+            available += bar.close_price * volume * (1 - self.close_rate)
 
         # ---------- 5. 执行买入 ----------
         for vt_symbol in buy_symbols:
             price: float = bars[vt_symbol].close_price
 
-            # 按剩余可用资金约束单笔买入金额
             budget: float = min(target_value, available)
 
             volume = floor_to(budget / price, self.min_volume)
             if volume < self.min_volume:
                 continue
 
+            # 再次确认委托金额达标：可用资金不足时宁可少买一只，
+            # 也不要下一笔被最低佣金啃掉的小单
+            if price * volume < self.min_order_value:
+                continue
+
             self.set_target(vt_symbol, volume)
 
-            cost: float = price * volume * (1 + self.open_rate)
-            available -= cost
+            available -= price * volume * (1 + self.open_rate)
 
         # ---------- 6. 控制单票权重上限 ----------
         self.reduce_overweight(bars, portfolio_value)
@@ -209,7 +297,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
         for vt_symbol in self.get_pos_symbols():
             target: float = self.get_target(vt_symbol)
-            if not target:              # 已经在卖出清单中
+            if not target:
                 continue
 
             bar: BarData | None = bars.get(vt_symbol)
@@ -223,38 +311,12 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 continue
 
             new_target: float = floor_to(max_value / bar.close_price, self.min_volume)
+
+            # 减仓后剩余持仓太小就整笔卖掉，避免留下收不回成本的碎股
+            if new_target * bar.close_price < self.min_order_value:
+                new_target = 0
+
             self.set_target(vt_symbol, new_target)
-
-    # ------------------------------------------------------------------
-    # 风险控制
-    # ------------------------------------------------------------------
-    def check_risk(self, bars: dict[str, BarData]) -> None:
-        """每日风险检查：个股止损"""
-        if not self.stop_loss:
-            return
-
-        for vt_symbol in self.get_pos_symbols():
-            bar: BarData | None = bars.get(vt_symbol)
-            if not bar or not bar.close_price:
-                continue
-
-            entry_price: float = self.entry_prices.get(vt_symbol, 0)
-            if not entry_price:
-                continue
-
-            pnl_rate: float = bar.close_price / entry_price - 1
-            if pnl_rate > self.stop_loss:
-                continue
-
-            # 止损同样受跌停和停牌限制，但不受最短持有期限制（T+1除外）
-            if self.is_suspended(vt_symbol, bars) or self.is_limit_down(vt_symbol, bars):
-                continue
-
-            if self.holding_days[vt_symbol] < 1:        # T+1：当日买入不可卖出
-                continue
-
-            self.set_target(vt_symbol, 0)
-            self.write_log(f"{vt_symbol}触发止损，浮动盈亏{pnl_rate:.2%}")
 
     # ------------------------------------------------------------------
     # A股交易规则检查
@@ -280,10 +342,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if not bar:
             return True
 
-        if not bar.close_price or not bar.volume:
-            return True
-
-        return False
+        return not bar.close_price or not bar.volume
 
     def is_limit_up(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
         """判断是否涨停（涨停无法买入）"""
@@ -295,8 +354,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if not pre_close:
             return False
 
-        limit_pct: float = self.get_limit_pct(vt_symbol)
-        return bar.close_price >= pre_close * (1 + limit_pct)
+        return bar.close_price >= pre_close * (1 + self.get_limit_pct(vt_symbol))
 
     def is_limit_down(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
         """判断是否跌停（跌停无法卖出）"""
@@ -308,10 +366,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if not pre_close:
             return False
 
-        limit_pct: float = self.get_limit_pct(vt_symbol)
-        return bar.close_price <= pre_close * (1 - limit_pct)
+        return bar.close_price <= pre_close * (1 - self.get_limit_pct(vt_symbol))
 
-    def is_buyable(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
+    def is_buyable(self, vt_symbol: str, bars: dict[str, BarData], budget: float = 0) -> bool:
         """判断当日是否可以买入"""
         if self.is_suspended(vt_symbol, bars):
             return False
@@ -329,6 +386,11 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if bar.turnover and bar.turnover < self.min_turnover:
             return False
 
+        # 买得起：一手的金额不能超过单票预算。
+        # 小资金下这一条很关键，一手茅台十几万，远超全部本金
+        if budget and bar.close_price * self.min_volume > budget:
+            return False
+
         return True
 
     def is_sellable(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
@@ -340,10 +402,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             return False
 
         # T+1规则与最短持有期
-        if self.holding_days[vt_symbol] < max(self.min_days, 1):
-            return False
-
-        return True
+        return self.holding_days[vt_symbol] >= max(self.min_days, 1)
 
     # ------------------------------------------------------------------
     # 辅助方法

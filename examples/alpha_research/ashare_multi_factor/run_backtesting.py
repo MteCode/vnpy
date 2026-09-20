@@ -82,12 +82,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--label-horizon", type=int, default=5, help="标签持有期（交易日）")
 
     # 策略参数
-    parser.add_argument("--capital", type=float, default=10_000_000, help="初始资金")
-    parser.add_argument("--top-k", type=int, default=30, help="目标持仓数量")
-    parser.add_argument("--n-drop", type=int, default=3, help="每次调仓最多淘汰数量")
+    parser.add_argument("--capital", type=float, default=100_000, help="初始资金")
+    parser.add_argument("--top-k", type=int, default=10, help="目标持仓数量")
+    parser.add_argument("--n-drop", type=int, default=2, help="每次调仓最多淘汰数量")
     parser.add_argument("--rebalance-days", type=int, default=5, help="调仓周期")
     parser.add_argument("--min-days", type=int, default=5, help="最短持有天数")
-    parser.add_argument("--stop-loss", type=float, default=0.0, help="个股止损线，如-0.15，0表示关闭")
+    parser.add_argument("--min-order-value", type=float, default=10_000, help="单笔委托最小金额，低于此值会被5元最低佣金显著抬高实际费率")
+
+    # 风控参数
+    parser.add_argument("--stop-loss", type=float, default=-0.15, help="个股止损线，0表示关闭")
+    parser.add_argument("--max-drawdown", type=float, default=-0.15, help="组合最大回撤线，触发后清仓")
+    parser.add_argument("--reduce-drawdown", type=float, default=-0.10, help="组合减仓线")
+    parser.add_argument("--reduce-scale", type=float, default=0.5, help="触发减仓线后的仓位比例")
+    parser.add_argument("--cooldown-days", type=int, default=10, help="清仓后暂停开仓的交易日数")
 
     # 运行控制
     parser.add_argument("--workers", type=int, default=4, help="因子计算的并行进程数")
@@ -227,7 +234,12 @@ def run_backtesting(
         "n_drop": args.n_drop,
         "rebalance_days": args.rebalance_days,
         "min_days": args.min_days,
+        "min_order_value": args.min_order_value,
         "stop_loss": args.stop_loss,
+        "max_drawdown": args.max_drawdown,
+        "reduce_drawdown": args.reduce_drawdown,
+        "reduce_scale": args.reduce_scale,
+        "cooldown_days": args.cooldown_days,
     }
     engine.add_strategy(AShareMultiFactorStrategy, setting, signal)
 
@@ -235,6 +247,13 @@ def run_backtesting(
     engine.run_backtesting()
     engine.calculate_result()
     engine.calculate_statistics()
+
+    # 输出风控触发情况
+    risk = engine.strategy.risk
+    logger.info(
+        f"风控统计：个股止损{risk.stop_loss_count}次，"
+        f"组合回撤清仓{risk.halt_count}次，最终{risk.describe()}"
+    )
 
     return engine
 

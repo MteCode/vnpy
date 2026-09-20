@@ -80,6 +80,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # 否则每根K线重新同步目标仓位时止损指令就被抹掉了。
         self.exit_symbols: set[str] = set()
 
+        # 权重上限与最低委托冲突的告警只输出一次
+        self.weight_warned: bool = False
+
         self.risk: RiskManager = RiskManager(
             stop_loss=self.stop_loss,
             max_drawdown=self.max_drawdown,
@@ -219,7 +222,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 sell_symbols.add(vt_symbol)
 
         # 1.2 排名跌出缓冲区的持仓，每期最多淘汰n_drop只
-        buffer_size: int = int(self.top_k * self.buffer_ratio)
+        buffer_size: int = int(self.get_target_count() * self.buffer_ratio)
 
         outside: list[str] = [
             vt_symbol for vt_symbol in pos_symbols
@@ -233,16 +236,15 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # 1.3 过滤掉当日不可卖出的股票（停牌、跌停、未满最短持有期）
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s, bars)}
 
-        # ---------- 2. 计算目标市值 ----------
+        # ---------- 2. 计算持仓数与单票金额 ----------
         portfolio_value: float = self.get_portfolio_value()
         scale: float = self.risk.get_position_scale()
 
-        target_value: float = portfolio_value * self.cash_ratio * scale / max(self.top_k, 1)
-        target_value = min(target_value, portfolio_value * self.max_weight)
+        target_count, target_value = self.calculate_position_plan(portfolio_value, scale)
 
         # ---------- 3. 生成买入清单 ----------
         hold_count: int = len(pos_symbols) - len(sell_symbols)
-        buy_quantity: int = self.top_k - hold_count
+        buy_quantity: int = target_count - hold_count
 
         buy_symbols: list[str] = []
 
@@ -292,6 +294,62 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
         # ---------- 6. 控制单票权重上限 ----------
         self.reduce_overweight(bars, portfolio_value)
+
+    def calculate_position_plan(self, portfolio_value: float, scale: float = 1.0) -> tuple[int, float]:
+        """
+        计算目标持仓数与单票目标金额
+
+        有两个容易踩的坑：
+
+        1. top_k 不能大于"资金 / 最低委托金额"。
+           10万本金按top_k=10算，每笔只有9500元，低于1万的最低委托门槛，
+           买入时会被全部跳过，策略一笔都不会成交。
+
+        2. 风控降仓时要减少持仓数，而不是缩小每笔金额。
+           缩小金额同样会跌破最低委托门槛，何况一手是100股，没有半手可买。
+
+        Returns
+        -------
+        tuple[int, float]
+            (目标持仓数, 单票目标金额)
+        """
+        budget: float = portfolio_value * self.cash_ratio
+
+        # 满仓状态下最多能开几个不被最低佣金啃的仓位
+        max_positions: int = int(budget / self.min_order_value) if self.min_order_value else self.top_k
+        base_count: int = max(1, min(self.top_k, max_positions))
+
+        # 单票金额按满仓持仓数计算，不随风控缩放
+        target_value: float = budget / base_count
+
+        # 权重上限。注意小资金下这个上限可能和最低委托金额直接冲突：
+        # 5万本金要满足每笔1万，单票就占20%，必然突破15%的上限。
+        # 最低委托是券商的硬约束（不满足就得多付佣金），权重上限是自设的
+        # 风险偏好，所以让前者优先，但把实际集中度暴露出来而不是悄悄突破。
+        capped: float = portfolio_value * self.max_weight
+
+        if capped >= self.min_order_value:
+            target_value = min(target_value, capped)
+        elif not self.weight_warned:
+            self.weight_warned = True
+            self.write_log(
+                f"资金规模{portfolio_value:,.0f}下无法同时满足"
+                f"单票权重上限{self.max_weight:.0%}和最低委托{self.min_order_value:,.0f}元，"
+                f"按最低委托执行，单票实际权重约{target_value / portfolio_value:.0%}"
+            )
+
+        # 风控降仓体现为持仓数减少
+        target_count: int = max(0, int(base_count * scale))
+
+        return target_count, target_value
+
+    def get_target_count(self) -> int:
+        """获取当前风控档位下的目标持仓数"""
+        count, _ = self.calculate_position_plan(
+            self.get_portfolio_value(),
+            self.risk.get_position_scale()
+        )
+        return count
 
     def reduce_overweight(self, bars: dict[str, BarData], portfolio_value: float) -> None:
         """削减超过权重上限的持仓"""

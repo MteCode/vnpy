@@ -84,8 +84,11 @@ def test_reduce_level_between_thresholds() -> None:
 
     assert rm.level == RiskLevel.REDUCE
     assert rm.get_position_scale() == 0.5
-    assert rm.can_open() is False           # 降仓档位下不再开新仓
     assert rm.should_liquidate() is False
+
+    # 降仓档位必须仍然允许开仓。禁止开仓会形成单向棘轮：
+    # 走出回撤需要持仓，而只减不增会让策略永久卡在降仓状态。
+    assert rm.can_open() is True
 
 
 def test_halt_level_triggers_liquidation() -> None:
@@ -179,3 +182,26 @@ def test_describe_contains_state() -> None:
     assert "回撤" in text
     assert "halt" in text
     assert "冷静期" in text
+
+
+def test_reduce_level_is_not_a_one_way_ratchet() -> None:
+    """
+    降仓档位必须能自行恢复
+
+    回测中曾出现策略进入降仓档后成交笔数从520骤降到102、
+    收益从+67%变成-16%，原因就是降仓档禁止开新仓，
+    仓位只减不增，再也走不出回撤。
+    """
+    rm = make_manager()
+
+    rm.update(100_000)
+    rm.update(88_000)                       # 进入降仓档
+
+    assert rm.level == RiskLevel.REDUCE
+    assert rm.can_open() is True, "降仓档禁止开仓会让策略永久卡死"
+    assert rm.get_position_scale() > 0, "降仓档仍应保留部分仓位"
+
+    rm.update(101_000)                      # 净值恢复
+
+    assert rm.level == RiskLevel.NORMAL
+    assert rm.get_position_scale() == 1.0

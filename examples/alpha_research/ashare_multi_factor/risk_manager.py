@@ -128,8 +128,16 @@ class RiskManager:
         return 1.0
 
     def can_open(self) -> bool:
-        """是否允许开新仓"""
-        return self.level == RiskLevel.NORMAL
+        """
+        是否允许开新仓
+
+        注意REDUCE档位必须允许开仓，只是持仓数减半。
+        如果降仓档位完全禁止开新仓，就变成了单向棘轮：
+        回撤要靠持仓才能走出来，而禁止开仓意味着仓位只减不增，
+        策略会永久卡在降仓状态里慢慢失血。
+        只有HALT（已触发最大回撤线）才真正停止开仓。
+        """
+        return self.level != RiskLevel.HALT
 
     def should_liquidate(self) -> bool:
         """是否应当清仓"""

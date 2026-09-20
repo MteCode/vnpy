@@ -175,7 +175,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
             self.exit_symbols.add(vt_symbol)
             self.write_log(
-                f"{vt_symbol}触发止损，成本{entry_price:.2f} "
+                f"触发止损 {vt_symbol} 成本{entry_price:.2f} "
                 f"现价{bar.close_price:.2f} 浮亏{bar.close_price / entry_price - 1:.2%}"
             )
 
@@ -274,6 +274,8 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             available += bar.close_price * volume * (1 - self.close_rate)
 
         # ---------- 5. 执行买入 ----------
+        weight_cap: float = portfolio_value * self.max_weight
+
         for vt_symbol in buy_symbols:
             price: float = bars[vt_symbol].close_price
 
@@ -283,10 +285,17 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if volume < self.min_volume:
                 continue
 
-            # 再次确认委托金额达标：可用资金不足时宁可少买一只，
-            # 也不要下一笔被最低佣金啃掉的小单
+            # 向下取整到整手之后，实际金额可能跌破最低委托门槛：
+            # 单票预算10555元、股价30元时，floor到3手只有9000元。
+            # 差不多一半的价位区间都会这样被拒掉，导致长期只持有目标仓位的
+            # 一半、近半资金闲置。这里补一手补齐，只要不超出可用资金和权重上限。
             if price * volume < self.min_order_value:
-                continue
+                topped_up: float = volume + self.min_volume
+
+                if price * topped_up <= min(available, weight_cap):
+                    volume = topped_up
+                else:
+                    continue
 
             self.set_target(vt_symbol, volume)
 

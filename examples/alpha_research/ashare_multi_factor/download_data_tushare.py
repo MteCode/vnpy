@@ -75,6 +75,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--universe", choices=["all", "index"], default="index", help="股票池范围")
     parser.add_argument("--index", default="000300.SSE", choices=list(INDEX_CODES), help="基准指数，也是index模式下的股票池")
     parser.add_argument("--components-only", action="store_true", help="只下载历史成分股，不下载日线")
+    parser.add_argument("--fill-missing", action="store_true", help="只补下研究目录中尚未存在的股票，用于给QMT数据补退市股")
     parser.add_argument("--start", default="2018-01-01", help="起始日期")
     parser.add_argument("--end", default=datetime.now().strftime("%Y-%m-%d"), help="结束日期")
     parser.add_argument("--token", default=os.environ.get("TUSHARE_TOKEN", ""), help="tushare token")
@@ -252,10 +253,19 @@ def main() -> None:
     """主函数"""
     args: argparse.Namespace = parse_args()
 
-    if not args.token:
-        raise RuntimeError("缺少tushare token，请设置TUSHARE_TOKEN环境变量或使用--token参数")
+    # token优先级：命令行 > 环境变量 > tushare自身持久化的 ~/tk.csv
+    # 用ts.set_token()存过一次之后就不用再传，脚本也不会接触到token的明文
+    if args.token:
+        ts.set_token(args.token)
 
-    ts.set_token(args.token)
+    if not ts.get_token():
+        raise RuntimeError(
+            "找不到tushare token。三选一：""\n"
+            "  1. 在自己的终端执行一次 ts.set_token('你的token')，之后无需再传""\n"
+            "  2. 设置环境变量 TUSHARE_TOKEN""\n"
+            "  3. 使用 --token 参数"
+        )
+
     pro = ts.pro_api()
 
     lab: AlphaLab = AlphaLab(args.lab)
@@ -280,6 +290,22 @@ def main() -> None:
         universe_key = MARKET_UNIVERSE_KEY
 
     logger.info(f"股票池合计{len(vt_symbols)}只")
+
+    # 只补研究目录中缺失的股票。
+    # 典型场景：日线用miniQMT下载（本地快），但QMT的板块只含当前在市股票，
+    # 已退市的拿不到。退市股对反转类策略尤其关键——跌到退市的股票
+    # 正是反转因子最想买的那一批，缺了它们回测会系统性偏乐观。
+    if args.fill_missing:
+        existing: set[str] = {f.stem for f in lab.daily_path.glob("*.parquet")}
+        missing: list[str] = [s for s in vt_symbols if s not in existing]
+
+        logger.info(f"研究目录已有{len(existing)}只，需要补下{len(missing)}只")
+
+        if not missing:
+            logger.info("没有缺失的股票，无需补下")
+            return
+
+        vt_symbols = missing
 
     if args.components_only:
         logger.info("已完成成分股下载。日线数据可以用miniQMT下载：")
@@ -341,8 +367,10 @@ def main() -> None:
         failed.append(args.index)
 
     # 5. 全市场模式下，用每只股票实际的K线起止日期界定股票池
+    # 补下模式要把研究目录里所有股票都算进去，而不只是本次新增的那批
     if args.universe == "all":
-        components: dict[str, list[str]] = build_universe_components(lab, vt_symbols, universe_key)
+        all_symbols: list[str] = sorted({f.stem for f in lab.daily_path.glob("*.parquet")})
+        components: dict[str, list[str]] = build_universe_components(lab, all_symbols, universe_key)
         if components:
             lab.save_component_data(universe_key, components)
 

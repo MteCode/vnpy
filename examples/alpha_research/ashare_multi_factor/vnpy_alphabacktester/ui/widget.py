@@ -60,7 +60,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         splitter: QtWidgets.QSplitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         splitter.addWidget(left_panel)
         splitter.addWidget(right_panel)
-        splitter.setSizes([360, 1000])
+        splitter.setSizes([440, 1060])
 
         layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
         layout.addWidget(splitter)
@@ -75,9 +75,11 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
 
         browse_button: QtWidgets.QPushButton = QtWidgets.QPushButton("浏览")
         browse_button.clicked.connect(self.browse_lab)
+        browse_button.setFixedWidth(56)
 
         load_button: QtWidgets.QPushButton = QtWidgets.QPushButton("加载")
         load_button.clicked.connect(self.load_lab)
+        load_button.setFixedWidth(56)
 
         lab_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
         lab_layout.addWidget(self.lab_line)
@@ -120,14 +122,17 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         )
 
         # 排除板块
+        # 用网格排布而不是单行：五个中文板块名挤在一行会超出面板宽度被截断
         self.board_checks: dict[str, QtWidgets.QCheckBox] = {}
 
-        board_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        for alias, board in BOARD_ALIASES.items():
+        board_layout: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
+        board_layout.setContentsMargins(0, 0, 0, 0)
+
+        for i, (alias, board) in enumerate(BOARD_ALIASES.items()):
             check: QtWidgets.QCheckBox = QtWidgets.QCheckBox(board.value)
             check.setChecked(board in {Board.STAR, Board.BSE})
             self.board_checks[alias] = check
-            board_layout.addWidget(check)
+            board_layout.addWidget(check, i // 2, i % 2)
 
         # 表单
         form: QtWidgets.QFormLayout = QtWidgets.QFormLayout()
@@ -179,6 +184,11 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(widget)
 
+        # 只允许纵向滚动。宽度不够时出现横向滚动条会把「浏览」「加载」按钮挤出视野，
+        # 用户根本看不到它们
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(420)
+
         return scroll
 
     def create_result_panel(self) -> QtWidgets.QWidget:
@@ -189,7 +199,9 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.statistics_table.horizontalHeader().setSectionResizeMode(
             QtWidgets.QHeaderView.ResizeMode.Stretch
         )
-        self.statistics_table.setMaximumHeight(320)
+        self.statistics_table.setMinimumHeight(420)
+        self.statistics_table.setMaximumHeight(460)
+        self.statistics_table.verticalHeader().setVisible(False)
 
         self.chart_widget: pg.GraphicsLayoutWidget = pg.GraphicsLayoutWidget()
         self.balance_plot = self.chart_widget.addPlot(title="资金曲线")
@@ -199,7 +211,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
 
         self.log_edit: QtWidgets.QTextEdit = QtWidgets.QTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setMaximumHeight(180)
+        self.log_edit.setMaximumHeight(150)
 
         layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         layout.addWidget(self.statistics_table)

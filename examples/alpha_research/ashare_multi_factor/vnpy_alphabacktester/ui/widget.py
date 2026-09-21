@@ -1,0 +1,415 @@
+"""
+Alpha回测界面
+
+左侧配置参数、右上看统计指标、右下看资金曲线和回撤，底部是日志。
+回测跑在后台线程里，界面不会卡死。
+"""
+
+from datetime import datetime
+from pathlib import Path
+
+import pyqtgraph as pg          # type: ignore
+
+from vnpy.event import Event, EventEngine
+from vnpy.trader.engine import MainEngine
+from vnpy.trader.ui import QtCore, QtWidgets
+
+from ..engine import (
+    APP_NAME,
+    EVENT_ALPHA_FINISHED,
+    EVENT_ALPHA_LOG,
+    AlphaBacktesterEngine,
+)
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from download_common import BOARD_ALIASES, Board      # noqa: E402
+
+
+class AlphaBacktesterManager(QtWidgets.QWidget):
+    """Alpha策略回测管理组件"""
+
+    signal_log = QtCore.Signal(Event)
+    signal_finished = QtCore.Signal(Event)
+
+    def __init__(self, main_engine: MainEngine, event_engine: EventEngine) -> None:
+        """构造函数"""
+        super().__init__()
+
+        self.main_engine: MainEngine = main_engine
+        self.event_engine: EventEngine = event_engine
+
+        engine = main_engine.get_engine(APP_NAME)
+        self.backtester_engine: AlphaBacktesterEngine = engine       # type: ignore[assignment]
+
+        self.init_ui()
+        self.register_event()
+
+    # ------------------------------------------------------------------
+    # 界面构建
+    # ------------------------------------------------------------------
+    def init_ui(self) -> None:
+        """初始化界面"""
+        self.setWindowTitle("Alpha多因子回测")
+
+        left_panel: QtWidgets.QWidget = self.create_setting_panel()
+        right_panel: QtWidgets.QWidget = self.create_result_panel()
+
+        splitter: QtWidgets.QSplitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([360, 1000])
+
+        layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        layout.addWidget(splitter)
+        self.setLayout(layout)
+
+        self.resize(1400, 900)
+
+    def create_setting_panel(self) -> QtWidgets.QWidget:
+        """创建左侧参数面板"""
+        # 研究实验室目录
+        self.lab_line: QtWidgets.QLineEdit = QtWidgets.QLineEdit("./lab/ashare")
+
+        browse_button: QtWidgets.QPushButton = QtWidgets.QPushButton("浏览")
+        browse_button.clicked.connect(self.browse_lab)
+
+        load_button: QtWidgets.QPushButton = QtWidgets.QPushButton("加载")
+        load_button.clicked.connect(self.load_lab)
+
+        lab_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        lab_layout.addWidget(self.lab_line)
+        lab_layout.addWidget(browse_button)
+        lab_layout.addWidget(load_button)
+
+        # 信号与股票池
+        self.signal_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        self.universe_combo: QtWidgets.QComboBox = QtWidgets.QComboBox()
+        self.benchmark_line: QtWidgets.QLineEdit = QtWidgets.QLineEdit("000300.SSE")
+
+        # 回测区间
+        self.start_date: QtWidgets.QDateEdit = QtWidgets.QDateEdit(QtCore.QDate(2024, 1, 1))
+        self.start_date.setCalendarPopup(True)
+
+        self.end_date: QtWidgets.QDateEdit = QtWidgets.QDateEdit(QtCore.QDate.currentDate())
+        self.end_date.setCalendarPopup(True)
+
+        # 资金与组合参数
+        self.capital_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            1000, 1e9, 100_000, step=10_000, decimals=0
+        )
+        self.top_k_spin: QtWidgets.QSpinBox = self.create_int_spin(1, 500, 10)
+        self.n_drop_spin: QtWidgets.QSpinBox = self.create_int_spin(1, 100, 2)
+        self.rebalance_spin: QtWidgets.QSpinBox = self.create_int_spin(1, 60, 5)
+        self.min_days_spin: QtWidgets.QSpinBox = self.create_int_spin(1, 60, 5)
+        self.min_order_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            0, 1e7, 10_000, step=1000, decimals=0
+        )
+
+        # 风控参数
+        self.stop_loss_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            -0.99, 0, -0.15, step=0.01, decimals=2
+        )
+        self.max_dd_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            -0.99, 0, -0.12, step=0.01, decimals=2
+        )
+        self.reduce_dd_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            -0.99, 0, -0.08, step=0.01, decimals=2
+        )
+
+        # 排除板块
+        self.board_checks: dict[str, QtWidgets.QCheckBox] = {}
+
+        board_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        for alias, board in BOARD_ALIASES.items():
+            check: QtWidgets.QCheckBox = QtWidgets.QCheckBox(board.value)
+            check.setChecked(board in {Board.STAR, Board.BSE})
+            self.board_checks[alias] = check
+            board_layout.addWidget(check)
+
+        # 表单
+        form: QtWidgets.QFormLayout = QtWidgets.QFormLayout()
+        form.addRow("研究实验室", lab_layout)
+        form.addRow("信号", self.signal_combo)
+        form.addRow("股票池", self.universe_combo)
+        form.addRow("基准指数", self.benchmark_line)
+        form.addRow("开始日期", self.start_date)
+        form.addRow("结束日期", self.end_date)
+        form.addRow(self.create_separator("组合参数"))
+        form.addRow("初始资金", self.capital_spin)
+        form.addRow("持仓数量", self.top_k_spin)
+        form.addRow("每期淘汰", self.n_drop_spin)
+        form.addRow("调仓周期", self.rebalance_spin)
+        form.addRow("最短持有", self.min_days_spin)
+        form.addRow("最小委托金额", self.min_order_spin)
+        form.addRow(self.create_separator("风控参数"))
+        form.addRow("个股止损", self.stop_loss_spin)
+        form.addRow("组合清仓线", self.max_dd_spin)
+        form.addRow("组合减仓线", self.reduce_dd_spin)
+        form.addRow(self.create_separator("排除板块"))
+        form.addRow(board_layout)
+
+        # 按钮
+        self.run_button: QtWidgets.QPushButton = QtWidgets.QPushButton("开始回测")
+        self.run_button.clicked.connect(self.start_backtesting)
+
+        self.chart_button: QtWidgets.QPushButton = QtWidgets.QPushButton("导出图表")
+        self.chart_button.clicked.connect(self.export_charts)
+        self.chart_button.setEnabled(False)
+
+        hint: QtWidgets.QLabel = QtWidgets.QLabel(
+            "因子计算请用命令行脚本完成，\n界面只负责读取已保存的信号做回测。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+
+        layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
+        layout.addLayout(form)
+        layout.addWidget(self.run_button)
+        layout.addWidget(self.chart_button)
+        layout.addWidget(hint)
+        layout.addStretch()
+
+        widget: QtWidgets.QWidget = QtWidgets.QWidget()
+        widget.setLayout(layout)
+
+        scroll: QtWidgets.QScrollArea = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+
+        return scroll
+
+    def create_result_panel(self) -> QtWidgets.QWidget:
+        """创建右侧结果面板"""
+        self.statistics_table: QtWidgets.QTableWidget = QtWidgets.QTableWidget()
+        self.statistics_table.setColumnCount(2)
+        self.statistics_table.setHorizontalHeaderLabels(["指标", "数值"])
+        self.statistics_table.horizontalHeader().setSectionResizeMode(
+            QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.statistics_table.setMaximumHeight(320)
+
+        self.chart_widget: pg.GraphicsLayoutWidget = pg.GraphicsLayoutWidget()
+        self.balance_plot = self.chart_widget.addPlot(title="资金曲线")
+        self.chart_widget.nextRow()
+        self.drawdown_plot = self.chart_widget.addPlot(title="回撤")
+        self.drawdown_plot.setXLink(self.balance_plot)
+
+        self.log_edit: QtWidgets.QTextEdit = QtWidgets.QTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setMaximumHeight(180)
+
+        layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
+        layout.addWidget(self.statistics_table)
+        layout.addWidget(self.chart_widget)
+        layout.addWidget(self.log_edit)
+
+        widget: QtWidgets.QWidget = QtWidgets.QWidget()
+        widget.setLayout(layout)
+
+        return widget
+
+    def create_separator(self, text: str) -> QtWidgets.QLabel:
+        """创建分组标题"""
+        label: QtWidgets.QLabel = QtWidgets.QLabel(text)
+        label.setStyleSheet("font-weight: bold; margin-top: 8px;")
+        return label
+
+    def create_int_spin(self, low: int, high: int, value: int) -> QtWidgets.QSpinBox:
+        """创建整数输入框"""
+        spin: QtWidgets.QSpinBox = QtWidgets.QSpinBox()
+        spin.setRange(low, high)
+        spin.setValue(value)
+        return spin
+
+    def create_double_spin(
+        self,
+        low: float,
+        high: float,
+        value: float,
+        step: float = 0.01,
+        decimals: int = 2
+    ) -> QtWidgets.QDoubleSpinBox:
+        """创建浮点数输入框"""
+        spin: QtWidgets.QDoubleSpinBox = QtWidgets.QDoubleSpinBox()
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.setDecimals(decimals)
+        spin.setValue(value)
+        return spin
+
+    # ------------------------------------------------------------------
+    # 事件
+    # ------------------------------------------------------------------
+    def register_event(self) -> None:
+        """注册事件监听"""
+        self.signal_log.connect(self.process_log_event)
+        self.signal_finished.connect(self.process_finished_event)
+
+        self.event_engine.register(EVENT_ALPHA_LOG, self.signal_log.emit)
+        self.event_engine.register(EVENT_ALPHA_FINISHED, self.signal_finished.emit)
+
+    def process_log_event(self, event: Event) -> None:
+        """处理日志事件"""
+        self.log_edit.append(f"{datetime.now().strftime('%H:%M:%S')}  {event.data}")
+
+    def process_finished_event(self, event: Event) -> None:
+        """处理回测结束事件"""
+        self.run_button.setEnabled(True)
+        self.run_button.setText("开始回测")
+
+        self.update_statistics()
+        self.update_chart()
+
+        if self.backtester_engine.get_statistics():
+            self.chart_button.setEnabled(True)
+
+    # ------------------------------------------------------------------
+    # 操作
+    # ------------------------------------------------------------------
+    def browse_lab(self) -> None:
+        """选择研究实验室目录"""
+        path: str = QtWidgets.QFileDialog.getExistingDirectory(self, "选择研究实验室目录")
+        if path:
+            self.lab_line.setText(path)
+            self.load_lab()
+
+    def load_lab(self) -> None:
+        """加载研究实验室"""
+        if not self.backtester_engine.load_lab(self.lab_line.text()):
+            return
+
+        self.signal_combo.clear()
+        self.signal_combo.addItems(self.backtester_engine.get_signal_names())
+
+        self.universe_combo.clear()
+        self.universe_combo.addItems(self.backtester_engine.get_universe_names())
+
+    def start_backtesting(self) -> None:
+        """开始回测"""
+        signal_name: str = self.signal_combo.currentText()
+        universe: str = self.universe_combo.currentText()
+
+        if not signal_name or not universe:
+            QtWidgets.QMessageBox.warning(self, "提示", "请先加载研究实验室并选择信号与股票池")
+            return
+
+        exclude: set[Board] = {
+            BOARD_ALIASES[alias]
+            for alias, check in self.board_checks.items()
+            if check.isChecked()
+        }
+
+        start: datetime = self.start_date.dateTime().toPython()
+        end: datetime = self.end_date.dateTime().toPython()
+
+        setting: dict = {
+            "signal_name": signal_name,
+            "universe": universe,
+            # 股票池要从更早的日期开始收集，才能覆盖回测期内所有曾经的成分股
+            "universe_start": datetime(start.year - 6, 1, 1),
+            "start": start,
+            "end": end,
+            "capital": self.capital_spin.value(),
+            "exclude_boards": exclude,
+            "strategy_setting": {
+                "top_k": self.top_k_spin.value(),
+                "n_drop": self.n_drop_spin.value(),
+                "rebalance_days": self.rebalance_spin.value(),
+                "min_days": self.min_days_spin.value(),
+                "min_order_value": self.min_order_spin.value(),
+                "stop_loss": self.stop_loss_spin.value(),
+                "max_drawdown": self.max_dd_spin.value(),
+                "reduce_drawdown": self.reduce_dd_spin.value(),
+            },
+        }
+
+        if self.backtester_engine.start_backtesting(setting):
+            self.run_button.setEnabled(False)
+            self.run_button.setText("回测中...")
+            self.chart_button.setEnabled(False)
+            self.log_edit.clear()
+
+    def export_charts(self) -> None:
+        """导出plotly图表"""
+        path: str = QtWidgets.QFileDialog.getExistingDirectory(self, "选择图表保存目录")
+        if not path:
+            return
+
+        saved: list[str] = self.backtester_engine.export_charts(
+            path, self.benchmark_line.text()
+        )
+
+        if saved:
+            QtWidgets.QMessageBox.information(
+                self, "导出完成", "图表已保存：\n" + "\n".join(saved)
+            )
+
+    # ------------------------------------------------------------------
+    # 结果展示
+    # ------------------------------------------------------------------
+    def update_statistics(self) -> None:
+        """更新统计指标表"""
+        statistics: dict = self.backtester_engine.get_statistics()
+        if not statistics:
+            return
+
+        labels: list[tuple[str, str, str]] = [
+            ("start_date", "首个交易日", "date"),
+            ("end_date", "最后交易日", "date"),
+            ("total_days", "总交易日", "int"),
+            ("capital", "起始资金", "money"),
+            ("end_balance", "结束资金", "money"),
+            ("total_return", "总收益率", "pct"),
+            ("annual_return", "年化收益", "pct"),
+            ("max_ddpercent", "百分比最大回撤", "pct"),
+            ("sharpe_ratio", "Sharpe Ratio", "float"),
+            ("return_drawdown_ratio", "收益回撤比", "float"),
+            ("total_commission", "总手续费", "money"),
+            ("total_turnover", "总成交金额", "money"),
+            ("total_trade_count", "总成交笔数", "int"),
+        ]
+
+        self.statistics_table.setRowCount(len(labels))
+
+        for row, (key, name, fmt) in enumerate(labels):
+            value = statistics.get(key, "")
+
+            if fmt == "money":
+                text: str = f"{float(value):,.2f}"
+            elif fmt == "pct":
+                text = f"{float(value):,.2f}%"
+            elif fmt == "int":
+                text = f"{int(value):,}"
+            elif fmt == "float":
+                text = f"{float(value):,.2f}"
+            else:
+                text = str(value)
+
+            self.statistics_table.setItem(row, 0, QtWidgets.QTableWidgetItem(name))
+            self.statistics_table.setItem(row, 1, QtWidgets.QTableWidgetItem(text))
+
+    def update_chart(self) -> None:
+        """更新资金曲线与回撤图"""
+        self.balance_plot.clear()
+        self.drawdown_plot.clear()
+
+        df = self.backtester_engine.get_daily_df()
+        if df is None or df.is_empty():
+            return
+
+        balance: list[float] = df["balance"].to_list()
+        drawdown: list[float] = df["ddpercent"].to_list()
+        x: list[int] = list(range(len(balance)))
+
+        self.balance_plot.plot(x, balance, pen=pg.mkPen("#4DA6FF", width=2))
+
+        self.drawdown_plot.plot(
+            x,
+            drawdown,
+            pen=pg.mkPen("#FF6B6B", width=1),
+            fillLevel=0,
+            brush=(255, 107, 107, 80)
+        )

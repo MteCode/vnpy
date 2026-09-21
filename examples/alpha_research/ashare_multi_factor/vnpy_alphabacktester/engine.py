@@ -1,0 +1,284 @@
+"""
+Alpha回测引擎
+
+包装vnpy.alpha的回测流程，让它能在VeighNa Trader的图形界面里运行。
+
+设计上只负责"回测"这一步，因子计算仍然交给命令行脚本：
+全市场900万行的因子计算要跑一个小时，放进界面既卡又没必要。
+脚本算完把信号存进研究实验室，界面直接读已保存的信号，
+这样调策略参数和风控参数能在几秒内看到结果。
+"""
+
+import sys
+import traceback
+from datetime import datetime
+from pathlib import Path
+from threading import Thread
+from typing import Any
+
+from vnpy.event import Event, EventEngine
+from vnpy.trader.engine import BaseEngine, MainEngine
+from vnpy.trader.constant import Interval
+from vnpy.trader.object import TradeData
+
+# 复用同目录下的策略与工具模块
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from ashare_strategy import AShareMultiFactorStrategy     # noqa: E402
+from download_common import Board, filter_boards          # noqa: E402
+
+
+APP_NAME = "AlphaBacktester"
+
+# vnpy的MainEngine在初始化时会执行 os.chdir(TRADER_DIR)（见 vnpy/trader/engine.py），
+# 把工作目录切到.vntrader所在目录，没有的话就切到用户主目录。
+# 所以界面里填的相对路径不能按当时的工作目录解析，否则会指到用户主目录去。
+# 这里在模块导入时记下启动目录——app模块的导入发生在MainEngine构造之前。
+LAUNCH_DIR: Path = Path.cwd()
+
+EVENT_ALPHA_LOG = "eAlphaLog"
+EVENT_ALPHA_FINISHED = "eAlphaFinished"
+
+
+def resolve_path(path_str: str) -> Path:
+    """
+    解析用户输入的路径
+
+    相对路径按启动目录解析，而不是按当前工作目录：
+    MainEngine启动时会切换工作目录，直接用相对路径会指到用户主目录。
+    """
+    path: Path = Path(path_str)
+
+    if path.is_absolute():
+        return path
+
+    return (LAUNCH_DIR / path).resolve()
+
+
+class AlphaBacktesterEngine(BaseEngine):
+    """Alpha策略回测引擎"""
+
+    def __init__(self, main_engine: MainEngine, event_engine: EventEngine) -> None:
+        """构造函数"""
+        super().__init__(main_engine, event_engine, APP_NAME)
+
+        self.lab: Any = None
+        self.lab_path: str = ""
+
+        self.backtesting_engine: Any = None
+        self.thread: Thread | None = None
+
+        self.statistics: dict = {}
+
+    # ------------------------------------------------------------------
+    # 研究实验室
+    # ------------------------------------------------------------------
+    def load_lab(self, lab_path: str) -> bool:
+        """加载研究实验室目录"""
+        path: Path = resolve_path(lab_path)
+
+        if not path.exists():
+            self.write_log(f"目录不存在：{path}")
+            return False
+
+        from vnpy.alpha import AlphaLab
+
+        self.lab = AlphaLab(str(path))
+        self.lab_path = str(path)
+
+        self.write_log(f"已加载研究实验室：{path}")
+        return True
+
+    def get_signal_names(self) -> list[str]:
+        """获取已保存的信号列表"""
+        if not self.lab:
+            return []
+
+        return sorted(self.lab.list_all_signals())
+
+    def get_universe_names(self) -> list[str]:
+        """
+        获取已保存的股票池列表
+
+        成分股数据用shelve保存，不同平台落盘的文件后缀不同
+        （.dat/.dir/.bak 或者无后缀），这里统一按主名去重。
+        """
+        if not self.lab:
+            return []
+
+        names: set[str] = set()
+
+        for file_path in self.lab.component_path.iterdir():
+            if file_path.is_dir():
+                continue
+
+            name: str = file_path.name
+            for suffix in (".dat", ".dir", ".bak", ".db"):
+                if name.endswith(suffix):
+                    name = name[: -len(suffix)]
+                    break
+
+            names.add(name)
+
+        return sorted(names)
+
+    # ------------------------------------------------------------------
+    # 回测
+    # ------------------------------------------------------------------
+    def start_backtesting(self, setting: dict) -> bool:
+        """启动回测（在后台线程中执行，避免界面卡死）"""
+        if self.thread and self.thread.is_alive():
+            self.write_log("已有回测正在运行，请等待结束")
+            return False
+
+        if not self.lab:
+            self.write_log("尚未加载研究实验室目录")
+            return False
+
+        self.thread = Thread(target=self._run_backtesting, args=(setting,))
+        self.thread.start()
+
+        return True
+
+    def _run_backtesting(self, setting: dict) -> None:
+        """回测执行逻辑"""
+        try:
+            self._do_backtesting(setting)
+        except Exception:                                       # noqa: BLE001
+            self.write_log(f"回测触发异常：\n{traceback.format_exc()}")
+        finally:
+            self.event_engine.put(Event(EVENT_ALPHA_FINISHED))
+
+    def _do_backtesting(self, setting: dict) -> None:
+        """实际的回测流程"""
+        from vnpy.alpha.strategy import BacktestingEngine
+
+        # 读取已保存的信号
+        signal_name: str = setting["signal_name"]
+        signal = self.lab.load_signal(signal_name)
+
+        if signal is None:
+            self.write_log(f"找不到信号：{signal_name}")
+            return
+
+        self.write_log(f"已加载信号{signal_name}，共{signal.height}行")
+
+        # 组织股票池
+        universe: str = setting["universe"]
+        start: datetime = setting["start"]
+        end: datetime = setting["end"]
+
+        vt_symbols: list[str] = self.lab.load_component_symbols(
+            universe, setting["universe_start"], end
+        )
+        if not vt_symbols:
+            self.write_log(f"股票池{universe}为空")
+            return
+
+        exclude: set[Board] = setting["exclude_boards"]
+        if exclude:
+            before: int = len(vt_symbols)
+            vt_symbols = filter_boards(vt_symbols, exclude)
+
+            names: str = "、".join(b.value for b in exclude)
+            self.write_log(f"排除{names}，股票池 {before} -> {len(vt_symbols)} 只")
+
+        self.write_log(f"股票池共{len(vt_symbols)}只，开始加载历史数据")
+
+        # 配置回测引擎
+        engine = BacktestingEngine(self.lab)
+
+        engine.set_parameters(
+            vt_symbols=vt_symbols,
+            interval=Interval.DAILY,
+            start=start,
+            end=end,
+            capital=setting["capital"],
+            annual_days=242
+        )
+
+        engine.add_strategy(AShareMultiFactorStrategy, setting["strategy_setting"], signal)
+
+        engine.load_data()
+        self.write_log("历史数据加载完成，开始回放")
+
+        engine.run_backtesting()
+        engine.calculate_result()
+
+        self.statistics = engine.calculate_statistics()
+        self.backtesting_engine = engine
+
+        risk = engine.strategy.risk
+        self.write_log(
+            f"回测完成。个股止损{risk.stop_loss_count}次，"
+            f"组合回撤清仓{risk.halt_count}次"
+        )
+
+    # ------------------------------------------------------------------
+    # 结果读取
+    # ------------------------------------------------------------------
+    def get_statistics(self) -> dict:
+        """获取统计指标"""
+        return self.statistics
+
+    def get_daily_df(self) -> Any:
+        """获取逐日盈亏数据"""
+        if not self.backtesting_engine:
+            return None
+
+        return getattr(self.backtesting_engine, "daily_df", None)
+
+    def get_all_trades(self) -> list[TradeData]:
+        """获取所有成交记录"""
+        if not self.backtesting_engine:
+            return []
+
+        return self.backtesting_engine.get_all_trades()
+
+    def export_charts(self, output_dir: str, benchmark_symbol: str) -> list[str]:
+        """
+        导出plotly图表
+
+        vnpy.alpha的show_chart直接弹浏览器，这里把图表落盘成HTML，
+        界面里点一下就能用浏览器打开看交互图。
+        """
+        if not self.backtesting_engine:
+            return []
+
+        import plotly.graph_objects as go       # type: ignore
+
+        path: Path = Path(output_dir)
+        path.mkdir(parents=True, exist_ok=True)
+
+        names: list[str] = ["backtesting_result", "performance_analysis"]
+        saved: list[str] = []
+
+        original = go.Figure.show
+
+        def capture(fig, *args, **kwargs) -> None:
+            index: int = len(saved)
+            name: str = names[index] if index < len(names) else f"chart_{index + 1}"
+
+            file_path: Path = path.joinpath(f"{name}.html")
+            fig.write_html(str(file_path))
+            saved.append(str(file_path))
+
+        go.Figure.show = capture        # type: ignore[method-assign]
+
+        try:
+            self.backtesting_engine.show_chart()
+            self.backtesting_engine.show_performance(benchmark_symbol=benchmark_symbol)
+        except Exception:                                       # noqa: BLE001
+            self.write_log(f"导出图表失败：\n{traceback.format_exc()}")
+        finally:
+            go.Figure.show = original   # type: ignore[method-assign]
+
+        return saved
+
+    # ------------------------------------------------------------------
+    # 日志
+    # ------------------------------------------------------------------
+    def write_log(self, msg: str) -> None:
+        """输出日志到界面"""
+        event: Event = Event(EVENT_ALPHA_LOG, msg)
+        self.event_engine.put(event)

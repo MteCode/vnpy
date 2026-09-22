@@ -46,6 +46,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
 
         self.init_ui()
         self.register_event()
+        self.restore_setting()
 
     # ------------------------------------------------------------------
     # 界面构建
@@ -253,6 +254,83 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         return spin
 
     # ------------------------------------------------------------------
+    # 配置持久化
+    # ------------------------------------------------------------------
+    def collect_setting(self) -> dict:
+        """收集界面上的全部配置"""
+        return {
+            "lab_path": self.lab_line.text(),
+            "signal": self.signal_combo.currentText(),
+            "universe": self.universe_combo.currentText(),
+            "benchmark": self.benchmark_line.text(),
+            "start": self.start_date.date().toString("yyyy-MM-dd"),
+            "end": self.end_date.date().toString("yyyy-MM-dd"),
+            "capital": self.capital_spin.value(),
+            "top_k": self.top_k_spin.value(),
+            "n_drop": self.n_drop_spin.value(),
+            "rebalance_days": self.rebalance_spin.value(),
+            "min_days": self.min_days_spin.value(),
+            "min_order_value": self.min_order_spin.value(),
+            "stop_loss": self.stop_loss_spin.value(),
+            "max_drawdown": self.max_dd_spin.value(),
+            "reduce_drawdown": self.reduce_dd_spin.value(),
+            "exclude_boards": [
+                alias for alias, check in self.board_checks.items() if check.isChecked()
+            ],
+        }
+
+    def restore_setting(self) -> None:
+        """
+        恢复上次保存的配置
+
+        数据目录通常是一长串绝对路径，每次开界面重填一遍太折腾。
+        恢复完自动加载研究实验室，并把上次选中的信号和股票池选回来。
+        """
+        setting: dict = self.backtester_engine.load_setting()
+        if not setting:
+            return
+
+        if setting.get("lab_path"):
+            self.lab_line.setText(setting["lab_path"])
+
+        if setting.get("benchmark"):
+            self.benchmark_line.setText(setting["benchmark"])
+
+        for key, date_edit in [("start", self.start_date), ("end", self.end_date)]:
+            text: str = setting.get(key, "")
+            if text:
+                date_edit.setDate(QtCore.QDate.fromString(text, "yyyy-MM-dd"))
+
+        spins: dict = {
+            "capital": self.capital_spin,
+            "top_k": self.top_k_spin,
+            "n_drop": self.n_drop_spin,
+            "rebalance_days": self.rebalance_spin,
+            "min_days": self.min_days_spin,
+            "min_order_value": self.min_order_spin,
+            "stop_loss": self.stop_loss_spin,
+            "max_drawdown": self.max_dd_spin,
+            "reduce_drawdown": self.reduce_dd_spin,
+        }
+        for key, spin in spins.items():
+            if key in setting:
+                spin.setValue(setting[key])
+
+        if "exclude_boards" in setting:
+            saved: set = set(setting["exclude_boards"])
+            for alias, check in self.board_checks.items():
+                check.setChecked(alias in saved)
+
+        # 自动加载数据目录，并选回上次用的信号和股票池
+        if self.lab_line.text():
+            self.load_lab()
+
+            for key, combo in [("signal", self.signal_combo), ("universe", self.universe_combo)]:
+                index: int = combo.findText(setting.get(key, ""))
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+
+    # ------------------------------------------------------------------
     # 事件
     # ------------------------------------------------------------------
     def register_event(self) -> None:
@@ -337,6 +415,9 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
                 "reduce_drawdown": self.reduce_dd_spin.value(),
             },
         }
+
+        # 每次启动回测都把当前配置存下来，下次开界面直接用
+        self.backtester_engine.save_setting(self.collect_setting())
 
         if self.backtester_engine.start_backtesting(setting):
             self.run_button.setEnabled(False)

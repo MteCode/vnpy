@@ -20,6 +20,7 @@ from vnpy.event import Event, EventEngine
 from vnpy.trader.engine import BaseEngine, MainEngine
 from vnpy.trader.constant import Interval
 from vnpy.trader.object import TradeData
+from vnpy.trader.utility import load_json, save_json
 
 # 复用同目录下的策略与工具模块
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -38,6 +39,9 @@ LAUNCH_DIR: Path = Path.cwd()
 
 EVENT_ALPHA_LOG = "eAlphaLog"
 EVENT_ALPHA_FINISHED = "eAlphaFinished"
+
+# 界面配置的保存文件，落在vnpy的.vntrader目录下
+SETTING_FILENAME = "alpha_backtester_setting.json"
 
 
 def resolve_path(path_str: str) -> Path:
@@ -69,6 +73,22 @@ class AlphaBacktesterEngine(BaseEngine):
         self.thread: Thread | None = None
 
         self.statistics: dict = {}
+
+    # ------------------------------------------------------------------
+    # 界面配置持久化
+    # ------------------------------------------------------------------
+    def load_setting(self) -> dict:
+        """
+        读取上次保存的界面配置
+
+        数据目录、样本区间、策略与风控参数每次重填一遍太折腾，
+        而且数据目录往往是个很长的绝对路径。
+        """
+        return load_json(SETTING_FILENAME)
+
+    def save_setting(self, setting: dict) -> None:
+        """保存界面配置"""
+        save_json(SETTING_FILENAME, setting)
 
     # ------------------------------------------------------------------
     # 研究实验室

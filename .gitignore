@@ -41,3 +41,6 @@ _templates
 # Alpha
 lab/
 /.mypy_cache
+
+# 本地虚拟环境
+.venv/

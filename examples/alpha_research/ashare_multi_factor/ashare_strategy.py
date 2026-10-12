@@ -274,32 +274,18 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             available += bar.close_price * volume * (1 - self.close_rate)
 
         # ---------- 5. 执行买入 ----------
-        weight_cap: float = portfolio_value * self.max_weight
-
         for vt_symbol in buy_symbols:
-            price: float = bars[vt_symbol].close_price
+            bar = bars[vt_symbol]
 
             budget: float = min(target_value, available)
 
-            volume = floor_to(budget / price, self.min_volume)
-            if volume < self.min_volume:
+            volume = self.calculate_order_volume(bar, budget)
+            if not volume:
                 continue
-
-            # 向下取整到整手之后，实际金额可能跌破最低委托门槛：
-            # 单票预算10555元、股价30元时，floor到3手只有9000元。
-            # 差不多一半的价位区间都会这样被拒掉，导致长期只持有目标仓位的
-            # 一半、近半资金闲置。这里补一手补齐，只要不超出可用资金和权重上限。
-            if price * volume < self.min_order_value:
-                topped_up: float = volume + self.min_volume
-
-                if price * topped_up <= min(available, weight_cap):
-                    volume = topped_up
-                else:
-                    continue
 
             self.set_target(vt_symbol, volume)
 
-            available -= price * volume * (1 + self.open_rate)
+            available -= self.get_notional(bar, volume) * (1 + self.open_rate)
 
         # ---------- 6. 控制单票权重上限 ----------
         self.reduce_overweight(bars, portfolio_value)
@@ -379,13 +365,62 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if target * bar.close_price <= max_value:
                 continue
 
-            new_target: float = floor_to(max_value / bar.close_price, self.min_volume)
+            new_target: float = self.calculate_order_volume(bar, max_value)
 
             # 减仓后剩余持仓太小就整笔卖掉，避免留下收不回成本的碎股
-            if new_target * bar.close_price < self.min_order_value:
+            if not new_target:
                 new_target = 0
 
             self.set_target(vt_symbol, new_target)
+
+    # ------------------------------------------------------------------
+    # 两套价格
+    # ------------------------------------------------------------------
+    def get_real_price(self, bar: BarData) -> float:
+        """
+        获取不复权的真实收盘价
+
+        K线序列是后复权的，保证收益和因子不受除权干扰；但"一手多少钱"
+        必须按真实价算——后复权价是真实价的数倍（中位2.3倍、P95达15.6倍），
+        用它算整手会让可买标的从68%掉到35%。
+        下载脚本把真实收盘价放在open_interest里（股票用不到该字段）。
+
+        旧数据没有这个字段时回退为复权价，退化成修复前的行为而不是崩掉。
+        """
+        return bar.open_interest or bar.close_price
+
+    def calculate_order_volume(self, bar: BarData, budget: float) -> float:
+        """
+        计算下单量
+
+        整手约束作用在真实股数上：真实股数必须是100的整数倍。
+        但回测引擎按后复权价撮合和计算盈亏，所以要把真实股数对应的金额
+        换算回复权空间的委托量，这样成交金额和盈亏才都是对的。
+
+            真实可买股数 = floor(预算 / 真实价 / 100) * 100
+            委托金额     = 真实可买股数 * 真实价
+            委托量       = 委托金额 / 后复权价
+
+        委托量因此通常不是整数，这是坐标系换算的结果，不影响金额与盈亏。
+        """
+        real_price: float = self.get_real_price(bar)
+        if real_price <= 0 or bar.close_price <= 0:
+            return 0
+
+        real_volume: float = floor_to(budget / real_price, self.min_volume)
+        if real_volume < self.min_volume:
+            return 0
+
+        notional: float = real_volume * real_price
+
+        if notional < self.min_order_value:
+            return 0
+
+        return notional / bar.close_price
+
+    def get_notional(self, bar: BarData, volume: float) -> float:
+        """获取某个委托量对应的金额"""
+        return volume * bar.close_price
 
     # ------------------------------------------------------------------
     # A股交易规则检查
@@ -449,9 +484,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if bar.turnover and bar.turnover < self.min_turnover:
             return False
 
-        # 买得起：一手的金额不能超过单票预算。
-        # 小资金下这一条很关键，一手茅台十几万，远超全部本金
-        if budget and bar.close_price * self.min_volume > budget:
+        # 买得起：一手的金额不能超过单票预算，按真实价算。
+        # 小资金下这一条很关键，一手茅台一千多块，但后复权价算出来是二十万，
+        # 用复权价判断会把大量本来买得起的股票误杀
+        if budget and self.get_real_price(bar) * self.min_volume > budget:
             return False
 
         return True

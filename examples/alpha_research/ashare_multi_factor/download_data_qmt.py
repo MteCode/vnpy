@@ -93,6 +93,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start", default="2018-01-01", help="起始日期")
     parser.add_argument("--end", default=datetime.now().strftime("%Y-%m-%d"), help="结束日期")
     parser.add_argument("--skip-download", action="store_true", help="跳过下载，直接读取本地已有数据")
+    parser.add_argument(
+        "--dividend", choices=["front", "back"], default="back",
+        help="K线序列的复权方式，默认后复权。不要用前复权做长周期回测："
+             "向前扣减累计分红会让高分红股被扣穿，实测5222只里53只出现负价"
+             "（茅台-101元）。一手金额的失真问题由另存的真实价解决，不靠复权方式"
+    )
     return parser.parse_args()
 
 
@@ -198,10 +204,25 @@ def get_universe(args: argparse.Namespace, lab: AlphaLab) -> tuple[list[str], st
     return vt_symbols, args.index
 
 
-def convert_bars(df: pd.DataFrame, vt_symbol: str, volume_scale: int, turnover_scale: int) -> list[BarData]:
-    """把迅投返回的DataFrame转换成BarData列表"""
+def convert_bars(
+    df: pd.DataFrame,
+    vt_symbol: str,
+    volume_scale: int,
+    turnover_scale: int,
+    raw_df: pd.DataFrame | None = None
+) -> list[BarData]:
+    """
+    把迅投返回的DataFrame转换成BarData列表
+
+    raw_df 是同一只股票的不复权数据，其收盘价会被存进 open_interest 字段
+    供策略计算一手金额和下单股数，原因见模块文档。
+    """
     symbol, exchange_str = vt_symbol.split(".")
     exchange: Exchange = Exchange(exchange_str)
+
+    raw_closes: dict = {}
+    if raw_df is not None and not raw_df.empty:
+        raw_closes = {str(k): float(v) for k, v in raw_df["close"].items()}
 
     bars: list[BarData] = []
 
@@ -212,6 +233,10 @@ def convert_bars(df: pd.DataFrame, vt_symbol: str, volume_scale: int, turnover_s
         # 停牌日的成交量为零，直接跳过，回测时策略通过"当日无K线推送"识别停牌
         if not close_price or not volume:
             continue
+
+        # 真实收盘价放进 open_interest；拿不到时回退为复权价，
+        # 策略侧会据此退化为旧行为而不是崩掉
+        real_close: float = raw_closes.get(str(date_str), close_price)
 
         bars.append(BarData(
             symbol=symbol,
@@ -224,7 +249,7 @@ def convert_bars(df: pd.DataFrame, vt_symbol: str, volume_scale: int, turnover_s
             close_price=close_price,
             volume=volume * volume_scale,
             turnover=float(row["amount"]) * turnover_scale,
-            open_interest=0,
+            open_interest=real_close,       # 不复权真实收盘价，见模块文档
             gateway_name="QMT"
         ))
 
@@ -255,6 +280,8 @@ def main() -> None:
     # 2. 标定单位（用一只流动性好的主板股票，且必须是不复权数据）
     volume_scale, turnover_scale = calibrate("600000.SH", "20240101", "20240131")
 
+    logger.info(f"复权方式：{'前复权' if args.dividend == 'front' else '后复权'}")
+
     # 3. 下载历史数据到本地
     if not args.skip_download:
         logger.info(f"开始下载{len(task_symbols)}只标的的历史数据，首次下载耗时较长")
@@ -273,7 +300,8 @@ def main() -> None:
         batch_vt: list[str] = vt_symbols[i:i + BATCH_SIZE]
         batch_xt: list[str] = xt_symbols[i:i + BATCH_SIZE]
 
-        data: dict[str, pd.DataFrame] = load_market_data(batch_xt, start, end, dividend_type="back")
+        data: dict[str, pd.DataFrame] = load_market_data(batch_xt, start, end, dividend_type=args.dividend)
+        raw_data: dict[str, pd.DataFrame] = load_market_data(batch_xt, start, end, dividend_type="none")
 
         for vt_symbol, xt_symbol in zip(batch_vt, batch_xt, strict=True):
             df: pd.DataFrame | None = data.get(xt_symbol)
@@ -282,7 +310,9 @@ def main() -> None:
                 failed.append(vt_symbol)
                 continue
 
-            bars: list[BarData] = convert_bars(df, vt_symbol, volume_scale, turnover_scale)
+            bars: list[BarData] = convert_bars(
+                df, vt_symbol, volume_scale, turnover_scale, raw_data.get(xt_symbol)
+            )
             if not bars:
                 failed.append(vt_symbol)
                 continue

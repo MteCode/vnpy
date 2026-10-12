@@ -1,0 +1,142 @@
+"""
+两套价格的测试
+
+K线序列是后复权的（保证收益和因子不受除权干扰），真实收盘价另存在
+open_interest 里（用于算一手金额和下单股数）。这块算错不会报错，
+只会让可买标的凭空少一半，必须有测试兜住。
+
+运行：
+    pytest test_two_prices.py -v
+"""
+
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from vnpy.trader.constant import Exchange, Interval     # noqa: E402
+from vnpy.trader.object import BarData                  # noqa: E402
+
+from ashare_strategy import AShareMultiFactorStrategy    # noqa: E402
+
+
+# 贵州茅台 2016-01-04：真实价约 166 元，后复权价约 20 倍
+REAL_PRICE = 166.0
+ADJ_FACTOR = 20.0
+
+
+def make_bar(real: float, factor: float = ADJ_FACTOR, volume: float = 1e7) -> BarData:
+    """构造一根K线：close是后复权价，open_interest是真实价"""
+    adj = real * factor
+    return BarData(
+        symbol="600519", exchange=Exchange.SSE,
+        datetime=datetime(2016, 1, 4), interval=Interval.DAILY,
+        open_price=adj, high_price=adj * 1.01, low_price=adj * 0.99, close_price=adj,
+        volume=volume, turnover=volume * real,
+        open_interest=real,              # 真实价
+        gateway_name="TEST",
+    )
+
+
+def make_strategy(**kwargs) -> AShareMultiFactorStrategy:
+    """构造一个不依赖回测引擎的策略实例"""
+    obj = object.__new__(AShareMultiFactorStrategy)
+    obj.min_volume = kwargs.get("min_volume", 100)
+    obj.min_order_value = kwargs.get("min_order_value", 10_000)
+    obj.min_turnover = kwargs.get("min_turnover", 5_000_000)
+    obj.pre_closes = {}
+    return obj
+
+
+def test_real_price_is_read_from_open_interest() -> None:
+    """真实价从 open_interest 读取，而不是用复权后的收盘价"""
+    s = make_strategy()
+    bar = make_bar(REAL_PRICE)
+
+    assert s.get_real_price(bar) == REAL_PRICE
+    assert bar.close_price == REAL_PRICE * ADJ_FACTOR
+
+
+def test_falls_back_to_close_when_real_price_missing() -> None:
+    """旧数据没有真实价时回退为复权价，退化而不是崩溃"""
+    s = make_strategy()
+    bar = make_bar(REAL_PRICE)
+    bar.open_interest = 0
+
+    assert s.get_real_price(bar) == bar.close_price
+
+
+def test_order_volume_respects_real_lot_size() -> None:
+    """
+    整手约束作用在真实股数上
+
+    预算1万、真实价166元：最多买 60 股 -> 向下取整到 0 手，买不起。
+    预算2万：120股 -> 1手(100股) = 16600元。
+    """
+    s = make_strategy()
+    bar = make_bar(REAL_PRICE)
+
+    assert s.calculate_order_volume(bar, 10_000) == 0
+
+    volume = s.calculate_order_volume(bar, 20_000)
+    assert volume > 0
+
+    # 委托金额应当等于 100股 * 真实价
+    notional = s.get_notional(bar, volume)
+    assert notional == pytest.approx(100 * REAL_PRICE)
+
+
+def test_notional_matches_real_shares_not_adjusted_shares() -> None:
+    """
+    用复权价直接算整手会严重低估可买量
+
+    真实价10元时，1万元能买1000股（10手）。
+    若误用后复权价200元，只能买50股，连一手都不到。
+    """
+    s = make_strategy()
+    bar = make_bar(real=10.0, factor=20.0)
+
+    volume = s.calculate_order_volume(bar, 10_000)
+    notional = s.get_notional(bar, volume)
+
+    assert notional == pytest.approx(1000 * 10.0), "应当买到1000股真实股数"
+
+    # 若按复权价算，一手就要 200*100=20000 元，直接买不起
+    assert bar.close_price * 100 > 10_000
+
+
+def test_order_volume_rejects_below_min_order_value() -> None:
+    """整手后金额不足最低委托门槛时不下单"""
+    s = make_strategy(min_order_value=10_000)
+    bar = make_bar(real=50.0, factor=20.0)
+
+    # 预算1.2万，真实价50元 -> 200股 = 10000元，刚好达标
+    assert s.calculate_order_volume(bar, 12_000) > 0
+
+    # 预算0.9万 -> 100股 = 5000元，不足门槛
+    assert s.calculate_order_volume(bar, 9_000) == 0
+
+
+def test_affordability_check_uses_real_price() -> None:
+    """买得起判断必须用真实价，否则大量股票被误杀"""
+    s = make_strategy()
+    bars = {"600519.SSE": make_bar(real=15.0, factor=20.0)}
+
+    # 真实价15元，一手1500元，1万预算买得起
+    assert s.is_buyable("600519.SSE", bars, budget=10_000) is True
+
+    # 若用复权价300元判断，一手3万，会被误判为买不起
+    assert bars["600519.SSE"].close_price * 100 > 10_000
+
+
+def test_zero_price_is_handled() -> None:
+    """价格异常时返回0而不是除零崩溃"""
+    s = make_strategy()
+    bar = make_bar(REAL_PRICE)
+    bar.open_interest = 0
+    bar.close_price = 0
+
+    assert s.calculate_order_volume(bar, 10_000) == 0

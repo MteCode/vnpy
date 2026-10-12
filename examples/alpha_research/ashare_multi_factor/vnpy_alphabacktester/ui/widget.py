@@ -200,8 +200,6 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.statistics_table.horizontalHeader().setSectionResizeMode(
             QtWidgets.QHeaderView.ResizeMode.Stretch
         )
-        self.statistics_table.setMinimumHeight(420)
-        self.statistics_table.setMaximumHeight(460)
         self.statistics_table.verticalHeader().setVisible(False)
 
         self.chart_widget: pg.GraphicsLayoutWidget = pg.GraphicsLayoutWidget()
@@ -209,15 +207,25 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.chart_widget.nextRow()
         self.drawdown_plot = self.chart_widget.addPlot(title="回撤")
         self.drawdown_plot.setXLink(self.balance_plot)
+        self.chart_widget.setMinimumHeight(240)
 
         self.log_edit: QtWidgets.QTextEdit = QtWidgets.QTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setMaximumHeight(150)
+
+        # 用纵向分割器而不是固定高度：之前给统计表设了420的最小高度，
+        # 窗口一变矮就会把图表挤到只剩几十像素。分割器既能按比例分配，
+        # 又允许用户自己拖，图表永远有地方显示。
+        splitter: QtWidgets.QSplitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        splitter.addWidget(self.statistics_table)
+        splitter.addWidget(self.chart_widget)
+        splitter.addWidget(self.log_edit)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 5)
+        splitter.setStretchFactor(2, 2)
+        splitter.setSizes([330, 440, 130])
 
         layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
-        layout.addWidget(self.statistics_table)
-        layout.addWidget(self.chart_widget)
-        layout.addWidget(self.log_edit)
+        layout.addWidget(splitter)
 
         widget: QtWidgets.QWidget = QtWidgets.QWidget()
         widget.setLayout(layout)
@@ -490,7 +498,18 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.drawdown_plot.clear()
 
         df = self.backtester_engine.get_daily_df()
-        if df is None or df.is_empty():
+
+        if df is None:
+            self.log_edit.append("绘图失败：没有逐日盈亏数据")
+            return
+
+        if df.is_empty():
+            self.log_edit.append("绘图失败：逐日盈亏数据为空")
+            return
+
+        missing: list[str] = [c for c in ("balance", "ddpercent") if c not in df.columns]
+        if missing:
+            self.log_edit.append(f"绘图失败：缺少列 {missing}，现有列 {df.columns}")
             return
 
         balance: list[float] = df["balance"].to_list()
@@ -505,4 +524,17 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
             pen=pg.mkPen("#FF6B6B", width=1),
             fillLevel=0,
             brush=(255, 107, 107, 80)
+        )
+
+        # 显式自动缩放。依赖默认自动量程时，如果视图之前被交互改动过
+        # （拖动、滚轮缩放），新数据可能落在可视范围之外，看起来就像没画出来。
+        self.balance_plot.enableAutoRange()
+        self.drawdown_plot.enableAutoRange()
+        self.balance_plot.autoRange()
+        self.drawdown_plot.autoRange()
+
+        self.log_edit.append(
+            f"绘图完成：{len(balance)}个交易日，"
+            f"资金 {min(balance):,.0f} ~ {max(balance):,.0f}，"
+            f"回撤 {min(drawdown):.2f}% ~ {max(drawdown):.2f}%"
         )

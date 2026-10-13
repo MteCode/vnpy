@@ -22,7 +22,10 @@ vnpy_qmt 的行情走 xtdata 本地客户端、交易走 xttrader，不需要 to
 ------------
 实盘要订阅行情的合约由 vt_symbols 决定。全市场5000多只全订阅没有必要，
 这里只订阅信号排名靠前的一批，数量由 UNIVERSE_SIZE 控制。
-排名之外的股票不会被买入，但已持仓的会被带上以便正常卖出。
+
+账户里已有的持仓会一并加进来。策略只能对订阅了行情的合约报单，
+持仓不在订阅池里就卖不掉——会一直挂在账上，既不止损也不调仓，
+占用的资金还不受策略的 max_capital 约束。
 """
 
 import shutil
@@ -39,6 +42,7 @@ from vnpy_qmt import QmtGateway
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from download_common import to_vt_symbol                # noqa: E402
 from vnpy_alphabacktester import AlphaBacktesterApp     # noqa: E402
 
 
@@ -46,7 +50,10 @@ from vnpy_alphabacktester import AlphaBacktesterApp     # noqa: E402
 UNIVERSE_SIZE: int = 100
 
 LAB_PATH: str = r"D:\WorkSpace\alpha_lab\ashare10y"
-SIGNAL_NAME: str = "ashare_multi_factor_score"
+
+# 必须和策略参数里的 signal_name 一致。订阅池取自A信号、策略交易B信号时，
+# 策略看中的股票可能根本没订阅行情，买不进去。
+SIGNAL_NAME: str = "walkforward"
 
 
 # 策略引擎只从 <TRADER_DIR>/strategies 加载策略类，而本项目的策略文件
@@ -106,11 +113,67 @@ def load_universe() -> list[str]:
     return symbols
 
 
+def load_holdings() -> list[str]:
+    """
+    查询账户当前持仓，用于并入订阅池
+
+    走的是 xttrader 的只读查询，和 test_qmt_link.py 同一条路：连的是本机
+    已登录的 miniQMT 客户端，不需要账号密码。任何一步失败就返回空列表，
+    不能因为查持仓失败而启动不了界面。
+    """
+    setting_path: Path = Path.home() / ".vntrader" / "qmt_link_setting.json"
+    if not setting_path.exists():
+        print("没有 qmt_link_setting.json，跳过持仓查询")
+        return []
+
+    try:
+        import json
+        import time
+
+        from xtquant import xttrader                    # type: ignore
+        from xtquant.xttype import StockAccount         # type: ignore
+
+        setting: dict = json.loads(setting_path.read_text(encoding="utf-8"))
+        account_id: str = setting.get("account_id", "")
+        if not account_id:
+            print("配置里没有资金账号，跳过持仓查询")
+            return []
+
+        trader = xttrader.XtQuantTrader(setting["qmt_userdata_path"], int(time.time()))
+        trader.start()
+        if trader.connect() != 0:
+            print("连不上 miniQMT，跳过持仓查询")
+            return []
+
+        account = StockAccount(account_id, setting.get("account_type", "STOCK"))
+        trader.subscribe(account)
+
+        positions = trader.query_stock_positions(account) or []
+        symbols: list[str] = [
+            to_vt_symbol(p.stock_code) for p in positions if p.volume
+        ]
+
+        trader.stop()
+
+        if symbols:
+            print(f"账户当前持仓 {len(symbols)} 只，一并加入订阅池：{symbols}")
+
+        return symbols
+    except Exception as e:                              # noqa: BLE001
+        print(f"查询持仓失败，跳过：{e}")
+        return []
+
+
 def main() -> None:
     """主函数"""
     install_strategies()
 
     universe: list[str] = load_universe()
+
+    # 持仓必须订阅，否则策略报不出卖单
+    for vt_symbol in load_holdings():
+        if vt_symbol not in universe:
+            universe.append(vt_symbol)
 
     qapp = create_qapp()
 

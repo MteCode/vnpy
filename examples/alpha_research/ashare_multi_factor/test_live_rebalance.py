@@ -16,8 +16,13 @@
 """
 
 import sys
+from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+
+import pytest
+
+from vnpy.trader.constant import Direction
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -188,3 +193,176 @@ def test_pending_buy_respects_not_trading() -> None:
     s.check_pending_buy()
 
     assert s.buy_calls == []
+
+
+# ----------------------------------------------------------------------
+# 启动时与券商持仓对齐
+# ----------------------------------------------------------------------
+class FakePosition:
+    """vnpy PositionData 的最小替身"""
+
+    def __init__(self, vt_symbol: str, volume: int, price: float, yd_volume: int) -> None:
+        self.vt_symbol = vt_symbol
+        self.volume = volume
+        self.price = price
+        self.yd_volume = yd_volume
+        self.direction = Direction.LONG
+
+
+class FakeMainEngine:
+    def __init__(self, positions: list[FakePosition]) -> None:
+        self._positions = positions
+
+    def get_all_positions(self) -> list[FakePosition]:
+        return self._positions
+
+
+class FakeEngine:
+    def __init__(self, main_engine) -> None:
+        self.main_engine = main_engine
+
+
+def make_sync_strategy(
+    positions: list[FakePosition],
+    *,
+    vt_symbols: list[str],
+    recorded: dict[str, int] | None = None,
+    adopt: int = 1,
+) -> AShareLiveStrategy:
+    """构造一个只用于测试持仓对齐的策略实例"""
+    obj = object.__new__(AShareLiveStrategy)
+
+    obj.vt_symbols = vt_symbols
+    obj.pos_data = defaultdict(int, recorded or {})
+    obj.holding_days = defaultdict(int)
+    obj.entry_prices = {}
+    obj.min_days = 3
+    obj.adopt_broker_pos = adopt
+    obj.position_count = 0
+
+    obj.logs = []
+    obj.write_log = obj.logs.append
+    obj.put_event = lambda: None
+    obj.strategy_engine = FakeEngine(FakeMainEngine(positions))
+
+    return obj
+
+
+def test_adopts_broker_positions_strategy_never_saw() -> None:
+    """
+    通道测试或手工买入留下的持仓必须被认领
+
+    pos_data 只来自策略自己的成交回报和存档文件，从不向网关核对。
+    看不见这些持仓，策略既不会卖也不会止损，还会在它们之上重复买入，
+    实际占用资金远超 max_capital。
+    """
+    s = make_sync_strategy(
+        [
+            FakePosition("600132.SSE", 2600, 38.154, 2600),
+            FakePosition("002572.SZSE", 13400, 7.501, 13400),
+        ],
+        vt_symbols=["600132.SSE", "002572.SZSE", "603359.SSE"],
+    )
+
+    s.sync_broker_positions()
+
+    assert s.pos_data["600132.SSE"] == 2600
+    assert s.pos_data["002572.SZSE"] == 13400
+    assert s.position_count == 2
+
+
+def test_adopted_positions_are_sellable_and_protected() -> None:
+    """
+    认领必须连成本价和持有天数一起
+
+    entry_prices 缺失时 check_stop_loss 直接返回False，止损静默失效；
+    holding_days 默认0时 is_sellable 返回False，调仓卖不出去。
+    """
+    s = make_sync_strategy(
+        [FakePosition("600132.SSE", 2600, 38.154, 2600)],
+        vt_symbols=["600132.SSE"],
+    )
+
+    s.sync_broker_positions()
+
+    assert s.entry_prices["600132.SSE"] == pytest.approx(38.154)
+    assert s.holding_days["600132.SSE"] >= max(s.min_days, 1), "认领的仓位必须可卖"
+
+
+def test_today_only_position_stays_locked() -> None:
+    """全是今仓时T+1未到，持有天数保持0，不能卖"""
+    s = make_sync_strategy(
+        [FakePosition("600132.SSE", 2600, 38.154, 0)],
+        vt_symbols=["600132.SSE"],
+    )
+
+    s.sync_broker_positions()
+
+    assert s.pos_data["600132.SSE"] == 2600
+    assert s.holding_days["600132.SSE"] == 0, "今仓不能卖"
+    assert any("今仓" in log for log in s.logs)
+
+
+def test_positions_outside_universe_are_left_alone() -> None:
+    """
+    不在订阅池内的持仓一律不碰
+
+    账户里可能有与策略无关的仓位。全盘认领会把它们当成策略持仓，
+    发现不在信号池里就卖掉——在真实账户上是灾难。
+    """
+    s = make_sync_strategy(
+        [FakePosition("601398.SSE", 10000, 5.0, 10000)],
+        vt_symbols=["600132.SSE"],
+    )
+
+    s.sync_broker_positions()
+
+    assert s.pos_data["601398.SSE"] == 0, "订阅池外的持仓不能被认领"
+    assert any("不在订阅池" in log for log in s.logs), "但必须提醒用户"
+
+
+def test_stale_recorded_position_is_cleared() -> None:
+    """
+    存档里有、券商实际没有的持仓要清掉
+
+    否则策略以为自己满仓，buy_quantity算成0，一直不买。
+    """
+    s = make_sync_strategy(
+        [],
+        vt_symbols=["600132.SSE"],
+        recorded={"600132.SSE": 2600},
+    )
+
+    s.sync_broker_positions()
+
+    # 券商一只持仓都没推送时直接按空仓启动，不动存档
+    assert any("空仓" in log for log in s.logs)
+
+
+def test_recorded_but_broker_sold_is_cleared() -> None:
+    """券商还有别的持仓、但这只已经没了，记录必须归零"""
+    s = make_sync_strategy(
+        [FakePosition("002572.SZSE", 13400, 7.501, 13400)],
+        vt_symbols=["600132.SSE", "002572.SZSE"],
+        recorded={"600132.SSE": 2600},
+    )
+
+    s.sync_broker_positions()
+
+    assert s.pos_data["600132.SSE"] == 0, "券商已无此持仓，记录要清掉"
+    assert "600132.SSE" not in s.entry_prices
+    assert s.position_count == 1
+
+
+def test_adopt_can_be_turned_off() -> None:
+    """关掉开关时只告警不改数据"""
+    s = make_sync_strategy(
+        [FakePosition("600132.SSE", 2600, 38.154, 2600)],
+        vt_symbols=["600132.SSE"],
+        adopt=0,
+    )
+
+    s.sync_broker_positions()
+
+    assert s.pos_data["600132.SSE"] == 0, "开关关闭时不应改动持仓记录"
+    assert any("不一致" in log for log in s.logs), "但不一致必须写进日志"

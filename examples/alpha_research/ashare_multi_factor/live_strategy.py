@@ -113,6 +113,15 @@ class AShareLiveStrategy(StrategyTemplate):
     buy_wait_seconds: int = 120
     cash_settle_seconds: int = 15
 
+    # 启动时把 pos_data 对齐到券商实际持仓。
+    # 引擎的 pos_data 只来自策略自己的存档文件和自己的成交回报，从不向
+    # 网关核对。策略重启后若存档丢失或过期，它就对自己的持仓一无所知：
+    # 不会止损、不会卖出、还会在已有仓位之上重复买入。
+    # 只认领 vt_symbols 之内的持仓——这个账户里可能有与策略无关的仓位，
+    # 全盘认领会把它们当成策略持仓卖掉。
+    # 不一致的情况无论开关如何都会写日志。
+    adopt_broker_pos: int = 1
+
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
     rebalance_now: int = 0
@@ -123,7 +132,8 @@ class AShareLiveStrategy(StrategyTemplate):
         "max_weight", "cash_ratio", "max_capital", "min_order_value", "min_turnover",
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute",
-        "buy_wait_seconds", "cash_settle_seconds", "rebalance_now",
+        "buy_wait_seconds", "cash_settle_seconds",
+        "adopt_broker_pos", "rebalance_now",
     ]
     variables: list = ["signal_date", "position_count", "risk_level", "drawdown", "pending_buy"]
 
@@ -178,10 +188,103 @@ class AShareLiveStrategy(StrategyTemplate):
     def on_start(self) -> None:
         """启动"""
         self.write_log("策略启动")
+        self.sync_broker_positions()
 
     def on_stop(self) -> None:
         """停止"""
         self.write_log("策略停止")
+
+    def sync_broker_positions(self) -> None:
+        """
+        把策略记录的持仓对齐到券商实际持仓
+
+        pos_data 平时靠成交回报自增自减，并在停止时存盘。存档丢了、
+        或者仓位是在策略之外建的（手工下单、通道测试），策略就看不见
+        这些持仓：既不止损也不卖出，还会在已有仓位之上重复买入，
+        实际占用资金远超 max_capital 的限额。
+
+        只处理 vt_symbols 之内的合约。策略只能对订阅了行情的合约报单，
+        而且账户里可能有与策略无关的持仓，全盘认领会把它们当成策略仓位
+        卖掉。不在订阅池内的持仓只记一条日志提醒。
+        """
+        main_engine = getattr(self.strategy_engine, "main_engine", None)
+        if not main_engine:
+            return
+
+        broker: dict[str, int] = {}
+        costs: dict[str, float] = {}
+        yesterday: dict[str, int] = {}
+
+        for p in main_engine.get_all_positions():
+            if p.direction == Direction.LONG and p.volume:
+                broker[p.vt_symbol] = int(p.volume)
+                costs[p.vt_symbol] = float(p.price or 0)
+                yesterday[p.vt_symbol] = int(p.yd_volume or 0)
+
+        if not broker:
+            self.write_log("券商未推送任何持仓，按空仓启动")
+            return
+
+        universe: set[str] = set(self.vt_symbols)
+
+        outside: dict[str, int] = {s: v for s, v in broker.items() if s not in universe}
+        if outside:
+            detail: str = "、".join(f"{s}×{v}" for s, v in sorted(outside.items()))
+            self.write_log(
+                f"账户里有{len(outside)}只不在订阅池内的持仓，策略不会碰它们："
+                f"{detail}。若想让策略管理，把它们加进合约列表后重启策略。"
+            )
+
+        mismatch: list[str] = []
+        for vt_symbol in sorted(universe):
+            actual: int = broker.get(vt_symbol, 0)
+            recorded: int = self.pos_data.get(vt_symbol, 0)
+            if actual != recorded:
+                mismatch.append(f"{vt_symbol} 记录{recorded}→实际{actual}")
+
+        if not mismatch:
+            self.write_log("策略持仓与券商一致")
+            return
+
+        self.write_log(f"策略持仓与券商不一致（{len(mismatch)}只）：{'、'.join(mismatch)}")
+
+        if not self.adopt_broker_pos:
+            self.write_log("adopt_broker_pos=0，保留策略记录不做对齐")
+            return
+
+        for vt_symbol in universe:
+            volume: int = broker.get(vt_symbol, 0)
+            self.pos_data[vt_symbol] = volume
+
+            if not volume:
+                self.holding_days.pop(vt_symbol, None)
+                self.entry_prices.pop(vt_symbol, None)
+                continue
+
+            # 成本价必须一起认领。entry_prices 缺失时 check_stop_loss 直接
+            # 返回False，止损会静默失效——持仓在，保护没了。
+            if costs.get(vt_symbol):
+                self.entry_prices[vt_symbol] = costs[vt_symbol]
+
+            # 持有天数决定能不能卖。defaultdict 默认给0，照搬就卖不出去。
+            # 券商的昨仓数量是唯一可靠的依据：有昨仓说明已过T+1，可以卖；
+            # 全是今仓则确实锁着，保持0。
+            # 认领来的仓位不知道真实持有天数，按刚够 min_days 处理——
+            # 强加一段最短持有期只会让策略管不了自己的仓位。
+            self.holding_days[vt_symbol] = (
+                max(self.min_days, 1) if yesterday.get(vt_symbol) else 0
+            )
+
+        locked: list[str] = [
+            s for s in sorted(broker)
+            if s in universe and not yesterday.get(s)
+        ]
+        if locked:
+            self.write_log(f"以下持仓全是今仓，T+1未到不能卖：{'、'.join(locked)}")
+
+        self.position_count = len(self.get_pos_symbols())
+        self.write_log(f"已对齐到券商持仓，当前{self.position_count}只")
+        self.put_event()
 
     # ------------------------------------------------------------------
     # 信号

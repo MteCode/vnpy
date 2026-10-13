@@ -37,6 +37,80 @@ def cs_rank_normalize(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
     return df.with_columns(exprs)
 
 
+def slice_by_date(df: pl.DataFrame, start: str, end: str) -> pl.DataFrame:
+    """按日期区间切片"""
+    return df.filter(
+        (pl.col("datetime") >= pl.lit(start).str.to_datetime("%Y-%m-%d"))
+        & (pl.col("datetime") <= pl.lit(end).str.to_datetime("%Y-%m-%d"))
+    )
+
+
+def calculate_ic_on_df(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
+    """
+    在给定数据上计算各因子的RankIC
+
+    与calculate_factor_ic的区别是直接吃DataFrame而不是数据集的某个固定段，
+    滚动训练需要用任意日期窗口做训练集。
+    """
+    valid: list[str] = [n for n in names if n in df.columns]
+
+    ranked: pl.DataFrame = cs_rank_normalize(df, valid + ["label"])
+
+    daily_ic: pl.DataFrame = ranked.group_by("datetime").agg([
+        pl.corr(pl.col(n), pl.col("label")).alias(n) for n in valid
+    ])
+
+    records: list[dict] = []
+
+    for name in valid:
+        series: pl.Series = daily_ic[name].drop_nulls().drop_nans()
+        if series.is_empty():
+            continue
+
+        ic_mean: float = float(series.mean())
+        ic_std: float = float(series.std()) if len(series) > 1 else 0.0
+
+        records.append({
+            "factor": name,
+            "ic": ic_mean,
+            "ir": ic_mean / ic_std if ic_std else 0.0,
+            "days": len(series),
+        })
+
+    ic_df: pl.DataFrame = pl.DataFrame(records)
+    if ic_df.is_empty():
+        return ic_df
+
+    return ic_df.sort(pl.col("ic").abs(), descending=True)
+
+
+def compose_signal_on_df(
+    df: pl.DataFrame,
+    weights: dict[str, float]
+) -> pl.DataFrame:
+    """按给定权重把因子合成为信号"""
+    names: list[str] = [n for n in weights if n in df.columns]
+    if not names:
+        raise ValueError("数据中找不到任何待合成的因子列")
+
+    ranked: pl.DataFrame = cs_rank_normalize(df, names)
+
+    total: float = sum(abs(w) for w in weights.values())
+
+    score: pl.Expr = sum(
+        (pl.col(n).fill_null(0.0) * weights[n] for n in names),
+        start=pl.lit(0.0)
+    ) / total
+
+    return (
+        ranked
+        .with_columns(score.alias("signal"))
+        .select(["datetime", "vt_symbol", "signal"])
+        .drop_nulls()
+        .sort(["datetime", "vt_symbol"])
+    )
+
+
 def calculate_factor_ic(
     dataset: AlphaDataset,
     names: list[str],

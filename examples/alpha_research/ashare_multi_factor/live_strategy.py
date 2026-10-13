@@ -63,7 +63,7 @@ class AShareLiveStrategy(StrategyTemplate):
 
     # ---------------- 数据来源 ----------------
     lab_path: str = r"D:\WorkSpace\alpha_lab\ashare10y"
-    signal_name: str = "ashare_multi_factor_score"
+    signal_name: str = "walkforward"
 
     # ---------------- 组合构建参数 ----------------
     top_k: int = 10
@@ -92,8 +92,12 @@ class AShareLiveStrategy(StrategyTemplate):
 
     # ---------------- 交易参数 ----------------
     price_add: float = 0.02
-    rebalance_hour: int = 14
-    rebalance_minute: int = 50
+    # 回测是T日收盘算信号、T+1开盘成交。实盘要对齐就必须在开盘后调仓：
+    # 收盘后跑信号生产，次日开盘用当时的最新价下单。
+    # 若改成尾盘调仓，手上只有前一交易日的信号，比回测晚近一整个交易日，
+    # 对这种短周期反转因子损耗明显。
+    rebalance_hour: int = 9
+    rebalance_minute: int = 31
 
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
@@ -106,7 +110,7 @@ class AShareLiveStrategy(StrategyTemplate):
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute", "rebalance_now",
     ]
-    variables: list = ["signal_date", "position_count", "risk_level", "drawdown"]
+    variables: list = ["signal_date", "position_count", "risk_level", "drawdown", "pending_buy"]
 
     def __init__(self, strategy_engine, strategy_name, vt_symbols, setting) -> None:
         """构造函数"""
@@ -123,6 +127,10 @@ class AShareLiveStrategy(StrategyTemplate):
         self.signal_date: str = ""
         self.last_rebalance_date: str = ""
         self.bar_count: int = 0
+
+        # 待买入标志。调仓日只卖不买，次日确认现金到账后再买，
+        # 与回测口径一致，详见 rebalance 的说明
+        self.pending_buy: bool = False
 
         # 展示用变量
         self.position_count: int = 0
@@ -278,6 +286,8 @@ class AShareLiveStrategy(StrategyTemplate):
         else:
             if self.bar_count % self.rebalance_days == 0 or not self.get_pos_symbols():
                 self.rebalance(portfolio_value)
+            elif self.pending_buy:
+                self.execute_buy(portfolio_value)
 
             self.check_stop_loss()
 
@@ -304,21 +314,33 @@ class AShareLiveStrategy(StrategyTemplate):
 
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s)}
 
-        # 目标持仓数与单票金额
-        target_count, target_value = self.calculate_position_plan(portfolio_value)
-
-        # 买入
-        hold_count: int = len(pos_symbols) - len(sell_symbols)
-        buy_quantity: int = target_count - hold_count
-
-        available: float = self.get_available_cash()
-
+        # 只卖不买。卖单和买单同时发出时，买的时候还不知道卖成没成，
+        # 卖单因跌停或停牌未成交就会透支——回测实测20万本金下有21个交易日
+        # 现金为负、最低-15,564元。改为次日确认现金后再买。
         for vt_symbol in sell_symbols:
             self.set_target(vt_symbol, 0)
-            available += self.get_last_price(vt_symbol) * self.get_pos(vt_symbol) * 0.9985
 
-        if buy_quantity <= 0 or not self.risk.can_open():
+        self.pending_buy = True
+
+        # 手上没有持仓时没有卖单要等，可以当场建仓，不必白等一天
+        if not pos_symbols:
+            self.execute_buy(portfolio_value)
+
+    def execute_buy(self, portfolio_value: float) -> None:
+        """用实际到账的现金补仓，在调仓日的次日执行"""
+        self.pending_buy = False
+
+        if not self.risk.can_open():
             return
+
+        target_count, target_value = self.calculate_position_plan(portfolio_value)
+
+        buy_quantity: int = target_count - len(self.get_pos_symbols())
+        if buy_quantity <= 0:
+            return
+
+        # 只动用已经到账的现金，不预支未成交的卖出收入
+        available: float = self.get_available_cash()
 
         bought: int = 0
         for vt_symbol in sorted(self.signal_ranks, key=lambda s: self.signal_ranks[s]):

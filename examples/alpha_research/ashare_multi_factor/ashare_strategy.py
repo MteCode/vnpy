@@ -259,6 +259,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
         self.pending_buy = True
 
+        # 手上没有持仓时没有卖单要等，可以当场建仓，不必白等一天
+        if not pos_symbols:
+            self.execute_buy(bars, signal)
+
         # ---------- 3. 控制单票权重上限 ----------
         self.reduce_overweight(bars, self.get_portfolio_value())
 

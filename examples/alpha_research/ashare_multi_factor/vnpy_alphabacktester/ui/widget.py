@@ -385,6 +385,29 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.universe_combo.clear()
         self.universe_combo.addItems(self.backtester_engine.get_universe_names())
 
+        # 选中信号时自动把日期对齐到它的覆盖范围
+        self.signal_combo.currentTextChanged.connect(self.sync_date_to_signal)
+        self.sync_date_to_signal(self.signal_combo.currentText())
+
+    def sync_date_to_signal(self, signal_name: str) -> None:
+        """
+        把回测区间对齐到信号的覆盖范围
+
+        区间超出信号范围时策略会空转，统计指标被稀释却没有任何提示，
+        所以默认直接对齐，用户要改再自己改。
+        """
+        if not signal_name:
+            return
+
+        start, end, days = self.backtester_engine.get_signal_range(signal_name)
+        if not start:
+            return
+
+        self.start_date.setDate(QtCore.QDate.fromString(start, "yyyy-MM-dd"))
+        self.end_date.setDate(QtCore.QDate.fromString(end, "yyyy-MM-dd"))
+
+        self.log_edit.append(f"信号 {signal_name} 覆盖 {start} ~ {end}（{days}个交易日），日期已自动对齐")
+
     def start_backtesting(self) -> None:
         """开始回测"""
         signal_name: str = self.signal_combo.currentText()

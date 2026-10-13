@@ -109,6 +109,27 @@ class AlphaBacktesterEngine(BaseEngine):
         self.write_log(f"已加载研究实验室：{path}")
         return True
 
+    def get_signal_range(self, signal_name: str) -> tuple[str, str, int]:
+        """
+        获取信号覆盖的日期范围
+
+        回测区间超出信号范围时，超出的那些交易日策略拿不到信号、
+        直接空转，但回测照样会把它们算进总交易日和年化收益里，
+        得到一个被严重稀释、看不出问题的结果。
+        """
+        if not self.lab:
+            return "", "", 0
+
+        signal = self.lab.load_signal(signal_name)
+        if signal is None or signal.is_empty():
+            return "", "", 0
+
+        return (
+            str(signal["datetime"].min())[:10],
+            str(signal["datetime"].max())[:10],
+            signal["datetime"].n_unique(),
+        )
+
     def get_signal_names(self) -> list[str]:
         """获取已保存的信号列表"""
         if not self.lab:
@@ -181,7 +202,26 @@ class AlphaBacktesterEngine(BaseEngine):
             self.write_log(f"找不到信号：{signal_name}")
             return
 
-        self.write_log(f"已加载信号{signal_name}，共{signal.height}行")
+        sig_start: str = str(signal["datetime"].min())[:10]
+        sig_end: str = str(signal["datetime"].max())[:10]
+        sig_days: int = signal["datetime"].n_unique()
+
+        self.write_log(
+            f"已加载信号{signal_name}，共{signal.height}行，"
+            f"覆盖 {sig_start} ~ {sig_end}（{sig_days}个交易日）"
+        )
+
+        # 回测区间超出信号范围时告警。超出的日子策略拿不到信号会空转，
+        # 但这些天照样计入总交易日和年化收益，把结果稀释得看不出问题
+        bt_start: str = setting["start"].strftime("%Y-%m-%d")
+        bt_end: str = setting["end"].strftime("%Y-%m-%d")
+
+        if bt_start < sig_start or bt_end > sig_end:
+            self.write_log(
+                f"警告：回测区间 {bt_start} ~ {bt_end} 超出信号覆盖范围。"
+                f"范围外的交易日策略拿不到信号会空转，但仍计入统计指标，"
+                f"结果会被稀释。建议把区间改为 {sig_start} ~ {sig_end}"
+            )
 
         # 组织股票池
         universe: str = setting["universe"]

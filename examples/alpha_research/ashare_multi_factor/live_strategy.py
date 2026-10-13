@@ -1,0 +1,519 @@
+"""
+A股多因子选股策略（实盘版）
+
+与回测版 ashare_strategy.AShareMultiFactorStrategy 共用同一套调仓逻辑和风控，
+区别只在运行环境：
+
+    回测版  继承 vnpy.alpha.AlphaStrategy，配 vnpy.alpha 的回测引擎
+    实盘版  继承 vnpy_portfoliostrategy.StrategyTemplate，配实盘引擎与网关
+
+委托、成交、持仓、资金都走 vnpy 的事件引擎，因此在 VeighNa Trader 界面的
+委托/成交/持仓/资金监控里能看到完整明细。
+
+三处必须适配的差异
+------------------
+1. 价格口径
+   回测喂的是后复权K线，一手金额要用另存的真实价换算；
+   实盘拿到的行情本来就是真实价，不需要任何换算，下单量天然是整数。
+   StrategyTemplate.set_target 也只接受 int。
+
+2. 信号来源
+   回测由引擎注入信号，实盘要自己从研究实验室读当日信号文件。
+   信号由命令行脚本在收盘后生成，策略只负责读取。
+
+3. 可用资金
+   回测有 get_cash_available()，实盘要从网关推送的账户数据取。
+
+交易时点
+--------
+日线策略不可能"按收盘价成交"——收盘时已经没法下单了。
+实盘在 rebalance_time（默认14:50）用最新价计算并发出委托，
+这十分钟的价差是日线策略无法回避的滑点来源，回测里对应的是
+T日收盘发单、T+1开盘成交的那段跳空。
+"""
+
+from collections import defaultdict
+from datetime import datetime, time
+from pathlib import Path
+
+from vnpy.trader.constant import Direction, Interval
+from vnpy.trader.object import BarData, TickData, TradeData
+from vnpy.trader.utility import floor_to
+
+from vnpy_portfoliostrategy import StrategyTemplate
+from vnpy_portfoliostrategy.utility import PortfolioBarGenerator
+
+from download_common import BOARD_LIMIT_PCT, get_board
+from risk_manager import RiskManager
+
+
+class AShareLiveStrategy(StrategyTemplate):
+    """A股多因子选股策略（实盘）"""
+
+    author = "ashare_multi_factor"
+
+    # ---------------- 数据来源 ----------------
+    lab_path: str = r"D:\WorkSpace\alpha_lab\ashare10y"
+    signal_name: str = "ashare_multi_factor_score"
+
+    # ---------------- 组合构建参数 ----------------
+    top_k: int = 10
+    n_drop: int = 2
+    buffer_ratio: float = 1.5
+    rebalance_days: int = 5
+    min_days: int = 5
+    max_weight: float = 0.15
+    cash_ratio: float = 0.95
+
+    # ---------------- A股交易规则参数 ----------------
+    min_volume: int = 100
+    min_turnover: float = 5_000_000
+    min_order_value: float = 10_000
+
+    # ---------------- 风控参数 ----------------
+    stop_loss: float = -0.15
+    max_drawdown: float = -0.12
+    reduce_drawdown: float = -0.08
+    reduce_scale: float = 0.5
+    cooldown_days: int = 10
+
+    # ---------------- 交易参数 ----------------
+    price_add: float = 0.02
+    rebalance_hour: int = 14
+    rebalance_minute: int = 50
+
+    parameters: list = [
+        "lab_path", "signal_name",
+        "top_k", "n_drop", "rebalance_days", "min_days",
+        "max_weight", "cash_ratio", "min_order_value", "min_turnover",
+        "stop_loss", "max_drawdown", "reduce_drawdown",
+        "price_add", "rebalance_hour", "rebalance_minute",
+    ]
+    variables: list = ["signal_date", "position_count", "risk_level", "drawdown"]
+
+    def __init__(self, strategy_engine, strategy_name, vt_symbols, setting) -> None:
+        """构造函数"""
+        super().__init__(strategy_engine, strategy_name, vt_symbols, setting)
+
+        self.holding_days: defaultdict = defaultdict(int)
+        self.entry_prices: dict[str, float] = {}
+        self.pre_closes: dict[str, float] = {}
+        self.last_prices: dict[str, float] = {}
+
+        self.exit_symbols: set[str] = set()
+
+        self.signal_ranks: dict[str, int] = {}
+        self.signal_date: str = ""
+        self.last_rebalance_date: str = ""
+        self.bar_count: int = 0
+
+        # 展示用变量
+        self.position_count: int = 0
+        self.risk_level: str = "normal"
+        self.drawdown: float = 0
+
+        self.risk: RiskManager = RiskManager(
+            stop_loss=self.stop_loss,
+            max_drawdown=self.max_drawdown,
+            reduce_drawdown=self.reduce_drawdown,
+            reduce_scale=self.reduce_scale,
+            cooldown_days=self.cooldown_days,
+        )
+
+        # 日线由tick合成，收盘时刻触发
+        self.pbg: PortfolioBarGenerator = PortfolioBarGenerator(
+            self.on_bars, 0, None, Interval.DAILY, daily_end=time(15, 0)
+        )
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+    def on_init(self) -> None:
+        """初始化"""
+        self.write_log("策略初始化，开始加载信号")
+        self.load_signal()
+        self.write_log(f"初始化完成，信号日期 {self.signal_date}，共{len(self.signal_ranks)}只")
+
+    def on_start(self) -> None:
+        """启动"""
+        self.write_log("策略启动")
+
+    def on_stop(self) -> None:
+        """停止"""
+        self.write_log("策略停止")
+
+    # ------------------------------------------------------------------
+    # 信号
+    # ------------------------------------------------------------------
+    def load_signal(self) -> None:
+        """
+        从研究实验室读取最新一期信号
+
+        信号由命令行脚本在收盘后算好写盘，策略只负责读取。
+        取文件里最新的那个日期，若该日期早于今天会在日志里提示，
+        避免拿着过期信号交易而不自知。
+        """
+        import polars as pl
+
+        file_path: Path = Path(self.lab_path) / "signal" / f"{self.signal_name}.parquet"
+
+        if not file_path.exists():
+            self.write_log(f"信号文件不存在：{file_path}")
+            return
+
+        df: pl.DataFrame = pl.read_parquet(file_path)
+        if df.is_empty():
+            self.write_log("信号文件为空")
+            return
+
+        last_dt = df["datetime"].max()
+        self.signal_date = str(last_dt)[:10]
+
+        latest: pl.DataFrame = df.filter(pl.col("datetime") == last_dt).sort(
+            "signal", descending=True
+        )
+
+        self.signal_ranks = {s: i for i, s in enumerate(latest["vt_symbol"])}
+
+        today: str = datetime.now().strftime("%Y-%m-%d")
+        if self.signal_date < today:
+            self.write_log(
+                f"注意：信号日期为 {self.signal_date}，早于今天 {today}。"
+                f"请确认收盘后的信号生产任务已执行"
+            )
+
+    # ------------------------------------------------------------------
+    # 行情回调
+    # ------------------------------------------------------------------
+    def on_tick(self, tick: TickData) -> None:
+        """Tick回调"""
+        if tick.last_price:
+            self.last_prices[tick.vt_symbol] = tick.last_price
+
+        if tick.pre_close:
+            self.pre_closes[tick.vt_symbol] = tick.pre_close
+
+        self.pbg.update_tick(tick)
+
+        # 日线策略不等收盘，到点用最新价调仓
+        self.check_rebalance_time(tick.datetime)
+
+    def on_bars(self, bars: dict[str, BarData]) -> None:
+        """日线合成回调，仅用于更新收盘价与持仓天数"""
+        for vt_symbol, bar in bars.items():
+            if bar.close_price:
+                self.pre_closes[vt_symbol] = bar.close_price
+
+        for vt_symbol, pos in self.pos_data.items():
+            if pos:
+                self.holding_days[vt_symbol] += 1
+
+        self.bar_count += 1
+        self.put_event()
+
+    def check_rebalance_time(self, dt: datetime) -> None:
+        """到达调仓时刻时执行一次调仓"""
+        if not self.trading:
+            return
+
+        today: str = dt.strftime("%Y-%m-%d")
+        if self.last_rebalance_date == today:
+            return
+
+        if (dt.hour, dt.minute) < (self.rebalance_hour, self.rebalance_minute):
+            return
+
+        self.last_rebalance_date = today
+
+        self.load_signal()
+        self.run_strategy()
+
+    # ------------------------------------------------------------------
+    # 主逻辑
+    # ------------------------------------------------------------------
+    def run_strategy(self) -> None:
+        """执行一次完整的调仓与风控"""
+        if not self.signal_ranks:
+            self.write_log("没有可用信号，跳过本次调仓")
+            return
+
+        portfolio_value: float = self.get_portfolio_value()
+        if portfolio_value <= 0:
+            self.write_log("取不到账户资产，跳过本次调仓")
+            return
+
+        self.risk.update(portfolio_value)
+        self.risk_level = self.risk.level.value
+        self.drawdown = round(self.risk.drawdown * 100, 2)
+
+        self.sync_targets()
+
+        if self.risk.should_liquidate():
+            self.write_log(f"组合风控触发清仓：{self.risk.describe()}")
+            self.exit_symbols.update(self.get_pos_symbols())
+        else:
+            if self.bar_count % self.rebalance_days == 0 or not self.get_pos_symbols():
+                self.rebalance(portfolio_value)
+
+            self.check_stop_loss()
+
+        self.apply_exits()
+
+        self.position_count = len(self.get_pos_symbols())
+        self.rebalance_portfolio_with_prices()
+        self.put_event()
+
+    def rebalance(self, portfolio_value: float) -> None:
+        """按信号排名调整组合"""
+        pos_symbols: list[str] = self.get_pos_symbols()
+
+        # 卖出：已不在信号池的，以及排名跌出缓冲区的
+        sell_symbols: set[str] = {s for s in pos_symbols if s not in self.signal_ranks}
+
+        buffer_size: int = int(self.top_k * self.buffer_ratio)
+        outside: list[str] = [
+            s for s in pos_symbols
+            if s in self.signal_ranks and self.signal_ranks[s] >= buffer_size
+        ]
+        outside.sort(key=lambda s: self.signal_ranks[s], reverse=True)
+        sell_symbols.update(outside[: self.n_drop])
+
+        sell_symbols = {s for s in sell_symbols if self.is_sellable(s)}
+
+        # 目标持仓数与单票金额
+        target_count, target_value = self.calculate_position_plan(portfolio_value)
+
+        # 买入
+        hold_count: int = len(pos_symbols) - len(sell_symbols)
+        buy_quantity: int = target_count - hold_count
+
+        available: float = self.get_available_cash()
+
+        for vt_symbol in sell_symbols:
+            self.set_target(vt_symbol, 0)
+            available += self.get_last_price(vt_symbol) * self.get_pos(vt_symbol) * 0.9985
+
+        if buy_quantity <= 0 or not self.risk.can_open():
+            return
+
+        bought: int = 0
+        for vt_symbol in sorted(self.signal_ranks, key=lambda s: self.signal_ranks[s]):
+            if bought >= buy_quantity:
+                break
+
+            if self.get_pos(vt_symbol) or vt_symbol not in self.vt_symbols:
+                continue
+
+            if not self.is_buyable(vt_symbol, min(target_value, available)):
+                continue
+
+            price: float = self.get_last_price(vt_symbol)
+            volume: int = int(floor_to(min(target_value, available) / price, self.min_volume))
+
+            if volume < self.min_volume or price * volume < self.min_order_value:
+                continue
+
+            self.set_target(vt_symbol, volume)
+            available -= price * volume * 1.0005
+            bought += 1
+
+    def calculate_position_plan(self, portfolio_value: float) -> tuple[int, float]:
+        """
+        计算目标持仓数与单票金额
+
+        持仓数由资金规模反推：每笔委托不低于 min_order_value，
+        否则券商的最低佣金会把实际费率推高到名义费率的数倍。
+        风控降仓体现为持仓数减少，而不是缩小每笔金额。
+        """
+        budget: float = portfolio_value * self.cash_ratio
+
+        max_positions: int = int(budget / self.min_order_value) if self.min_order_value else self.top_k
+        base_count: int = max(1, min(self.top_k, max_positions))
+
+        target_value: float = budget / base_count
+        capped: float = portfolio_value * self.max_weight
+        if capped >= self.min_order_value:
+            target_value = min(target_value, capped)
+
+        scale: float = self.risk.get_position_scale()
+        return max(0, int(base_count * scale)), target_value
+
+    # ------------------------------------------------------------------
+    # 风控
+    # ------------------------------------------------------------------
+    def check_stop_loss(self) -> None:
+        """个股止损"""
+        for vt_symbol in self.get_pos_symbols():
+            if vt_symbol in self.exit_symbols:
+                continue
+
+            price: float = self.get_last_price(vt_symbol)
+            entry: float = self.entry_prices.get(vt_symbol, 0)
+
+            if not self.risk.check_stop_loss(price, entry):
+                continue
+
+            self.exit_symbols.add(vt_symbol)
+            self.write_log(
+                f"触发止损 {vt_symbol} 成本{entry:.2f} 现价{price:.2f} "
+                f"浮亏{price / entry - 1:.2%}"
+            )
+
+    def apply_exits(self) -> None:
+        """把待清仓意图落实到目标仓位，跌停与停牌时保留意图次日重试"""
+        for vt_symbol in list(self.exit_symbols):
+            if not self.get_pos(vt_symbol):
+                self.exit_symbols.discard(vt_symbol)
+                continue
+
+            if self.holding_days[vt_symbol] < 1:
+                continue
+
+            if self.is_limit_down(vt_symbol) or not self.get_last_price(vt_symbol):
+                continue
+
+            self.set_target(vt_symbol, 0)
+
+    # ------------------------------------------------------------------
+    # A股交易规则
+    # ------------------------------------------------------------------
+    def get_limit_pct(self, vt_symbol: str) -> float:
+        """涨跌幅限制比例"""
+        return BOARD_LIMIT_PCT[get_board(vt_symbol)]
+
+    def is_limit_up(self, vt_symbol: str) -> bool:
+        """是否涨停"""
+        pre_close: float = self.pre_closes.get(vt_symbol, 0)
+        price: float = self.get_last_price(vt_symbol)
+        if not pre_close or not price:
+            return False
+        return price >= pre_close * (1 + self.get_limit_pct(vt_symbol))
+
+    def is_limit_down(self, vt_symbol: str) -> bool:
+        """是否跌停"""
+        pre_close: float = self.pre_closes.get(vt_symbol, 0)
+        price: float = self.get_last_price(vt_symbol)
+        if not pre_close or not price:
+            return False
+        return price <= pre_close * (1 - self.get_limit_pct(vt_symbol))
+
+    def is_buyable(self, vt_symbol: str, budget: float) -> bool:
+        """是否可买"""
+        price: float = self.get_last_price(vt_symbol)
+        if not price:
+            return False
+
+        if self.is_limit_up(vt_symbol):
+            return False
+
+        # 买得起：一手的金额不能超过单票预算
+        return not (budget and price * self.min_volume > budget)
+
+    def is_sellable(self, vt_symbol: str) -> bool:
+        """是否可卖，含T+1与最短持有期"""
+        if not self.get_last_price(vt_symbol):
+            return False
+
+        if self.is_limit_down(vt_symbol):
+            return False
+
+        return self.holding_days[vt_symbol] >= max(self.min_days, 1)
+
+    # ------------------------------------------------------------------
+    # 成交回调
+    # ------------------------------------------------------------------
+    def on_trade(self, trade: TradeData) -> None:
+        """成交回调"""
+        if trade.direction == Direction.LONG:
+            old_pos: float = self.get_pos(trade.vt_symbol) - trade.volume
+            old_price: float = self.entry_prices.get(trade.vt_symbol, 0)
+            new_pos: float = old_pos + trade.volume
+
+            if new_pos > 0:
+                self.entry_prices[trade.vt_symbol] = (
+                    old_price * old_pos + trade.price * trade.volume
+                ) / new_pos
+
+            self.holding_days[trade.vt_symbol] = 0
+        elif not self.get_pos(trade.vt_symbol):
+            self.holding_days.pop(trade.vt_symbol, None)
+            self.entry_prices.pop(trade.vt_symbol, None)
+            self.exit_symbols.discard(trade.vt_symbol)
+
+        self.put_event()
+
+    # ------------------------------------------------------------------
+    # 账户与价格
+    # ------------------------------------------------------------------
+    def get_available_cash(self) -> float:
+        """从网关推送的账户数据取可用资金"""
+        main_engine = getattr(self.strategy_engine, "main_engine", None)
+        if not main_engine:
+            return 0
+
+        accounts = main_engine.get_all_accounts()
+        return sum(a.available for a in accounts) if accounts else 0
+
+    def get_holding_value(self) -> float:
+        """持仓市值，按最新价计算"""
+        return sum(
+            self.get_last_price(s) * pos
+            for s, pos in self.pos_data.items() if pos
+        )
+
+    def get_portfolio_value(self) -> float:
+        """账户总资产"""
+        return self.get_available_cash() + self.get_holding_value()
+
+    def get_last_price(self, vt_symbol: str) -> float:
+        """最新价"""
+        return self.last_prices.get(vt_symbol, 0)
+
+    # ------------------------------------------------------------------
+    # 辅助
+    # ------------------------------------------------------------------
+    def get_pos_symbols(self) -> list[str]:
+        """当前持仓代码"""
+        return [s for s, pos in self.pos_data.items() if pos > 0]
+
+    def sync_targets(self) -> None:
+        """目标仓位同步为实际持仓，避免历史目标残留"""
+        for vt_symbol in list(self.target_data.keys()):
+            self.set_target(vt_symbol, self.get_pos(vt_symbol))
+
+        for vt_symbol in self.get_pos_symbols():
+            self.set_target(vt_symbol, self.get_pos(vt_symbol))
+
+    def calculate_price(self, vt_symbol: str, direction: Direction, reference: float) -> float:
+        """调仓委托价，买入上浮、卖出下浮，提高成交概率"""
+        if direction == Direction.LONG:
+            return reference * (1 + self.price_add)
+        return reference * (1 - self.price_add)
+
+    def rebalance_portfolio_with_prices(self) -> None:
+        """
+        用最新价执行调仓
+
+        StrategyTemplate.rebalance_portfolio 需要一份K线字典作为参考价，
+        实盘这里用最新价构造，只取有行情的合约，与回测一致。
+        """
+        bars: dict[str, BarData] = {}
+        now: datetime = datetime.now()
+
+        for vt_symbol in set(list(self.target_data.keys()) + self.get_pos_symbols()):
+            price: float = self.get_last_price(vt_symbol)
+            if not price:
+                continue
+
+            symbol, exchange_str = vt_symbol.split(".")
+            from vnpy.trader.constant import Exchange
+
+            bars[vt_symbol] = BarData(
+                symbol=symbol, exchange=Exchange(exchange_str), datetime=now,
+                interval=Interval.DAILY,
+                open_price=price, high_price=price, low_price=price, close_price=price,
+                gateway_name="LIVE",
+            )
+
+        if bars:
+            self.rebalance_portfolio(bars)

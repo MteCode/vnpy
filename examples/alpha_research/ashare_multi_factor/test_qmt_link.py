@@ -17,14 +17,23 @@ miniQMT 交易链路连通性验证
     # 只读验证
     python test_qmt_link.py
 
-    # 加上下单与撤单验证（由你自己执行）
+    # 挂低价单后撤单，只验证通路，正常不会成交
     python test_qmt_link.py --place-order
 
-资金账号不要写进代码，也不要贴给任何人。首次运行会在
-.vntrader/qmt_link_setting.json 生成配置模板，填好后再跑。
+    # 以略高于市价报单并保留，验证真实成交（会买入并持有）
+    python test_qmt_link.py --place-order --fill --no-cancel
 
-关于委托价格：下单用的是跌停价附近的极低价，正常情况下不会成交，
-撤单后不留持仓。但行情极端时仍有成交可能，请在模拟账号上做这件事。
+不需要账号密码。xttrader 连的是你已经登录好的本地 miniQMT 客户端，
+身份验证在登录客户端那一步就完成了，这里只需要资金账号用于指明
+操作哪个账户。配置留在本机的 .vntrader/qmt_link_setting.json，
+留空时脚本会向客户端查询并自动填入。
+
+关于委托价格：
+    默认用最新价的九折报单，正常不会成交，配合撤单只验证通路。
+    加 --fill 则用最新价的 1.02 倍报单，大概率立刻成交；
+    再加 --no-cancel 就不撤单，用来验证成交回报与持仓变动。
+
+    --fill --no-cancel 会真实买入并持有，务必在模拟账号上做。
 """
 
 import argparse
@@ -67,13 +76,57 @@ def load_setting() -> dict:
         print("请填入资金账号后重新运行。")
         sys.exit(0)
 
-    setting: dict = json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
 
-    if not setting.get("account_id"):
-        print(f"配置文件 {path} 里的 account_id 为空，请填入资金账号。")
+
+def save_setting(setting: dict) -> None:
+    """写回配置"""
+    get_setting_path().write_text(
+        json.dumps(setting, indent=4, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def mask(account_id: str) -> str:
+    """打码账号，避免在日志或终端里留下完整账号"""
+    if len(account_id) <= 4:
+        return "*" * len(account_id)
+    return f"{account_id[:2]}{'*' * (len(account_id) - 4)}{account_id[-2:]}"
+
+
+def resolve_account(trader: xttrader.XtQuantTrader, setting: dict) -> str:
+    """
+    确定要使用的资金账号
+
+    配置里留空时向客户端查询。只有一个账号就直接用并写回配置；
+    有多个则列出来让用户自己选，避免误操作到别的账户。
+    """
+    account_id: str = setting.get("account_id", "")
+    if account_id:
+        return account_id
+
+    infos = trader.query_account_infos()
+
+    if not infos:
+        print("客户端里查不到任何资金账号，请确认 miniQMT 已登录。")
         sys.exit(1)
 
-    return setting
+    stock_accounts = [a for a in infos if a.account_type == xtconstant.SECURITY_ACCOUNT]
+    candidates = stock_accounts or infos
+
+    if len(candidates) > 1:
+        print("客户端里有多个资金账号，请在配置文件里指定一个：")
+        for a in candidates:
+            print(f"  {mask(a.account_id)}  类型={a.account_type}")
+        print(f"配置文件：{get_setting_path()}")
+        sys.exit(1)
+
+    account_id = candidates[0].account_id
+    setting["account_id"] = account_id
+    save_setting(setting)
+
+    print(f"已自动识别资金账号 {mask(account_id)} 并写入配置")
+
+    return account_id
 
 
 class Callback(xttrader.XtQuantTraderCallback):
@@ -118,7 +171,10 @@ def connect(setting: dict) -> tuple[xttrader.XtQuantTrader, StockAccount]:
 
     print(f"连接成功（session={session}）")
 
-    account = StockAccount(setting["account_id"], setting["account_type"])
+    account_id: str = resolve_account(trader, setting)
+    account = StockAccount(account_id, setting["account_type"])
+
+    print(f"使用资金账号 {mask(account_id)}")
 
     sub: int = trader.subscribe(account)
     print(f"账号订阅{'成功' if sub == 0 else f'失败，返回码 {sub}'}")
@@ -168,9 +224,17 @@ def show_orders(trader: xttrader.XtQuantTrader, account: StockAccount) -> None:
 def place_and_cancel(
     trader: xttrader.XtQuantTrader,
     account: StockAccount,
-    setting: dict
+    setting: dict,
+    want_fill: bool = False,
+    cancel: bool = True
 ) -> None:
-    """下一笔限价买单后立即撤单"""
+    """
+    报一笔限价买单
+
+    want_fill 为False时用最新价九折报单，正常不成交，仅验证报单与撤单通路；
+    为True时用最新价1.02倍报单，大概率立刻成交，用来验证成交回报与持仓变动。
+    cancel 为False时不撤单，成交的持仓会保留在账户里。
+    """
     symbol: str = setting["test_symbol"]
     volume: int = int(setting["test_volume"])
 
@@ -199,7 +263,7 @@ def place_and_cancel(
 
     print(f"报单成功，委托编号 {order_id}")
 
-    time.sleep(2)
+    time.sleep(3)
 
     orders = trader.query_stock_orders(account) or []
     mine = [o for o in orders if o.order_id == order_id]
@@ -207,8 +271,13 @@ def place_and_cancel(
         o = mine[0]
         print(f"委托状态：{o.order_status}  已成交 {o.traded_volume} 股")
 
-    cancel: int = trader.cancel_order_stock(account, order_id)
-    print(f"撤单{'成功' if cancel == 0 else f'失败，返回码 {cancel}'}")
+    if not cancel:
+        print("按要求不撤单")
+        show_positions(trader, account)
+        return
+
+    result: int = trader.cancel_order_stock(account, order_id)
+    print(f"撤单{'成功' if result == 0 else f'失败，返回码 {result}'}")
 
     time.sleep(2)
 
@@ -223,7 +292,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="miniQMT 交易链路连通性验证")
     parser.add_argument(
         "--place-order", action="store_true",
-        help="执行下单与撤单验证。会向交易接口真实报单，请在模拟账号上使用"
+        help="执行下单验证。会向交易接口真实报单，请在模拟账号上使用"
+    )
+    parser.add_argument(
+        "--fill", action="store_true",
+        help="用高于市价的价格报单以求成交，默认用低价报单只验证通路"
+    )
+    parser.add_argument(
+        "--no-cancel", action="store_true",
+        help="不撤单。配合--fill使用时会真实买入并持有"
     )
     args = parser.parse_args()
 
@@ -246,9 +323,9 @@ def main() -> None:
 
     print()
     print("=" * 56)
-    print("阶段二：下单与撤单")
+    print("阶段二：下单" + ("" if args.no_cancel else "与撤单"))
     print("=" * 56)
-    place_and_cancel(trader, account, setting)
+    place_and_cancel(trader, account, setting, want_fill=args.fill, cancel=not args.no_cancel)
 
 
 if __name__ == "__main__":

@@ -25,12 +25,14 @@ vnpy_qmt 的行情走 xtdata 本地客户端、交易走 xttrader，不需要 to
 排名之外的股票不会被买入，但已持仓的会被带上以便正常卖出。
 """
 
+import shutil
 import sys
 from pathlib import Path
 
 from vnpy.event import EventEngine
 from vnpy.trader.engine import MainEngine
 from vnpy.trader.ui import MainWindow, create_qapp
+from vnpy.trader.utility import TRADER_DIR
 
 from vnpy_portfoliostrategy import PortfolioStrategyApp
 from vnpy_qmt import QmtGateway
@@ -45,6 +47,32 @@ UNIVERSE_SIZE: int = 100
 
 LAB_PATH: str = r"D:\WorkSpace\alpha_lab\ashare10y"
 SIGNAL_NAME: str = "ashare_multi_factor_score"
+
+
+# 策略引擎只从 <TRADER_DIR>/strategies 加载策略类，而本项目的策略文件
+# 放在示例目录里。每次改完手工拷贝太容易忘，启动时自动同步一次。
+STRATEGY_FILES: list[str] = [
+    "live_strategy.py",
+    "risk_manager.py",
+    "download_common.py",
+]
+
+
+def install_strategies() -> None:
+    """把策略文件同步到vnpy的策略目录"""
+    src_dir: Path = Path(__file__).parent
+    dst_dir: Path = Path(TRADER_DIR) / "strategies"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    for name in STRATEGY_FILES:
+        src: Path = src_dir / name
+        if not src.exists():
+            print(f"缺少策略文件：{src}")
+            continue
+
+        shutil.copy2(src, dst_dir / name)
+
+    print(f"策略文件已同步到 {dst_dir}")
 
 
 def load_universe() -> list[str]:
@@ -80,6 +108,8 @@ def load_universe() -> list[str]:
 
 def main() -> None:
     """主函数"""
+    install_strategies()
+
     universe: list[str] = load_universe()
 
     qapp = create_qapp()

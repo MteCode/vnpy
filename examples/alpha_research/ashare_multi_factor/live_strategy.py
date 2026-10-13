@@ -74,6 +74,10 @@ class AShareLiveStrategy(StrategyTemplate):
     max_weight: float = 0.15
     cash_ratio: float = 0.95
 
+    # 策略只使用账户中不超过该金额的部分，0表示用全部资金。
+    # 账户里有1000万但只想先拿10万跑策略时用这个，比压 max_weight 直观。
+    max_capital: float = 0
+
     # ---------------- A股交易规则参数 ----------------
     min_volume: int = 100
     min_turnover: float = 5_000_000
@@ -98,7 +102,7 @@ class AShareLiveStrategy(StrategyTemplate):
     parameters: list = [
         "lab_path", "signal_name",
         "top_k", "n_drop", "rebalance_days", "min_days",
-        "max_weight", "cash_ratio", "min_order_value", "min_turnover",
+        "max_weight", "cash_ratio", "max_capital", "min_order_value", "min_turnover",
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute", "rebalance_now",
     ]
@@ -257,6 +261,10 @@ class AShareLiveStrategy(StrategyTemplate):
         if portfolio_value <= 0:
             self.write_log("取不到账户资产，跳过本次调仓")
             return
+
+        # 只动用限定的那部分资金，回撤与仓位都按这个基数算
+        if self.max_capital:
+            portfolio_value = min(portfolio_value, self.max_capital)
 
         self.risk.update(portfolio_value)
         self.risk_level = self.risk.level.value

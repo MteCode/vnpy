@@ -32,6 +32,7 @@ A股多因子选股策略（实盘版）
 T日收盘发单、T+1开盘成交的那段跳空。
 """
 
+import sys
 from collections import defaultdict
 from datetime import datetime, time
 from pathlib import Path
@@ -43,8 +44,16 @@ from vnpy.trader.utility import floor_to
 from vnpy_portfoliostrategy import StrategyTemplate
 from vnpy_portfoliostrategy.utility import PortfolioBarGenerator
 
-from download_common import BOARD_LIMIT_PCT, get_board
-from risk_manager import RiskManager
+# 策略引擎是以 strategies.live_strategy 的形式导入本模块的，而vnpy只把
+# TRADER_DIR 加进了sys.path、没加其下的strategies目录，因此同目录的
+# risk_manager 和 download_common 用绝对导入会失败。引擎又会把导入异常
+# 静默吞掉，表现为策略类压根不出现在列表里、没有任何报错。
+# 这里显式把本文件所在目录加进sys.path。
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+
+from download_common import BOARD_LIMIT_PCT, get_board      # noqa: E402
+from risk_manager import RiskManager                         # noqa: E402
 
 
 class AShareLiveStrategy(StrategyTemplate):
@@ -82,12 +91,16 @@ class AShareLiveStrategy(StrategyTemplate):
     rebalance_hour: int = 14
     rebalance_minute: int = 50
 
+    # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
+    # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
+    rebalance_now: int = 0
+
     parameters: list = [
         "lab_path", "signal_name",
         "top_k", "n_drop", "rebalance_days", "min_days",
         "max_weight", "cash_ratio", "min_order_value", "min_turnover",
         "stop_loss", "max_drawdown", "reduce_drawdown",
-        "price_add", "rebalance_hour", "rebalance_minute",
+        "price_add", "rebalance_hour", "rebalance_minute", "rebalance_now",
     ]
     variables: list = ["signal_date", "position_count", "risk_level", "drawdown"]
 
@@ -179,7 +192,8 @@ class AShareLiveStrategy(StrategyTemplate):
         if self.signal_date < today:
             self.write_log(
                 f"注意：信号日期为 {self.signal_date}，早于今天 {today}。"
-                f"请确认收盘后的信号生产任务已执行"
+                f"日线策略用昨收算信号是正常的，但若相差多个交易日，"
+                f"说明收盘后的信号生产任务没有执行，此时下单等于用过期排名交易"
             )
 
     # ------------------------------------------------------------------
@@ -220,8 +234,10 @@ class AShareLiveStrategy(StrategyTemplate):
         if self.last_rebalance_date == today:
             return
 
-        if (dt.hour, dt.minute) < (self.rebalance_hour, self.rebalance_minute):
-            return
+        # rebalance_now 为调试开关，置1时不等调仓时点，收到行情就调一次
+        if not self.rebalance_now:
+            if (dt.hour, dt.minute) < (self.rebalance_hour, self.rebalance_minute):
+                return
 
         self.last_rebalance_date = today
 

@@ -83,6 +83,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # 权重上限与最低委托冲突的告警只输出一次
         self.weight_warned: bool = False
 
+        # 待买入标志。调仓日只卖不买，次日用实际到账的现金再买，
+        # 原因见 rebalance 的说明
+        self.pending_buy: bool = False
+
         self.risk: RiskManager = RiskManager(
             stop_loss=self.stop_loss,
             max_drawdown=self.max_drawdown,
@@ -138,7 +142,11 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 self.liquidate_all()
             else:
                 if self.bar_count % self.rebalance_days == 0:
+                    # 调仓日只卖不买
                     self.rebalance(bars, signal)
+                elif self.pending_buy:
+                    # 调仓次日，卖单已撮合、现金确定，此时才买
+                    self.execute_buy(bars, signal)
 
                 # 个股止损每日检查，优先级高于调仓
                 self.check_stop_loss(bars)
@@ -236,44 +244,64 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         # 1.3 过滤掉当日不可卖出的股票（停牌、跌停、未满最短持有期）
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s, bars)}
 
-        # ---------- 2. 计算持仓数与单票金额 ----------
+        # ---------- 2. 执行卖出，本日不买 ----------
+        #
+        # 卖单和买单如果在同一天发出，会在次日开盘同时撮合，
+        # 买的时候还不知道卖成没成。若卖单因跌停或停牌未成交而买单成交，
+        # 现金就会透支——实测8年回测里有21天现金为负、最低-15,564元。
+        # 20万规模下单票占9.5%，一只卖不掉就能穿；1000万口径单票占比小，
+        # 所以早先的验证没暴露这个问题。
+        #
+        # 因此调仓日只卖，次日卖单撮合完、现金确定后再买。
+        # 卖单没成交就少买，天然不会透支，代价是补仓慢一天。
+        for vt_symbol in sell_symbols:
+            self.set_target(vt_symbol, 0)
+
+        self.pending_buy = True
+
+        # ---------- 3. 控制单票权重上限 ----------
+        self.reduce_overweight(bars, self.get_portfolio_value())
+
+    def execute_buy(self, bars: dict[str, BarData], signal: pl.DataFrame) -> None:
+        """
+        用实际到账的现金补仓
+
+        在调仓日的次日执行，此时卖单已经撮合，可用现金是确定的。
+        """
+        self.pending_buy = False
+
+        if not self.risk.can_open():
+            return
+
         portfolio_value: float = self.get_portfolio_value()
         scale: float = self.risk.get_position_scale()
 
         target_count, target_value = self.calculate_position_plan(portfolio_value, scale)
 
-        # ---------- 3. 生成买入清单 ----------
-        hold_count: int = len(pos_symbols) - len(sell_symbols)
-        buy_quantity: int = target_count - hold_count
+        pos_symbols: list[str] = self.get_pos_symbols()
+        buy_quantity: int = target_count - len(pos_symbols)
+
+        if buy_quantity <= 0:
+            return
+
+        signal_symbols: list[str] = list(signal["vt_symbol"])
 
         buy_symbols: list[str] = []
+        for vt_symbol in signal_symbols:
+            if len(buy_symbols) >= buy_quantity:
+                break
 
-        if buy_quantity > 0 and self.risk.can_open():
-            for vt_symbol in signal_symbols:
-                if len(buy_symbols) >= buy_quantity:
-                    break
+            if self.get_pos(vt_symbol):
+                continue
 
-                if self.get_pos(vt_symbol):
-                    continue
+            if not self.is_buyable(vt_symbol, bars, target_value):
+                continue
 
-                if not self.is_buyable(vt_symbol, bars, target_value):
-                    continue
+            buy_symbols.append(vt_symbol)
 
-                buy_symbols.append(vt_symbol)
-
-        # ---------- 4. 执行卖出 ----------
+        # 只动用已经到账的现金，不预支任何未成交的卖出收入
         available: float = self.get_cash_available()
 
-        for vt_symbol in sell_symbols:
-            bar: BarData = bars[vt_symbol]
-
-            volume: float = self.get_pos(vt_symbol)
-            self.set_target(vt_symbol, 0)
-
-            # 估算卖出后可用的现金（回测引擎在下一个交易日开盘才实际成交）
-            available += bar.close_price * volume * (1 - self.close_rate)
-
-        # ---------- 5. 执行买入 ----------
         for vt_symbol in buy_symbols:
             bar = bars[vt_symbol]
 
@@ -286,9 +314,6 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             self.set_target(vt_symbol, volume)
 
             available -= self.get_notional(bar, volume) * (1 + self.open_rate)
-
-        # ---------- 6. 控制单票权重上限 ----------
-        self.reduce_overweight(bars, portfolio_value)
 
     def calculate_position_plan(self, portfolio_value: float, scale: float = 1.0) -> tuple[int, float]:
         """

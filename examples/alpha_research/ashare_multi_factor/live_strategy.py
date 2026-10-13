@@ -99,6 +99,20 @@ class AShareLiveStrategy(StrategyTemplate):
     rebalance_hour: int = 9
     rebalance_minute: int = 31
 
+    # 卖单发出后，等它们成交再买。
+    # 回测受引擎限制只能把买入推到次日（卖买同时撮合、无从得知卖成没成），
+    # 实盘没有这个限制：A股卖出资金当日可用，卖完确认到账就能买。
+    # 因此实盘不必白等一天，回测相应地偏保守。
+    #
+    # buy_wait_seconds   卖单最长等待时间。有卖单因跌停或停牌挂着不动时，
+    #                    等够这么久就用已到账的现金先买，不整轮放弃。
+    # cash_settle_seconds 卖单都成交后，再等账户资金刷新一轮。
+    #                    vnpy_qmt 每7秒才查一次账户，成交回报是即时的但
+    #                    可用资金是滞后的，立刻读会拿到卖出前的旧现金、
+    #                    白白少买。宁可多等十几秒。
+    buy_wait_seconds: int = 120
+    cash_settle_seconds: int = 15
+
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
     rebalance_now: int = 0
@@ -108,7 +122,8 @@ class AShareLiveStrategy(StrategyTemplate):
         "top_k", "n_drop", "rebalance_days", "min_days",
         "max_weight", "cash_ratio", "max_capital", "min_order_value", "min_turnover",
         "stop_loss", "max_drawdown", "reduce_drawdown",
-        "price_add", "rebalance_hour", "rebalance_minute", "rebalance_now",
+        "price_add", "rebalance_hour", "rebalance_minute",
+        "buy_wait_seconds", "cash_settle_seconds", "rebalance_now",
     ]
     variables: list = ["signal_date", "position_count", "risk_level", "drawdown", "pending_buy"]
 
@@ -131,6 +146,7 @@ class AShareLiveStrategy(StrategyTemplate):
         # 待买入标志。调仓日只卖不买，次日确认现金到账后再买，
         # 与回测口径一致，详见 rebalance 的说明
         self.pending_buy: bool = False
+        self.sell_sent_at: datetime | None = None
 
         # 展示用变量
         self.position_count: int = 0
@@ -224,6 +240,9 @@ class AShareLiveStrategy(StrategyTemplate):
         # 日线策略不等收盘，到点用最新价调仓
         self.check_rebalance_time(tick.datetime)
 
+        # 卖单成交后同场买入
+        self.check_pending_buy()
+
     def on_bars(self, bars: dict[str, BarData]) -> None:
         """日线合成回调，仅用于更新收盘价与持仓天数"""
         for vt_symbol, bar in bars.items():
@@ -256,6 +275,43 @@ class AShareLiveStrategy(StrategyTemplate):
         self.load_signal()
         self.run_strategy()
 
+    def check_pending_buy(self) -> None:
+        """
+        卖单处理完后执行买入
+
+        没有活动委托说明卖单都已成交或撤销，现金是确定的，再等
+        cash_settle_seconds 让网关把可用资金刷新过来就可以买。
+        若有卖单因跌停或停牌挂着不动，等够 buy_wait_seconds 就用已到账的
+        现金先买——反正只动用实际到账的钱，不会透支。
+
+        等待时长用本机时钟而不是行情时间戳：tick.datetime 带时区，
+        和 datetime.now() 相减会直接抛 TypeError。
+        """
+        if not self.trading or not self.pending_buy:
+            return
+
+        waited: float = (
+            (datetime.now() - self.sell_sent_at).total_seconds()
+            if self.sell_sent_at else self.buy_wait_seconds
+        )
+
+        if self.active_orderids:
+            if waited < self.buy_wait_seconds:
+                return
+
+            self.write_log(f"仍有{len(self.active_orderids)}笔卖单未成交，用已到账资金先买")
+        elif waited < self.cash_settle_seconds:
+            # 卖单都处理完了，但账户资金可能还没刷新，再等一轮
+            return
+
+        portfolio_value: float = self.get_portfolio_value()
+        if portfolio_value <= 0:
+            return
+
+        self.execute_buy(portfolio_value)
+        self.rebalance_portfolio_with_prices()
+        self.put_event()
+
     # ------------------------------------------------------------------
     # 主逻辑
     # ------------------------------------------------------------------
@@ -286,8 +342,6 @@ class AShareLiveStrategy(StrategyTemplate):
         else:
             if self.bar_count % self.rebalance_days == 0 or not self.get_pos_symbols():
                 self.rebalance(portfolio_value)
-            elif self.pending_buy:
-                self.execute_buy(portfolio_value)
 
             self.check_stop_loss()
 
@@ -314,20 +368,22 @@ class AShareLiveStrategy(StrategyTemplate):
 
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s)}
 
-        # 只卖不买。卖单和买单同时发出时，买的时候还不知道卖成没成，
+        # 先只发卖单。卖买同时发出时，下买单那一刻还不知道卖成没成，
         # 卖单因跌停或停牌未成交就会透支——回测实测20万本金下有21个交易日
-        # 现金为负、最低-15,564元。改为次日确认现金后再买。
+        # 现金为负、最低-15,564元。买入交给 check_pending_buy，
+        # 等卖单成交、现金到账后同场执行。
         for vt_symbol in sell_symbols:
             self.set_target(vt_symbol, 0)
 
         self.pending_buy = True
+        self.sell_sent_at = datetime.now()
 
-        # 手上没有持仓时没有卖单要等，可以当场建仓，不必白等一天
-        if not pos_symbols:
+        # 没有卖单要等就直接买，不必空转一轮
+        if not sell_symbols:
             self.execute_buy(portfolio_value)
 
     def execute_buy(self, portfolio_value: float) -> None:
-        """用实际到账的现金补仓，在调仓日的次日执行"""
+        """用实际到账的现金补仓，由 check_pending_buy 在卖单成交后调用"""
         self.pending_buy = False
 
         if not self.risk.can_open():

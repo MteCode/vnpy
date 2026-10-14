@@ -78,7 +78,7 @@ def make_strategy(
     obj.set_target = lambda s, v: obj.targets.__setitem__(s, v)
     obj.get_pos = lambda s: obj.pos_data.get(s, 0)
     obj.get_pos_symbols = lambda: [s for s, v in obj.pos_data.items() if v]
-    obj.is_sellable = lambda s: True
+    obj.is_sellable = lambda s, hard_exit=False: True
     obj.strategy_engine = FakeEngine(FakeMainEngine())
     obj.write_log = obj.logs.append
     obj.put_event = lambda: None
@@ -1066,3 +1066,49 @@ def test_refresh_pool_leaves_broker_holdings_alone_when_not_adopting() -> None:
     s.adopt_broker_pos = 1
     s.refresh_pool()
     assert s.vt_symbols == ["000001.SZSE"]
+
+
+def test_st_exit_ignores_min_days_but_respects_t_plus_one() -> None:
+    """
+    ST 只受 T+1 约束，不受最短持有期约束
+
+    2026-10-14 买进的7只 ST，按 min_days=5 要拿到 10/20 才能卖。
+    最短持有期是策略的偏好，剔除 ST 是硬性条件，和止损一样只看 T+1。
+    """
+    s = make_st_strategy()
+    s.min_days = 5
+    s.current_day = "2026-10-15"
+    s.tick_days = {"603359.SSE": "2026-10-15"}
+    s.last_prices = {"603359.SSE": 2.0}
+    s.pre_closes = {"603359.SSE": 2.0}
+
+    s.holding_days = defaultdict(int, {"603359.SSE": 1})
+    assert s.is_sellable("603359.SSE") is False, "普通卖出仍受最短持有期约束"
+    assert s.is_sellable("603359.SSE", hard_exit=True) is True, "ST 次日就该能卖"
+
+    s.holding_days["603359.SSE"] = 0
+    assert s.is_sellable("603359.SSE", hard_exit=True) is False, "当天买的仍受T+1约束"
+
+
+def test_rebalance_sells_st_bought_yesterday() -> None:
+    """
+    昨天买的 ST，今天调仓就要卖出
+
+    这是 2026-10-15 早上的实际情形：持有天数=1，min_days=5。
+    """
+    held = ["603359.SSE", "600000.SSE"]
+
+    s = make_strategy(pos={h: 100 for h in held}, ranks={"600000.SSE": 0})
+    s.strategy_engine = FakeEngine(FakeMainEngine(names=ST_NAMES))
+    s.min_days = 5
+    s.current_day = "2026-10-15"
+    s.tick_days = {h: "2026-10-15" for h in held}
+    s.last_prices = {h: 10.0 for h in held}
+    s.pre_closes = {h: 10.0 for h in held}
+    s.holding_days = defaultdict(int, {h: 1 for h in held})
+    del s.is_sellable                                    # 用真实的可卖判断
+
+    s.rebalance(200_000)
+
+    sold = {k for k, v in s.targets.items() if v == 0}
+    assert sold == {"603359.SSE"}, f"只该卖 ST，实际 {sold}"

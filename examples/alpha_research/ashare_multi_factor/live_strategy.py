@@ -741,12 +741,16 @@ class AShareLiveStrategy(StrategyTemplate):
         outside.sort(key=lambda s: self.signal_ranks[s], reverse=True)
         sell_symbols.update(outside[: self.n_drop])
 
-        # ST 无条件卖出，不占 n_drop 的名额。信号本应已剔除 ST，这里不依赖
-        # 它：信号是前一晚生产的，戴帽可能就发生在今天
-        sell_symbols.update(self.get_held_st())
+        # ST 无条件卖出，不占 n_drop 的名额，也不受最短持有期约束（只受T+1）。
+        # 信号本应已剔除 ST，这里不依赖它：信号是前一晚生产的，戴帽可能就
+        # 发生在今天
+        held_st: set[str] = set(self.get_held_st())
+        sell_symbols.update(held_st)
 
         # ST 跌停时卖不出去，留着明天再试——持有 ST 会让明天继续触发调仓
-        sell_symbols = {s for s in sell_symbols if self.is_sellable(s)}
+        sell_symbols = {
+            s for s in sell_symbols if self.is_sellable(s, hard_exit=s in held_st)
+        }
 
         # 先只发卖单。卖买同时发出时，下买单那一刻还不知道卖成没成，
         # 卖单因跌停或停牌未成交就会透支——回测实测20万本金下有21个交易日
@@ -940,15 +944,23 @@ class AShareLiveStrategy(StrategyTemplate):
         # 买得起：一手的金额不能超过单票预算
         return not (budget and price * self.min_volume > budget)
 
-    def is_sellable(self, vt_symbol: str) -> bool:
-        """是否可卖，含T+1与最短持有期"""
+    def is_sellable(self, vt_symbol: str, hard_exit: bool = False) -> bool:
+        """
+        是否可卖，含T+1与最短持有期
+
+        hard_exit 为 True 时只受 T+1 约束、不受最短持有期约束，和止损一样。
+        最短持有期是策略的偏好（少折腾），剔除 ST 是硬性条件，硬性条件优先：
+        2026-10-14 买进的7只 ST，按 min_days=5 要拿到 10/20 才能卖。
+        """
         if not self.has_fresh_price(vt_symbol):
             return False
 
         if self.is_limit_down(vt_symbol):
             return False
 
-        return self.holding_days[vt_symbol] >= max(self.min_days, 1)
+        min_days: int = 1 if hard_exit else max(self.min_days, 1)
+
+        return self.holding_days[vt_symbol] >= min_days
 
     # ------------------------------------------------------------------
     # 成交回调

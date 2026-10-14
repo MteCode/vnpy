@@ -11,6 +11,8 @@
     2. 菜单「功能」->「组合策略」，添加 AShareLiveStrategy
     3. 委托、成交、持仓、资金在主界面的监控表里实时可见
 
+策略日志会写进 .vntrader/log/vt_<日期>.log，便于事后复盘。
+
 为什么用 vnpy_qmt 而不是 vnpy_xt
 --------------------------------
 vnpy_xt 面向迅投研付费数据服务，行情端会启动 xtdc 服务并要求 token，
@@ -38,6 +40,7 @@ from vnpy.trader.ui import MainWindow, create_qapp
 from vnpy.trader.utility import TRADER_DIR
 
 from vnpy_portfoliostrategy import PortfolioStrategyApp
+from vnpy_portfoliostrategy.base import EVENT_PORTFOLIO_LOG
 from vnpy_qmt import QmtGateway
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -183,6 +186,13 @@ def main() -> None:
     main_engine.add_gateway(QmtGateway)
     main_engine.add_app(PortfolioStrategyApp)
     main_engine.add_app(AlphaBacktesterApp)
+
+    # 策略的 write_log 发的是 EVENT_PORTFOLIO_LOG，而 LogEngine 默认只注册
+    # EVENT_LOG——策略日志只进界面的日志窗口，不落盘。事后复盘时
+    # .vntrader/log/vt_*.log 里一条策略日志都没有，只能去券商端反查。
+    log_engine = main_engine.get_engine("log")
+    if log_engine:
+        log_engine.register_log(EVENT_PORTFOLIO_LOG)
 
     main_window: MainWindow = MainWindow(main_engine, event_engine)
     main_window.showMaximized()

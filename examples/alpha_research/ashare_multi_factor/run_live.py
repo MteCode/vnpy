@@ -228,9 +228,33 @@ def refresh_strategy_universe(universe: list[str]) -> None:
         save_json(filename, setting)
 
 
+def restore_file_log() -> None:
+    """
+    把被 vnpy.alpha 删掉的日志文件输出加回来
+
+    loguru 的 logger 是全局共享的。vnpy.trader.logger 导入时加了文件输出，
+    随后导入的 vnpy.alpha.logger（回测界面要用）第一行就是 logger.remove()，
+    把所有输出连同日志文件一起删了。结果界面进程从来没写过日志文件：
+    策略日志、连接日志都只在界面窗口里，事后无从复盘。
+    不改 vnpy 库本身，在这里补回来。
+    """
+    from vnpy.trader import logger as trader_logger
+    from vnpy.trader.setting import SETTINGS
+
+    if not SETTINGS["log.file"]:
+        return
+
+    trader_logger.logger.add(
+        sink=trader_logger.file_path,
+        level=trader_logger.level,
+        format=trader_logger.format,
+    )
+
+
 def main() -> None:
     """主函数"""
     install_strategies()
+    restore_file_log()
 
     universe: list[str] = load_universe()
 

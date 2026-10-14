@@ -104,3 +104,24 @@ def test_refresh_reports_what_moved(monkeypatch, capsys) -> None:
     assert "新增1" in out
     assert "移出2" in out
     assert saved, "有变化就该落盘"
+
+
+def test_file_log_survives_alpha_import(tmp_path, monkeypatch) -> None:
+    """
+    导入 vnpy.alpha 之后日志仍然要写进文件
+
+    vnpy.alpha.logger 导入时执行 logger.remove()，把 vnpy.trader 加好的
+    文件输出删掉了，界面进程从来没写过日志文件。
+    """
+    from vnpy.trader import logger as trader_logger
+
+    import vnpy.alpha.logger                             # noqa: F401  就是它删的
+
+    probe = tmp_path / "probe.log"
+    monkeypatch.setattr(trader_logger, "file_path", probe)
+
+    run_live.restore_file_log()
+    trader_logger.logger.bind(gateway_name="TEST").info("落盘探针")
+    trader_logger.logger.complete()
+
+    assert "落盘探针" in probe.read_text(encoding="utf-8")

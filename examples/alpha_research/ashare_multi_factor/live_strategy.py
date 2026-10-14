@@ -143,7 +143,10 @@ class AShareLiveStrategy(StrategyTemplate):
         "buy_wait_seconds", "cash_settle_seconds",
         "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "rebalance_now",
     ]
-    variables: list = ["signal_date", "position_count", "risk_level", "drawdown", "pending_buy"]
+    variables: list = [
+        "signal_date", "position_count", "risk_level", "drawdown",
+        "pending_buy", "last_rebalance_trade_date",
+    ]
 
     def __init__(self, strategy_engine, strategy_name, vt_symbols, setting) -> None:
         """构造函数"""
@@ -159,7 +162,14 @@ class AShareLiveStrategy(StrategyTemplate):
         self.signal_ranks: dict[str, int] = {}
         self.signal_date: str = ""
         self.last_rebalance_date: str = ""
-        self.bar_count: int = 0
+        # 上一次真正调整组合的交易日，持久化。
+        # 原先用内存里的 bar_count 计数，而 bar_count 不在 variables 里、
+        # 不落盘，每天重启 vnpy 后归零，0 % rebalance_days == 0 恒成立，
+        # 于是每天都调仓——回测的5天周期在实盘变成1天、换手率5倍。
+        self.last_rebalance_trade_date: str = ""
+
+        # 信号文件里的全部交易日，当交易日历用（每个交易日一行）
+        self.signal_dates: list[str] = []
 
         # 待买入标志。调仓日只卖不买，次日确认现金到账后再买，
         # 与回测口径一致，详见 rebalance 的说明
@@ -330,6 +340,9 @@ class AShareLiveStrategy(StrategyTemplate):
 
         self.signal_ranks = {s: i for i, s in enumerate(latest["vt_symbol"])}
 
+        # 信号每个交易日一行，直接拿来当交易日历用于调仓周期计数
+        self.signal_dates = sorted({str(d)[:10] for d in df["datetime"].unique()})
+
         today: str = datetime.now().strftime("%Y-%m-%d")
         if self.signal_date < today:
             self.write_log(
@@ -370,7 +383,6 @@ class AShareLiveStrategy(StrategyTemplate):
             if pos:
                 self.holding_days[vt_symbol] += 1
 
-        self.bar_count += 1
         self.put_event()
 
     def check_rebalance_time(self, dt: datetime) -> None:
@@ -505,7 +517,7 @@ class AShareLiveStrategy(StrategyTemplate):
             self.write_log(f"组合风控触发清仓：{self.risk.describe()}")
             self.exit_symbols.update(self.get_pos_symbols())
         else:
-            if self.bar_count % self.rebalance_days == 0 or not self.get_pos_symbols():
+            if self.should_rebalance() or not self.get_pos_symbols():
                 self.rebalance(portfolio_value)
 
             self.check_stop_loss()
@@ -517,6 +529,26 @@ class AShareLiveStrategy(StrategyTemplate):
         self.put_event()
 
         return True
+
+    def should_rebalance(self) -> bool:
+        """
+        是否到了调仓周期
+
+        用交易日历计数，不用内存计数器：计数器不落盘，每天重启后归零，
+        会退化成每天调仓。信号文件每个交易日一行，就是一份现成的日历。
+
+        信号覆盖到上一个交易日（今天不在里面），所以"晚于上次调仓日的
+        交易日数 + 今天"就是已经过去的交易日数。
+        """
+        if not self.last_rebalance_trade_date:
+            return True
+
+        if not self.signal_dates:
+            return False
+
+        later: int = sum(1 for d in self.signal_dates if d > self.last_rebalance_trade_date)
+
+        return later + 1 >= self.rebalance_days
 
     def rebalance(self, portfolio_value: float) -> None:
         """按信号排名调整组合"""
@@ -544,6 +576,11 @@ class AShareLiveStrategy(StrategyTemplate):
 
         self.pending_buy = True
         self.sell_sent_at = datetime.now()
+        self.last_rebalance_trade_date = datetime.now().strftime("%Y-%m-%d")
+
+        # 立刻落盘。策略状态平时只在点「停止」时才保存，界面被直接关掉
+        # 就丢了，下次启动 last_rebalance_trade_date 为空又会立即调仓。
+        self.sync_data()
 
         # 没有卖单要等就直接买，不必空转一轮
         if not sell_symbols:

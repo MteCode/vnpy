@@ -53,6 +53,11 @@ def make_strategy(
     obj.sell_sent_at = None
     obj.active_orderids = active if active is not None else set()
 
+    obj.last_rebalance_trade_date = ""
+    obj.signal_dates = []
+    obj.synced = 0
+    obj.sync_data = lambda: setattr(obj, "synced", obj.synced + 1)
+
     obj.top_k = 10
     obj.buffer_ratio = 1.5
     obj.n_drop = 3
@@ -100,6 +105,8 @@ def test_sells_first_then_flags_pending_buy() -> None:
     assert s.buy_calls == [], "卖单还没成交就不许买"
     assert s.pending_buy is True
     assert s.sell_sent_at is not None
+    assert s.last_rebalance_trade_date, "必须记下调仓日，否则周期计数会失效"
+    assert s.synced == 1, "必须立刻落盘，界面被直接关掉就丢了"
 
 
 def test_buys_immediately_when_nothing_to_sell() -> None:
@@ -511,3 +518,95 @@ def test_both_buy_paths_use_the_cap() -> None:
         src = inspect.getsource(getattr(AShareLiveStrategy, name))
         assert "get_trading_capital()" in src, f"{name} 没有走受限资金基数"
         assert "get_portfolio_value()" not in src, f"{name} 直接用了未设限的总资产"
+
+
+# ----------------------------------------------------------------------
+# 调仓周期
+# ----------------------------------------------------------------------
+# 2026-10-14 是周三。这一段交易日：10/08 09 12 13 14 15 16 19 20 21
+CALENDAR = [
+    "2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13", "2026-10-14",
+    "2026-10-15", "2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21",
+]
+
+
+def make_cadence_strategy(*, last: str, signal_through: str | None, days: int = 5):
+    """
+    构造一个只用于测试调仓周期的策略实例
+
+    signal_through 是信号文件覆盖到的最后一个交易日。实盘里信号总是
+    收盘后生成的，所以它永远是「今天的上一个交易日」。
+    """
+    obj = object.__new__(AShareLiveStrategy)
+    obj.rebalance_days = days
+    obj.last_rebalance_trade_date = last
+    obj.signal_dates = (
+        [d for d in CALENDAR if d <= signal_through] if signal_through else []
+    )
+    return obj
+
+
+def test_first_run_rebalances_immediately() -> None:
+    """从没调过仓就立刻建仓"""
+    s = make_cadence_strategy(last="", signal_through="2026-10-13")
+
+    assert s.should_rebalance() is True
+
+
+def test_no_rebalance_the_day_after() -> None:
+    """
+    10/14调的仓，10/15不该再调
+
+    这是最关键的一条。原先用内存里的 bar_count 计数，而它不在 variables
+    里、不落盘：每天重启 vnpy 后归零，0 % rebalance_days == 0 恒成立，
+    于是每天都调仓——回测的5天周期在实盘变成1天，换手率5倍。
+    """
+    s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-14")
+
+    assert s.should_rebalance() is False
+
+
+def test_no_rebalance_before_full_cycle() -> None:
+    """第4个交易日还不到周期"""
+    # 10/20 当天：信号覆盖到 10/19，晚于 10/14 的交易日有 15、16、19 共3个
+    s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-19")
+
+    assert s.should_rebalance() is False
+
+
+def test_rebalances_after_full_cycle() -> None:
+    """第5个交易日到周期"""
+    # 10/21 当天：信号覆盖到 10/20，晚于 10/14 的交易日有 15、16、19、20 共4个，
+    # 加上今天 10/21 正好5个
+    s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-20")
+
+    assert s.should_rebalance() is True
+
+
+def test_cadence_survives_a_restart() -> None:
+    """
+    重启不会重置周期
+
+    last_rebalance_trade_date 在 variables 里、会落盘，所以重启后
+    周期计数照旧——这正是换掉内存计数器的原因。
+    """
+    s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-15")
+    assert s.should_rebalance() is False
+
+    # 模拟重启：内存状态全新，只有持久化的那个日期还在
+    restarted = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-15")
+    assert restarted.should_rebalance() is False, "重启后不该立刻调仓"
+
+
+def test_no_rebalance_without_calendar() -> None:
+    """信号没加载成功时不盲目调仓"""
+    s = make_cadence_strategy(last="2026-10-14", signal_through=None)
+
+    assert s.should_rebalance() is False
+
+
+def test_daily_cadence_still_works() -> None:
+    """rebalance_days=1 时每天都调"""
+    s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-14", days=1)
+
+    assert s.should_rebalance() is True

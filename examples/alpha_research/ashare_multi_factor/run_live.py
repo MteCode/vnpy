@@ -68,6 +68,7 @@ STRATEGY_FILES: list[str] = [
     "live_strategy.py",
     "risk_manager.py",
     "download_common.py",
+    "st_filter.py",
 ]
 
 

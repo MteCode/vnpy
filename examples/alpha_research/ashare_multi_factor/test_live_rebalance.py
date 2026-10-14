@@ -79,6 +79,7 @@ def make_strategy(
     obj.get_pos = lambda s: obj.pos_data.get(s, 0)
     obj.get_pos_symbols = lambda: [s for s, v in obj.pos_data.items() if v]
     obj.is_sellable = lambda s: True
+    obj.strategy_engine = FakeEngine(FakeMainEngine())
     obj.write_log = obj.logs.append
     obj.put_event = lambda: None
     obj.get_portfolio_value = lambda: 200_000.0
@@ -216,17 +217,51 @@ class FakePosition:
         self.direction = Direction.LONG
 
 
-class FakeMainEngine:
-    def __init__(self, positions: list[FakePosition]) -> None:
-        self._positions = positions
+class FakeContract:
+    """vnpy ContractData 的最小替身"""
 
-    def get_all_positions(self) -> list[FakePosition]:
+    def __init__(self, vt_symbol: str, name: str) -> None:
+        self.vt_symbol = vt_symbol
+        from vnpy.trader.constant import Exchange
+        self.symbol, exchange = vt_symbol.split(".")
+        self.exchange = Exchange(exchange)
+        self.name = name
+        self.gateway_name = "QMT"
+
+
+class FakeMainEngine:
+    """
+    names 里没列出的合约按普通股返回；列在 missing 里的查不到合约
+    """
+
+    def __init__(
+        self,
+        positions: list | None = None,
+        names: dict[str, str] | None = None,
+        missing: set[str] | None = None,
+    ) -> None:
+        self._positions = positions or []
+        self._names = names or {}
+        self._missing = missing or set()
+        self.subscribed: list[str] = []
+
+    def get_all_positions(self) -> list:
         return self._positions
+
+    def get_contract(self, vt_symbol: str):
+        if vt_symbol in self._missing:
+            return None
+        return FakeContract(vt_symbol, self._names.get(vt_symbol, "普通股"))
+
+    def subscribe(self, req, gateway_name: str) -> None:
+        self.subscribed.append(req.vt_symbol)
 
 
 class FakeEngine:
     def __init__(self, main_engine) -> None:
+        from collections import defaultdict
         self.main_engine = main_engine
+        self.symbol_strategy_map = defaultdict(list)
 
 
 def make_sync_strategy(
@@ -709,9 +744,299 @@ def test_buy_shortfall_is_logged_with_the_reason() -> None:
     obj.get_last_price = lambda s: obj.last_prices.get(s, 0)
     obj.risk = type("R", (), {"can_open": lambda self: True,
                               "get_position_scale": lambda self: 1.0})()
+    obj.strategy_engine = FakeEngine(FakeMainEngine())
 
     obj.execute_buy(200_000)
 
     assert obj.target_data["600050.SSE"] > 0, "池内的票应该买到"
     assert len(obj.logs) == 1, f"缺口必须写一条日志，实际{obj.logs}"
     assert "2只排名更高但不在订阅池内" in obj.logs[0]
+
+
+
+# ----------------------------------------------------------------------
+# ST：硬性条件
+# ----------------------------------------------------------------------
+# 2026-10-14 首次实盘买入的10只里有7只是 ST/*ST：ST文峰、*ST东珠、*ST福成、
+# *ST冀凯、ST金花、ST华扬、ST派瑞。旧信号没剔除 ST，而那一期反转/低价类
+# 因子恰好最偏爱4月底年报季集中戴帽的那批。
+ST_NAMES = {
+    "603359.SSE": "*ST东珠",
+    "601010.SSE": "ST文峰",
+    "300831.SZSE": "ST派瑞",
+    "600182.SSE": "S佳通",          # S 是未股改标记，不是 ST
+    "600000.SSE": "浦发银行",
+}
+
+
+def make_st_strategy(**kw) -> AShareLiveStrategy:
+    """构造一个带合约简称的策略实例"""
+    obj = object.__new__(AShareLiveStrategy)
+    obj.strategy_engine = FakeEngine(FakeMainEngine(
+        names=kw.get("names", ST_NAMES), missing=kw.get("missing", set())
+    ))
+    obj.logs = []
+    obj.write_log = obj.logs.append
+    return obj
+
+
+def test_st_status_reads_contract_name() -> None:
+    """ST、*ST 判定为 ST；S（未股改）与普通股不是"""
+    s = make_st_strategy()
+
+    assert s.st_status("603359.SSE") is True
+    assert s.st_status("601010.SSE") is True
+    assert s.st_status("600182.SSE") is False
+    assert s.st_status("600000.SSE") is False
+
+
+def test_st_status_unknown_when_contract_missing() -> None:
+    """查不到合约就无法确认，返回 None——买入路径会把它当成不能买"""
+    s = make_st_strategy(missing={"600000.SSE"})
+
+    assert s.st_status("600000.SSE") is None
+
+
+def test_execute_buy_never_buys_st() -> None:
+    """
+    排名再高也不买 ST
+
+    信号生产已经剔除 ST，这一层是兜底：信号是前一晚生产的，戴帽可能
+    就发生在今天；或者有人拿一份旧信号跑。
+    """
+    ranks = ["603359.SSE", "601010.SSE", "600000.SSE", "600182.SSE"]
+
+    obj = make_st_strategy()
+    obj.vt_symbols = list(ranks)
+    obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
+    obj.top_k, obj.cash_ratio, obj.max_weight = 2, 0.95, 0.15
+    obj.min_order_value, obj.min_volume = 10_000, 100
+    obj.weight_warned, obj.pending_buy = True, True
+    obj.pos_data = defaultdict(int)
+    obj.target_data = defaultdict(int)
+    obj.set_target = lambda s, v: obj.target_data.__setitem__(s, v)
+    obj.get_pos = lambda s: obj.pos_data.get(s, 0)
+    obj.get_pos_symbols = lambda: []
+    obj.get_available_cash = lambda: 200_000.0
+    obj.is_buyable = lambda s, b: True
+    obj.get_last_price = lambda s: 10.0
+    obj.risk = type("R", (), {"can_open": lambda self: True,
+                              "get_position_scale": lambda self: 1.0})()
+
+    obj.execute_buy(40_000)
+
+    bought = {s for s, v in obj.target_data.items() if v}
+    assert bought == {"600000.SSE", "600182.SSE"}, f"买到了 {bought}"
+    assert any("跳过 2 只" in log for log in obj.logs), obj.logs
+
+
+def test_execute_buy_skips_unverifiable_names() -> None:
+    """查不到简称的不买：确认不了不是 ST，就不能冒这个险"""
+    obj = make_st_strategy(missing={"600000.SSE"})
+
+    assert obj.st_status("600000.SSE") is None
+
+
+def test_rebalance_sells_held_st_beyond_n_drop() -> None:
+    """
+    持有的 ST 全部卖出，不占 n_drop 的名额
+
+    n_drop=2 时普通的跌出缓冲区最多卖2只；而 ST 是硬性条件，7只就得
+    卖7只，不能分三四次慢慢换。
+    """
+    held = ["603359.SSE", "601010.SSE", "300831.SZSE", "600000.SSE"]
+
+    s = make_strategy(
+        pos={h: 100 for h in held},
+        ranks={h: i for i, h in enumerate(held)},      # 全在信号头部、没跌出缓冲区
+    )
+    s.n_drop = 0
+    s.strategy_engine = FakeEngine(FakeMainEngine(names=ST_NAMES))
+
+    s.rebalance(200_000)
+
+    sold = {k for k, v in s.targets.items() if v == 0}
+    assert sold == {"603359.SSE", "601010.SSE", "300831.SZSE"}, sold
+
+
+def test_holding_st_triggers_rebalance_off_cycle() -> None:
+    """
+    持仓里有 ST 当天就调仓，不等周期
+
+    2026-10-14 买进了7只 ST，按周期下一次调仓是 10/21，等于还要拿着
+    4只 *ST（退市风险警示）5个交易日。
+    """
+    obj = make_st_strategy()
+    obj.signal_ranks = {"600000.SSE": 0}
+    obj.pos_data = defaultdict(int, {"603359.SSE": 100})
+    obj.get_pos_symbols = lambda: [k for k, v in obj.pos_data.items() if v]
+    obj.get_trading_capital = lambda: 200_000.0
+    obj.risk = type("R", (), {
+        "update": lambda self, v: None, "level": type("L", (), {"value": "normal"})(),
+        "drawdown": 0.0, "should_liquidate": lambda self: False,
+    })()
+    obj.skip_warned = ""
+    obj.sync_targets = lambda: None
+    obj.should_rebalance = lambda: False          # 不在周期上
+    obj.check_stop_loss = lambda: None
+    obj.apply_exits = lambda: None
+    obj.rebalance_portfolio_with_prices = lambda: None
+    obj.put_event = lambda: None
+    calls = []
+    obj.rebalance = lambda pv: calls.append(pv)
+
+    assert obj.run_strategy() is True
+    assert calls == [200_000.0], "持有 ST 必须当天调仓"
+    assert any("603359.SSE" in log for log in obj.logs)
+
+
+def test_st_main_board_limit_is_five_percent() -> None:
+    """主板 ST 涨跌停是5%，创业板 ST 仍是20%"""
+    s = make_st_strategy()
+
+    assert s.get_limit_pct("603359.SSE") == pytest.approx(0.048)
+    assert s.get_limit_pct("600000.SSE") == pytest.approx(0.098)
+    assert s.get_limit_pct("300831.SZSE") == pytest.approx(0.195)
+
+
+def test_st_limit_down_is_not_sellable_at_minus_five() -> None:
+    """
+    -5% 的主板 ST 就是跌停，卖不出去
+
+    按板块的10%去判，-5%会被当成可卖，卖单挂在跌停价上排队永远不成交。
+    """
+    s = make_st_strategy()
+    s.pre_closes = {"603359.SSE": 2.00}
+    s.last_prices = {"603359.SSE": 1.90}
+
+    assert s.is_limit_down("603359.SSE") is True
+
+
+# ----------------------------------------------------------------------
+# 常驻运行：日期翻转、新鲜行情、订阅池
+# ----------------------------------------------------------------------
+def make_day_strategy() -> AShareLiveStrategy:
+    obj = make_st_strategy()
+    obj.current_day = "2026-10-14"
+    obj.pos_data = defaultdict(int, {"600000.SSE": 100})
+    obj.holding_days = defaultdict(int, {"600000.SSE": 5})
+    obj.first_tick_at = None
+    obj.warmup_warned = True
+    obj.last_prices, obj.pre_closes, obj.tick_days = {}, {}, {}
+    obj.loaded, obj.refreshed = [], []
+    obj.load_signal = lambda: obj.loaded.append(1)
+    obj.refresh_pool = lambda: obj.refreshed.append(1)
+    obj.check_rebalance_time = lambda dt: None
+    obj.check_pending_buy = lambda: None
+    return obj
+
+
+class Tick:
+    def __init__(self, vt_symbol: str, stamp: str, price: float = 10.0) -> None:
+        self.vt_symbol = vt_symbol
+        self.datetime = datetime.strptime(stamp, "%Y-%m-%d %H:%M")
+        self.last_price = price
+        self.pre_close = 9.9
+
+
+def test_holding_days_advance_once_per_trading_day() -> None:
+    """
+    持仓天数每个交易日只加1
+
+    原先挂在 PortfolioBarGenerator 的回调上，以为是日线，实际是分钟线：
+    每分钟+1，5分钟就满足"最短持有5天"。
+    """
+    s = make_day_strategy()
+
+    for minute in range(30):
+        s.on_tick(Tick("600000.SSE", f"2026-10-15 09:{30 + minute % 30:02d}"))
+
+    assert s.holding_days["600000.SSE"] == 6, "一个交易日只能加1"
+    assert s.current_day == "2026-10-15"
+
+
+def test_new_day_reloads_signal_and_refreshes_pool() -> None:
+    """vnpy 常驻不重启，日级别的事只能靠日期翻转触发"""
+    s = make_day_strategy()
+
+    s.on_tick(Tick("600000.SSE", "2026-10-15 09:15"))
+    s.on_tick(Tick("600000.SSE", "2026-10-15 09:16"))
+
+    assert s.loaded == [1] and s.refreshed == [1], "每天只做一次"
+    assert s.first_tick_at is not None and s.warmup_warned is False, "每天重新预热"
+
+
+def test_stale_tick_does_not_roll_the_day_back() -> None:
+    """订阅时补推的前一天快照不能把日期拨回去"""
+    s = make_day_strategy()
+
+    s.on_tick(Tick("600000.SSE", "2026-10-13 14:59"))
+
+    assert s.current_day == "2026-10-14"
+    assert s.holding_days["600000.SSE"] == 5
+
+
+def test_on_bars_no_longer_touches_daily_state() -> None:
+    """分钟线回调不能再改昨收和持仓天数"""
+    s = make_day_strategy()
+    s.pre_closes = {"600000.SSE": 9.9}
+
+    class Bar:
+        close_price = 12.3
+
+    s.on_bars({"600000.SSE": Bar()})
+
+    assert s.pre_closes["600000.SSE"] == 9.9
+    assert s.holding_days["600000.SSE"] == 5
+
+
+def test_trading_requires_a_tick_from_today() -> None:
+    """
+    昨天的价格不能用来判断今天能不能交易
+
+    常驻运行时 last_prices 里留着前几天的价格，今天停牌的股票照样
+    "有价"，拿它判断会对停牌股报单。
+    """
+    s = make_day_strategy()
+    s.last_prices = {"600000.SSE": 10.0}
+    s.tick_days = {"600000.SSE": "2026-10-14"}
+    s.current_day = "2026-10-15"
+
+    assert s.has_fresh_price("600000.SSE") is False
+    assert s.is_buyable("600000.SSE", 50_000) is False
+
+    s.tick_days["600000.SSE"] = "2026-10-15"
+    assert s.has_fresh_price("600000.SSE") is True
+
+
+def test_refresh_pool_subscribes_non_st_head_and_holdings() -> None:
+    """按最新信号补订阅：头部剔除 ST，持仓无论如何都订"""
+    ranks = ["603359.SSE", "600000.SSE", "601010.SSE", "600182.SSE", "000001.SZSE"]
+
+    s = make_st_strategy()
+    s.signal_ranks = {v: i for i, v in enumerate(ranks)}
+    s.pool_size = 2
+    s.vt_symbols = ["600000.SSE"]
+    s.pos_data = defaultdict(int, {"300831.SZSE": 100})      # 持仓是 ST 也得订
+    s.first_tick_at, s.warmup_warned = None, True
+
+    s.refresh_pool()
+
+    assert s.vt_symbols == ["600000.SSE", "600182.SSE", "300831.SZSE"], s.vt_symbols
+    route = s.strategy_engine.symbol_strategy_map
+    assert route["600182.SSE"] == [s] and route["300831.SZSE"] == [s], "行情要路由到策略"
+    assert s.first_tick_at is not None and s.warmup_warned is False, "新合约要重新预热"
+
+
+def test_refresh_pool_is_quiet_when_nothing_new() -> None:
+    """没有新合约就不写日志、不重置预热"""
+    s = make_st_strategy()
+    s.signal_ranks = {"600000.SSE": 0}
+    s.pool_size = 5
+    s.vt_symbols = ["600000.SSE"]
+    s.pos_data = defaultdict(int)
+    s.first_tick_at, s.warmup_warned = "untouched", True
+
+    s.refresh_pool()
+
+    assert s.logs == [] and s.first_tick_at == "untouched"

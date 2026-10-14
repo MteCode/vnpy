@@ -42,6 +42,13 @@ keep="any" 实测等同 keep="first"，而 concat 把旧数据放在前面。
 查最近120个交易日有没有洞（见 find_calendar_gaps）——总量型的指标看不见
 中间的缺口：任务停了五周再跑，交易日总数反而上升。
 
+剔除 ST 是硬性条件
+------------------
+重算信号之前先刷新 ST 区间（download_st_data.py）。每天都可能有新戴帽，
+用前一天的名单训练，新戴帽的股票当晚就会排进信号头部。刷新失败整个任务
+就失败，不拿过期名单凑合；run_walkforward.py 在没有 ST 数据时也会直接报错。
+实盘策略另有一道按证券简称的买入拦截，两层互为兜底。
+
 调仓周期依赖这个任务
 --------------------
 策略用信号文件里的交易日数来计调仓周期。这个任务不跑，信号日期不前进，
@@ -440,7 +447,13 @@ def main() -> int:
                 "--end", target,
             ])
 
-        # 4. 重算信号到暂存名
+        # 4. 刷新 ST 区间。硬性条件：失败即整个任务失败
+        status["st_sec"] = run_step("ST名单刷新", [
+            sys.executable, "download_st_data.py",
+            "--lab", str(lab),
+        ])
+
+        # 5. 重算信号到暂存名
         status["signal_sec"] = run_step("信号重算", [
             sys.executable, "run_walkforward.py",
             "--lab", str(lab),
@@ -449,7 +462,7 @@ def main() -> int:
             "--signal-name", staging_name,
         ])
 
-        # 5. 校验
+        # 6. 校验
         metrics: dict = validate(staging, live, target, calendar)
         status.update(metrics)
         log(
@@ -457,7 +470,7 @@ def main() -> int:
             f"最新 {metrics['last_date']}，当日 {metrics['symbols_last_day']}只"
         )
 
-        # 6. 原子替换
+        # 7. 原子替换
         promote(staging, live)
         status.update(ok=True)
         log(f"已替换 {live.name}，上一份备份为 {live.name}.prev")

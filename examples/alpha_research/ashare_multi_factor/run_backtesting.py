@@ -53,6 +53,7 @@ from ashare_dataset import AShareMultiFactor, FACTOR_DIRECTIONS     # noqa: E402
 from download_common import Board, filter_boards, parse_boards       # noqa: E402
 from ashare_strategy import AShareMultiFactorStrategy               # noqa: E402
 from factor_signal import calculate_composite_signal                # noqa: E402
+from st_filter import apply_st_filter                               # noqa: E402
 
 
 # 因子最长回看窗口为120个交易日，额外多加载一段历史数据用于预热
@@ -105,7 +106,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cooldown-days", type=int, default=10, help="清仓后暂停开仓的交易日数")
 
     # 运行控制
-    parser.add_argument("--workers", type=int, default=4, help="因子计算的并行进程数")
+    parser.add_argument(
+        "--workers", type=int, default=2,
+        help="因子计算的并行进程数。全市场下设4会在把近千万行的表pickle给子进程时"
+             "OSError（Windows实测），2是验证过能跑的"
+    )
     parser.add_argument("--no-chart", action="store_true", help="不弹出图表窗口")
     parser.add_argument("--export-charts", default="", help="把回测图表导出为HTML文件的目录，后台运行时用这个代替弹窗")
     parser.add_argument("--save-dataset", action="store_true", help="保存因子数据集，全市场规模下会产生数GB文件")
@@ -193,6 +198,10 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace) -> tuple[AlphaDataset
 
     dataset.prepare_data(filters, max_workers=args.workers)
     dataset.process_data()
+
+    # 硬性条件：剔除 ST。缺 ST 数据直接报错，不静默放行
+    learn_cut, infer_cut = apply_st_filter(dataset, args.lab)
+    logger.info(f"剔除 ST 股票：训练集 {learn_cut:,} 行，预测集 {infer_cut:,} 行")
 
     return dataset, component_symbols
 

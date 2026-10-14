@@ -43,6 +43,7 @@ from factor_signal import (                                           # noqa: E4
     compose_signal_on_df,
     slice_by_date,
 )
+from st_filter import apply_st_filter                                 # noqa: E402
 
 
 # 因子最长回看窗口120个交易日，额外多加载一段用于预热
@@ -98,6 +99,10 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace, universe: list[str]) 
     # 反而会切掉数据，而且这个筛选是逐股票全表扫描，全市场规模下慢两个数量级
     dataset.prepare_data(None, max_workers=args.workers)
     dataset.process_data()
+
+    # 硬性条件：剔除 ST。缺 ST 数据直接报错，不静默放行
+    learn_cut, infer_cut = apply_st_filter(dataset, args.lab)
+    logger.info(f"剔除 ST 股票：训练集 {learn_cut:,} 行，预测集 {infer_cut:,} 行")
 
     return dataset
 

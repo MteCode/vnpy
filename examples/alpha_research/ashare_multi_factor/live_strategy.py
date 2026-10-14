@@ -34,15 +34,14 @@ T日收盘发单、T+1开盘成交的那段跳空。
 
 import sys
 from collections import defaultdict
-from datetime import datetime, time
+from datetime import datetime
 from pathlib import Path
 
 from vnpy.trader.constant import Direction, Interval
-from vnpy.trader.object import BarData, TickData, TradeData
+from vnpy.trader.object import BarData, SubscribeRequest, TickData, TradeData
 from vnpy.trader.utility import floor_to
 
 from vnpy_portfoliostrategy import StrategyTemplate
-from vnpy_portfoliostrategy.utility import PortfolioBarGenerator
 
 # 策略引擎是以 strategies.live_strategy 的形式导入本模块的，而vnpy只把
 # TRADER_DIR 加进了sys.path、没加其下的strategies目录，因此同目录的
@@ -52,8 +51,9 @@ from vnpy_portfoliostrategy.utility import PortfolioBarGenerator
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 
-from download_common import BOARD_LIMIT_PCT, get_board      # noqa: E402
+from download_common import BOARD_LIMIT_PCT, Board, get_board   # noqa: E402
 from risk_manager import RiskManager                         # noqa: E402
+from st_filter import is_st_name                             # noqa: E402
 
 
 class AShareLiveStrategy(StrategyTemplate):
@@ -130,6 +130,12 @@ class AShareLiveStrategy(StrategyTemplate):
     min_price_ratio: float = 0.8
     warmup_seconds: int = 30
 
+    # 每天开盘前订阅信号排名前多少只（剔除ST后）。vnpy 常驻不重启，
+    # 添加策略时固化的订阅池会随信号 churn 腐烂：实测冻结5个交易日后
+    # 新 top-10 只剩7只在池内，24个交易日后只剩2只，策略会去买第50名。
+    # 所以每个交易日第一个tick到来时按最新信号补订阅。
+    pool_size: int = 100
+
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
     rebalance_now: int = 0
@@ -141,7 +147,7 @@ class AShareLiveStrategy(StrategyTemplate):
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute",
         "buy_wait_seconds", "cash_settle_seconds",
-        "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "rebalance_now",
+        "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "pool_size", "rebalance_now",
     ]
     variables: list = [
         "signal_date", "position_count", "risk_level", "drawdown",
@@ -171,13 +177,20 @@ class AShareLiveStrategy(StrategyTemplate):
         # 信号文件里的全部交易日，当交易日历用（每个交易日一行）
         self.signal_dates: list[str] = []
 
-        # 待买入标志。调仓日只卖不买，次日确认现金到账后再买，
-        # 与回测口径一致，详见 rebalance 的说明
+        # 待买入标志。调仓时先只发卖单，卖单成交、现金到账后同场再买，
+        # 详见 rebalance 与 check_pending_buy 的说明
         self.pending_buy: bool = False
         self.sell_sent_at: datetime | None = None
         self.first_tick_at: datetime | None = None
         self.warmup_warned: bool = False
         self.skip_warned: str = ""
+
+        # 当前交易日，以及每只股票最后一次收到tick的交易日。
+        # vnpy 常驻运行，last_prices 里留着前几天的价格：拿它判断能不能
+        # 买卖，会对今天停牌的股票报单。估值仍用它（停牌股按0估值会让
+        # 组合回撤凭空放大、误触发减仓），交易判断只认今天的tick。
+        self.current_day: str = ""
+        self.tick_days: dict[str, str] = {}
 
         # 展示用变量
         self.position_count: int = 0
@@ -192,11 +205,6 @@ class AShareLiveStrategy(StrategyTemplate):
             cooldown_days=self.cooldown_days,
         )
 
-        # 日线由tick合成，收盘时刻触发
-        self.pbg: PortfolioBarGenerator = PortfolioBarGenerator(
-            self.on_bars, 0, None, Interval.DAILY, daily_end=time(15, 0)
-        )
-
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
@@ -209,6 +217,10 @@ class AShareLiveStrategy(StrategyTemplate):
     def on_start(self) -> None:
         """启动"""
         self.write_log("策略启动")
+        self.current_day = datetime.now().strftime("%Y-%m-%d")
+
+        # 先补订阅再认领持仓：认领只处理订阅池内的合约，池外的持仓得先订进来
+        self.refresh_pool()
         self.sync_broker_positions()
 
     def on_stop(self) -> None:
@@ -353,6 +365,95 @@ class AShareLiveStrategy(StrategyTemplate):
                 f"说明收盘后的信号生产任务没有执行，此时下单等于用过期排名交易"
             )
 
+    def refresh_pool(self) -> None:
+        """
+        把信号头部和全部持仓纳入订阅
+
+        vnpy 常驻不重启，添加策略时固化的订阅池会随信号 churn 腐烂，
+        而 execute_buy 只能对订阅了的合约报单。每个交易日开盘前按最新
+        信号补订阅，订阅只增不减（取消订阅对一个常驻进程没有好处，
+        持仓也必须一直订着才能卖）。
+        """
+        main_engine = getattr(self.strategy_engine, "main_engine", None)
+        if not main_engine:
+            return
+
+        wanted: list[str] = []
+
+        # 信号头部，剔除 ST：订进来也不会买，白占行情
+        for vt_symbol in sorted(self.signal_ranks, key=lambda s: self.signal_ranks[s]):
+            if len(wanted) >= self.pool_size:
+                break
+            if self.st_status(vt_symbol) is False:
+                wanted.append(vt_symbol)
+
+        # 持仓必须订阅，否则报不出卖单。券商侧的持仓也带上，供认领
+        wanted.extend(s for s, v in self.pos_data.items() if v)
+        wanted.extend(
+            p.vt_symbol for p in main_engine.get_all_positions()
+            if p.direction == Direction.LONG and p.volume
+        )
+
+        added: list[str] = [
+            s for s in dict.fromkeys(wanted)
+            if s not in self.vt_symbols and self.subscribe_symbol(s)
+        ]
+        if not added:
+            return
+
+        self.write_log(f"订阅池新增 {len(added)} 只，共 {len(self.vt_symbols)} 只")
+
+        # 新订阅的合约要等行情到了才能交易，重新预热
+        self.first_tick_at = datetime.now()
+        self.warmup_warned = False
+
+    def subscribe_symbol(self, vt_symbol: str) -> bool:
+        """
+        给运行中的策略加一个合约
+
+        引擎只在初始化时按 vt_symbols 订阅并建立 合约->策略 的行情路由，
+        运行中加合约要把这三件事自己做一遍。追加到 vt_symbols 的同一个
+        列表对象上，引擎移除策略时也能按它把路由清干净。
+        """
+        main_engine = getattr(self.strategy_engine, "main_engine", None)
+        route = getattr(self.strategy_engine, "symbol_strategy_map", None)
+        if not main_engine or route is None:
+            return False
+
+        contract = main_engine.get_contract(vt_symbol)
+        if not contract:
+            return False
+
+        req: SubscribeRequest = SubscribeRequest(symbol=contract.symbol, exchange=contract.exchange)
+        main_engine.subscribe(req, contract.gateway_name)
+
+        route[vt_symbol].append(self)
+        self.vt_symbols.append(vt_symbol)
+
+        return True
+
+    def st_status(self, vt_symbol: str) -> bool | None:
+        """
+        当前是否为 ST（含 *ST、退市整理）
+
+        取的是行情网关推来的证券简称，就是今天的状态。
+        返回 None 表示查不到合约、无法确认——剔除 ST 是硬性条件，
+        确认不了就当不能买。
+        """
+        main_engine = getattr(self.strategy_engine, "main_engine", None)
+        if not main_engine:
+            return None
+
+        contract = main_engine.get_contract(vt_symbol)
+        if not contract:
+            return None
+
+        return is_st_name(contract.name)
+
+    def get_held_st(self) -> list[str]:
+        """当前持仓中的 ST 股"""
+        return [s for s in self.get_pos_symbols() if self.st_status(s) is True]
+
     def warn_pool_drift(self) -> None:
         """
         信号头部没被订阅池覆盖时告警
@@ -393,13 +494,18 @@ class AShareLiveStrategy(StrategyTemplate):
         if self.first_tick_at is None:
             self.first_tick_at = datetime.now()
 
+        day: str = tick.datetime.strftime("%Y-%m-%d")
+
+        # 只认往前走的日期：订阅时偶尔会补推一笔前一天的快照
+        if day > self.current_day:
+            self.on_new_day(day)
+
         if tick.last_price:
             self.last_prices[tick.vt_symbol] = tick.last_price
+            self.tick_days[tick.vt_symbol] = day
 
         if tick.pre_close:
             self.pre_closes[tick.vt_symbol] = tick.pre_close
-
-        self.pbg.update_tick(tick)
 
         # 日线策略不等收盘，到点用最新价调仓
         self.check_rebalance_time(tick.datetime)
@@ -408,16 +514,39 @@ class AShareLiveStrategy(StrategyTemplate):
         self.check_pending_buy()
 
     def on_bars(self, bars: dict[str, BarData]) -> None:
-        """日线合成回调，仅用于更新收盘价与持仓天数"""
-        for vt_symbol, bar in bars.items():
-            if bar.close_price:
-                self.pre_closes[vt_symbol] = bar.close_price
+        """
+        不使用
 
-        for vt_symbol, pos in self.pos_data.items():
-            if pos:
-                self.holding_days[vt_symbol] += 1
+        原先这里由 PortfolioBarGenerator 驱动，以为是日线回调，在里面更新
+        昨收和持仓天数。实际上它的第一个参数是**分钟线**回调，每分钟触发：
+        昨收被覆盖成上一分钟的收盘价（涨跌停判断全错），持仓天数每分钟+1
+        （5分钟就满足"最短持有5天"），调仓计数也按分钟累加。
+        日级别的事改由 on_new_day 在每个交易日第一个tick时做一次。
+        """
 
-        self.put_event()
+    def on_new_day(self, day: str) -> None:
+        """
+        每个交易日第一个tick到来时执行一次
+
+        vnpy 常驻运行，日级别的状态得靠日期翻转来推进，不能靠重启。
+        """
+        # 持仓天数是"交易日"天数。启动当天由 sync_broker_positions 按昨仓
+        # 设好，不在这里加
+        if self.current_day:
+            for vt_symbol, pos in self.pos_data.items():
+                if pos:
+                    self.holding_days[vt_symbol] += 1
+
+        self.current_day = day
+        self.write_log(f"新交易日 {day}")
+
+        # 每天重新预热：新订阅的合约要等它们的行情到了再调仓
+        self.first_tick_at = datetime.now()
+        self.warmup_warned = False
+
+        # 读入前一晚生产的信号，按它补订阅
+        self.load_signal()
+        self.refresh_pool()
 
     def check_rebalance_time(self, dt: datetime) -> None:
         """到达调仓时刻时执行一次调仓"""
@@ -551,7 +680,13 @@ class AShareLiveStrategy(StrategyTemplate):
             self.write_log(f"组合风控触发清仓：{self.risk.describe()}")
             self.exit_symbols.update(self.get_pos_symbols())
         else:
-            if self.should_rebalance() or not self.get_pos_symbols():
+            # 剔除 ST 是硬性条件。持仓里一旦有 ST（新戴帽、或者剔除规则
+            # 上线前买进来的），当天就调仓：卖掉 ST、按信号补齐，不等周期
+            held_st: list[str] = self.get_held_st()
+            if held_st:
+                self.write_log(f"持仓中有 ST：{'、'.join(held_st)}，今日调仓剔除")
+
+            if self.should_rebalance() or not self.get_pos_symbols() or held_st:
                 self.rebalance(portfolio_value)
 
             self.check_stop_loss()
@@ -599,6 +734,11 @@ class AShareLiveStrategy(StrategyTemplate):
         outside.sort(key=lambda s: self.signal_ranks[s], reverse=True)
         sell_symbols.update(outside[: self.n_drop])
 
+        # ST 无条件卖出，不占 n_drop 的名额。信号本应已剔除 ST，这里不依赖
+        # 它：信号是前一晚生产的，戴帽可能就发生在今天
+        sell_symbols.update(self.get_held_st())
+
+        # ST 跌停时卖不出去，留着明天再试——持有 ST 会让明天继续触发调仓
         sell_symbols = {s for s in sell_symbols if self.is_sellable(s)}
 
         # 先只发卖单。卖买同时发出时，下买单那一刻还不知道卖成没成，
@@ -638,6 +778,7 @@ class AShareLiveStrategy(StrategyTemplate):
 
         bought: int = 0
         unsubscribed: int = 0
+        st_skipped: int = 0
         for vt_symbol in sorted(self.signal_ranks, key=lambda s: self.signal_ranks[s]):
             if bought >= buy_quantity:
                 break
@@ -650,6 +791,11 @@ class AShareLiveStrategy(StrategyTemplate):
             # 否则组合悄悄换成池里的次优名单也看不出来。
             if vt_symbol not in self.vt_symbols:
                 unsubscribed += 1
+                continue
+
+            # 硬性条件：不买 ST。查不到简称（None）也不买
+            if self.st_status(vt_symbol) is not False:
+                st_skipped += 1
                 continue
 
             if not self.is_buyable(vt_symbol, min(target_value, available)):
@@ -669,6 +815,12 @@ class AShareLiveStrategy(StrategyTemplate):
             self.write_log(
                 f"计划买入{buy_quantity}只，实际只报出{bought}只"
                 f"（{unsubscribed}只排名更高但不在订阅池内被跳过）"
+            )
+
+        if st_skipped:
+            self.write_log(
+                f"跳过 {st_skipped} 只排名靠前的 ST 股。信号生产应当已剔除 ST，"
+                f"出现这条说明当天有新戴帽，或者信号不是按剔除规则生产的"
             )
 
     def calculate_position_plan(self, portfolio_value: float) -> tuple[int, float]:
@@ -732,8 +884,19 @@ class AShareLiveStrategy(StrategyTemplate):
     # A股交易规则
     # ------------------------------------------------------------------
     def get_limit_pct(self, vt_symbol: str) -> float:
-        """涨跌幅限制比例"""
-        return BOARD_LIMIT_PCT[get_board(vt_symbol)]
+        """
+        涨跌幅限制比例
+
+        主板 ST 是 5%，按板块取的 10% 会把跌停的 ST 判成可卖：卖单挂在
+        跌停价上排队不成交。创业板 ST 与普通股一样是 20%。
+        与 BOARD_LIMIT_PCT 一样略低于名义值，给交易所的价格取整留余量。
+        """
+        board: Board = get_board(vt_symbol)
+
+        if board in (Board.SSE_MAIN, Board.SZSE_MAIN) and self.st_status(vt_symbol):
+            return 0.048
+
+        return BOARD_LIMIT_PCT[board]
 
     def is_limit_up(self, vt_symbol: str) -> bool:
         """是否涨停"""
@@ -751,8 +914,15 @@ class AShareLiveStrategy(StrategyTemplate):
             return False
         return price <= pre_close * (1 - self.get_limit_pct(vt_symbol))
 
+    def has_fresh_price(self, vt_symbol: str) -> bool:
+        """今天是否收到过这只股票的tick。停牌股不会有"""
+        return self.tick_days.get(vt_symbol) == self.current_day
+
     def is_buyable(self, vt_symbol: str, budget: float) -> bool:
         """是否可买"""
+        if not self.has_fresh_price(vt_symbol):
+            return False
+
         price: float = self.get_last_price(vt_symbol)
         if not price:
             return False
@@ -765,7 +935,7 @@ class AShareLiveStrategy(StrategyTemplate):
 
     def is_sellable(self, vt_symbol: str) -> bool:
         """是否可卖，含T+1与最短持有期"""
-        if not self.get_last_price(vt_symbol):
+        if not self.has_fresh_price(vt_symbol):
             return False
 
         if self.is_limit_down(vt_symbol):

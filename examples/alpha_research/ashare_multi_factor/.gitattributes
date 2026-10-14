@@ -2,3 +2,4 @@
 # LF 换行会让 cmd 把 @echo off 和后面的 rem 行粘在一起解析，
 # 导致 rem 注释被当成命令执行。
 *.bat text eol=crlf
+*.vbs text eol=crlf

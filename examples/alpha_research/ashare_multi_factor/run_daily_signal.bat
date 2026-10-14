@@ -16,6 +16,14 @@ set VENV_PYTHON=%REPO_DIR%\.venv\Scripts\python.exe
 set LAB_DIR=D:\WorkSpace\alpha_lab\ashare10y
 set LOG_DIR=%LAB_DIR%\log
 
+rem Force UTF-8 on stdout/stderr for this process tree. chcp only changes the
+rem console code page; Python picks its stdout encoding from the locale (cp936)
+rem when redirected to a file, so the log came out GBK and mixed with subprocess
+rem output. PYTHONIOENCODING touches only the streams -- PYTHONUTF8 would also
+rem change open()'s default encoding, which could break a dependency that reads
+rem its own GBK config files.
+set PYTHONIOENCODING=utf-8
+
 if not exist "%VENV_PYTHON%" (
     echo Virtual environment not found: %VENV_PYTHON%
     exit /b 1

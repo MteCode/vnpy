@@ -123,6 +123,9 @@ def is_trading_day(date: str) -> bool | None:
     try:
         from xtquant import xtdata                     # type: ignore
 
+        # 关掉启动横幅，否则每次运行都往日志里灌7行连接信息
+        xtdata.enable_hello = False
+
         compact: str = date.replace("-", "")
         dates = xtdata.get_trading_dates("SH", compact, compact)
 

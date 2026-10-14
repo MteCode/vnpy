@@ -343,6 +343,8 @@ class AShareLiveStrategy(StrategyTemplate):
         # 信号每个交易日一行，直接拿来当交易日历用于调仓周期计数
         self.signal_dates = sorted({str(d)[:10] for d in df["datetime"].unique()})
 
+        self.warn_pool_drift()
+
         today: str = datetime.now().strftime("%Y-%m-%d")
         if self.signal_date < today:
             self.write_log(
@@ -350,6 +352,38 @@ class AShareLiveStrategy(StrategyTemplate):
                 f"日线策略用昨收算信号是正常的，但若相差多个交易日，"
                 f"说明收盘后的信号生产任务没有执行，此时下单等于用过期排名交易"
             )
+
+    def warn_pool_drift(self) -> None:
+        """
+        信号头部没被订阅池覆盖时告警
+
+        订阅池是添加策略时固化在 portfolio_strategy_setting.json 里的，
+        不会随信号更新。而信号每天重算，排名churn很快：实测订阅池冻结在
+        2026-09-01 的 top-100，第5个交易日新 top-10 就只剩7只在池内，
+        第24个交易日只剩2只——策略会去买第27/46/50/65/78名，而界面上
+        稳定显示10只满仓，没有任何迹象。
+
+        修的办法是启动 run_live.py 时刷新订阅池（它会按最新信号重写配置
+        文件）。这里只负责让问题可见：界面一直开着不重启的话，刷新不会
+        发生，必须有人看到这条日志。
+        """
+        if not self.vt_symbols or not self.signal_ranks:
+            return
+
+        pool: set[str] = set(self.vt_symbols)
+
+        missing: list[str] = [
+            s for s, r in sorted(self.signal_ranks.items(), key=lambda kv: kv[1])
+            if r < self.top_k and s not in pool
+        ]
+        if not missing:
+            return
+
+        self.write_log(
+            f"信号前{self.top_k}名有{len(missing)}只不在订阅池内、买不进去："
+            f"{'、'.join(missing)}。订阅池是添加策略时固化的、不随信号更新，"
+            f"重启 run_live.py 会按最新信号刷新它"
+        )
 
     # ------------------------------------------------------------------
     # 行情回调
@@ -603,11 +637,19 @@ class AShareLiveStrategy(StrategyTemplate):
         available: float = self.get_available_cash()
 
         bought: int = 0
+        unsubscribed: int = 0
         for vt_symbol in sorted(self.signal_ranks, key=lambda s: self.signal_ranks[s]):
             if bought >= buy_quantity:
                 break
 
-            if self.get_pos(vt_symbol) or vt_symbol not in self.vt_symbols:
+            if self.get_pos(vt_symbol):
+                continue
+
+            # 不在订阅池里就报不出单。信号是全市场4586只的排名，而订阅池
+            # 是添加策略时固化的一百来只，池子越旧跳过的越多——必须计数，
+            # 否则组合悄悄换成池里的次优名单也看不出来。
+            if vt_symbol not in self.vt_symbols:
+                unsubscribed += 1
                 continue
 
             if not self.is_buyable(vt_symbol, min(target_value, available)):
@@ -622,6 +664,12 @@ class AShareLiveStrategy(StrategyTemplate):
             self.set_target(vt_symbol, volume)
             available -= price * volume * 1.0005
             bought += 1
+
+        if bought < buy_quantity:
+            self.write_log(
+                f"计划买入{buy_quantity}只，实际只报出{bought}只"
+                f"（{unsubscribed}只排名更高但不在订阅池内被跳过）"
+            )
 
     def calculate_position_plan(self, portfolio_value: float) -> tuple[int, float]:
         """

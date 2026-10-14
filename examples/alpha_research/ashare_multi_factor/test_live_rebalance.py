@@ -610,3 +610,108 @@ def test_daily_cadence_still_works() -> None:
     s = make_cadence_strategy(last="2026-10-14", signal_through="2026-10-14", days=1)
 
     assert s.should_rebalance() is True
+
+
+# ----------------------------------------------------------------------
+# 订阅池漂移
+# ----------------------------------------------------------------------
+# 实测数据：订阅池冻结在 2026-09-01 的 top-100 后，新 top-10 在池内的数量
+#   第1个交易日 10/10   第5个 7/10   第10个 5/10   第24个 2/10
+# 第24个交易日策略实际会买到的排名是 [1,7,27,46,47,50,56,65,75,78]，
+# 而界面上稳定显示10只满仓、日志一行告警都没有。
+def make_pool_strategy(*, pool: list[str], ranks: list[str], top_k: int = 10):
+    """构造一个只用于测试订阅池告警的策略实例"""
+    obj = object.__new__(AShareLiveStrategy)
+    obj.vt_symbols = pool
+    obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
+    obj.top_k = top_k
+    obj.logs = []
+    obj.write_log = obj.logs.append
+    return obj
+
+
+def test_pool_drift_is_silent_when_covered() -> None:
+    """信号头部全在池内就不该告警"""
+    symbols = [f"{600000 + i}.SSE" for i in range(100)]
+    s = make_pool_strategy(pool=symbols, ranks=symbols)
+
+    s.warn_pool_drift()
+
+    assert s.logs == []
+
+
+def test_pool_drift_warns_with_the_missing_names() -> None:
+    """
+    信号前top_k有票不在池内必须告警并点名
+
+    这是整个漂移问题唯一的可见信号。界面上 position_count 会稳定显示
+    满仓，委托记录看着也正常，只有这条日志能说明策略已经不在交易
+    它自己算出来的信号了。
+    """
+    symbols = [f"{600000 + i}.SSE" for i in range(100)]
+    # 新信号把两只池外的票排到了最前面
+    ranks = ["300999.SZSE", "301000.SZSE"] + symbols
+
+    s = make_pool_strategy(pool=symbols, ranks=ranks)
+    s.warn_pool_drift()
+
+    assert len(s.logs) == 1
+    assert "300999.SZSE" in s.logs[0]
+    assert "301000.SZSE" in s.logs[0]
+    assert "2只" in s.logs[0]
+
+
+def test_pool_drift_only_looks_at_the_tradable_head() -> None:
+    """只有前top_k名要紧，第11名之后不在池里是正常的"""
+    symbols = [f"{600000 + i}.SSE" for i in range(100)]
+    ranks = symbols[:10] + ["300999.SZSE"] + symbols[10:]
+
+    s = make_pool_strategy(pool=symbols, ranks=ranks)
+    s.warn_pool_drift()
+
+    assert s.logs == [], "第11名不在池内不该告警"
+
+
+def test_pool_drift_handles_empty_state() -> None:
+    """信号还没加载或池为空时不该炸"""
+    make_pool_strategy(pool=[], ranks=["600000.SSE"]).warn_pool_drift()
+    make_pool_strategy(pool=["600000.SSE"], ranks=[]).warn_pool_drift()
+
+
+def test_buy_shortfall_is_logged_with_the_reason() -> None:
+    """
+    报不满计划笔数时必须说明有多少是因为不在订阅池内
+
+    原先这里是 `if self.get_pos(s) or s not in self.vt_symbols: continue`，
+    既不计数也不写日志。组合悄悄换成池里的次优名单，外部完全看不出来。
+    """
+    from collections import defaultdict
+
+    pool = ["600050.SSE"]                     # 池里只有一只能买
+    ranks = ["300999.SZSE", "301000.SZSE", "600050.SSE"]
+
+    obj = object.__new__(AShareLiveStrategy)
+    obj.vt_symbols = pool
+    obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
+    obj.top_k, obj.cash_ratio, obj.max_weight = 10, 0.95, 0.15
+    obj.min_order_value, obj.min_volume = 10_000, 100
+    obj.weight_warned, obj.pending_buy = True, True
+    obj.pos_data = defaultdict(int)
+    obj.last_prices = {s: 20.0 for s in ranks}
+    obj.target_data = defaultdict(int)
+    obj.logs = []
+    obj.write_log = obj.logs.append
+    obj.set_target = lambda s, v: obj.target_data.__setitem__(s, v)
+    obj.get_pos = lambda s: obj.pos_data.get(s, 0)
+    obj.get_pos_symbols = lambda: []
+    obj.get_available_cash = lambda: 200_000.0
+    obj.is_buyable = lambda s, b: True
+    obj.get_last_price = lambda s: obj.last_prices.get(s, 0)
+    obj.risk = type("R", (), {"can_open": lambda self: True,
+                              "get_position_scale": lambda self: 1.0})()
+
+    obj.execute_buy(200_000)
+
+    assert obj.target_data["600050.SSE"] > 0, "池内的票应该买到"
+    assert len(obj.logs) == 1, f"缺口必须写一条日志，实际{obj.logs}"
+    assert "2只排名更高但不在订阅池内" in obj.logs[0]

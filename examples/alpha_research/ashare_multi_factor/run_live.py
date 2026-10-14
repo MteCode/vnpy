@@ -52,6 +52,9 @@ from vnpy_alphabacktester import AlphaBacktesterApp     # noqa: E402
 # 订阅行情的股票数量，取信号排名靠前的这些
 UNIVERSE_SIZE: int = 100
 
+# 要刷新订阅池的策略类名
+STRATEGY_CLASS: str = "AShareLiveStrategy"
+
 LAB_PATH: str = r"D:\WorkSpace\alpha_lab\ashare10y"
 
 # 必须和策略参数里的 signal_name 一致。订阅池取自A信号、策略交易B信号时，
@@ -116,18 +119,24 @@ def load_universe() -> list[str]:
     return symbols
 
 
-def load_holdings() -> list[str]:
+def load_holdings() -> list[str] | None:
     """
     查询账户当前持仓，用于并入订阅池
 
     走的是 xttrader 的只读查询，和 test_qmt_link.py 同一条路：连的是本机
-    已登录的 miniQMT 客户端，不需要账号密码。任何一步失败就返回空列表，
-    不能因为查持仓失败而启动不了界面。
+    已登录的 miniQMT 客户端，不需要账号密码。
+
+    Returns
+    -------
+    list[str] | None
+        None 表示查询失败，和"确实一只都没持仓"必须区分开：刷新订阅池时
+        要是把失败当成空仓，就会把正持有的票从池里删掉，策略报不出卖单。
+        任何一步失败都返回 None 而不是抛异常，不能因为查持仓失败就起不来界面。
     """
     setting_path: Path = Path.home() / ".vntrader" / "qmt_link_setting.json"
     if not setting_path.exists():
         print("没有 qmt_link_setting.json，跳过持仓查询")
-        return []
+        return None
 
     try:
         import json
@@ -140,13 +149,13 @@ def load_holdings() -> list[str]:
         account_id: str = setting.get("account_id", "")
         if not account_id:
             print("配置里没有资金账号，跳过持仓查询")
-            return []
+            return None
 
         trader = xttrader.XtQuantTrader(setting["qmt_userdata_path"], int(time.time()))
         trader.start()
         if trader.connect() != 0:
             print("连不上 miniQMT，跳过持仓查询")
-            return []
+            return None
 
         account = StockAccount(account_id, setting.get("account_type", "STOCK"))
         trader.subscribe(account)
@@ -164,7 +173,58 @@ def load_holdings() -> list[str]:
         return symbols
     except Exception as e:                              # noqa: BLE001
         print(f"查询持仓失败，跳过：{e}")
-        return []
+        return None
+
+
+def refresh_strategy_universe(universe: list[str]) -> None:
+    """
+    把已保存的策略配置里的订阅池刷新为最新信号的头部
+
+    为什么必须做
+    ------------
+    订阅池在添加策略时被固化进 portfolio_strategy_setting.json，之后
+    没有任何代码路径会更新它，而信号每天重算、排名churn很快。实测订阅池
+    冻结在 2026-09-01 的 top-100：第5个交易日（正好是第一个调仓日）新
+    top-10 只剩7只在池内，第24个交易日只剩2只——策略会去买第27/46/50/
+    65/78名，而界面上稳定显示10只满仓、日志一行告警都没有。
+
+    为什么在这里改而不在定时任务里改
+    --------------------------------
+    组合策略引擎在界面打开"组合策略"窗口时才读这个文件，而界面在增删改
+    策略时又会整体重写它。17:00 的定时任务去写就可能和界面互相覆盖。
+    这里是界面起来之前，引擎还没读、也还没有人改，不存在竞争。
+    """
+    from vnpy.trader.utility import load_json, save_json
+
+    filename: str = "portfolio_strategy_setting.json"
+
+    setting: dict = load_json(filename)
+    if not setting:
+        return
+
+    changed: bool = False
+
+    for name, cfg in setting.items():
+        if cfg.get("class_name") != STRATEGY_CLASS:
+            continue
+
+        old: list[str] = cfg.get("vt_symbols", [])
+        if old == universe:
+            continue
+
+        dropped: list[str] = [s for s in old if s not in universe]
+        added: list[str] = [s for s in universe if s not in old]
+
+        cfg["vt_symbols"] = universe
+        changed = True
+
+        print(
+            f"策略 {name} 订阅池刷新：{len(old)} -> {len(universe)} 只"
+            f"（新增{len(added)}、移出{len(dropped)}）"
+        )
+
+    if changed:
+        save_json(filename, setting)
 
 
 def main() -> None:
@@ -174,9 +234,18 @@ def main() -> None:
     universe: list[str] = load_universe()
 
     # 持仓必须订阅，否则策略报不出卖单
-    for vt_symbol in load_holdings():
-        if vt_symbol not in universe:
-            universe.append(vt_symbol)
+    holdings: list[str] | None = load_holdings()
+
+    if holdings is None:
+        print("查不到持仓，订阅池保持原样——把查询失败当成空仓会把持有的票移出池子，")
+        print("策略就报不出卖单了。启动 miniQMT 后重跑即可刷新。")
+    else:
+        for vt_symbol in holdings:
+            if vt_symbol not in universe:
+                universe.append(vt_symbol)
+
+        if universe:
+            refresh_strategy_universe(universe)
 
     qapp = create_qapp()
 

@@ -246,6 +246,11 @@ class AShareLiveStrategy(StrategyTemplate):
         self.refresh_pool()
         self.sync_broker_positions()
 
+        # 盘后启动收不到行情，主动取一次价格，让界面上的账本马上有数
+        self.fill_missing_prices()
+        self.update_pnl()
+        self.put_event()
+
     def on_stop(self) -> None:
         """停止"""
         self.write_log("策略停止")
@@ -290,6 +295,19 @@ class AShareLiveStrategy(StrategyTemplate):
                 f"账户里有{len(outside)}只不在订阅池内的持仓，策略不会碰它们："
                 f"{detail}。若想让策略管理，把它们加进合约列表后重启策略。"
             )
+
+        # 成本价不在落盘的变量里，重启后是空的。原先只在持仓"不一致"时才
+        # 从券商认领成本价，一致时打一句日志就返回——结果重启后 entry_prices
+        # 全空：check_stop_loss 拿不到成本价直接跳过（止损失效），持仓盈亏
+        # 也算不出来。所以不论一致与否，先给本策略持有的票补齐成本价
+        filled: list[str] = []
+        for vt_symbol in universe:
+            if self.pos_data.get(vt_symbol) and not self.entry_prices.get(vt_symbol):
+                if costs.get(vt_symbol):
+                    self.entry_prices[vt_symbol] = costs[vt_symbol]
+                    filled.append(vt_symbol)
+        if filled:
+            self.write_log(f"从券商补齐 {len(filled)} 只持仓的成本价")
 
         mismatch: list[str] = []
         for vt_symbol in sorted(universe):
@@ -1090,6 +1108,39 @@ class AShareLiveStrategy(StrategyTemplate):
 
         # 已实现盈亏和累计费用只能靠逐笔累加，丢了就找不回来，每笔成交都落盘
         self.sync_data()
+
+    def fill_missing_prices(self) -> None:
+        """
+        给没有价格的持仓主动取一次最新快照
+
+        行情是订阅推送的，收盘后不再推。盘后启动的策略一笔行情都收不到，
+        持仓盈亏没有价格可算，界面上一排0。这里向 miniQMT 要一次快照，
+        只用于估值：不写 tick_days，所以不会被当成"今天有行情、可以交易"。
+        """
+        missing: list[str] = [
+            s for s, v in self.pos_data.items() if v and not self.last_prices.get(s)
+        ]
+        if not missing:
+            return
+
+        try:
+            from xtquant import xtdata                         # type: ignore
+
+            suffix: dict[str, str] = {"SSE": "SH", "SZSE": "SZ"}
+            codes: dict[str, str] = {
+                f"{s.split('.')[0]}.{suffix.get(s.split('.')[1], s.split('.')[1])}": s
+                for s in missing
+            }
+
+            ticks: dict = xtdata.get_full_tick(list(codes)) or {}
+        except Exception as e:                                 # noqa: BLE001
+            self.write_log(f"取行情快照失败，持仓盈亏暂时算不出：{e}")
+            return
+
+        for code, vt_symbol in codes.items():
+            price: float = float((ticks.get(code) or {}).get("lastPrice") or 0)
+            if price:
+                self.last_prices[vt_symbol] = price
 
     def update_pnl(self) -> None:
         """

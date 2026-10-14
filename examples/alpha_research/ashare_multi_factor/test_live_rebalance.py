@@ -1214,3 +1214,24 @@ def test_new_day_writes_previous_day_to_ledger() -> None:
     daily = [row for kind, row in s.ledger if kind == "daily"]
     assert len(daily) == 1 and daily[0]["date"] == "2026-10-14"
     assert daily[0]["total_pnl"] == pytest.approx(1170.0)
+
+
+
+def test_costs_restored_even_when_positions_match() -> None:
+    """
+    持仓与券商一致时也要补齐成本价
+
+    成本价不落盘，重启后是空的。原先只在不一致时才认领成本价，一致时
+    直接返回：重启后止损失效、持仓盈亏算不出来。2026-10-14 晚上重启后
+    实测界面上 holding_pnl 一直是0，就是这个原因。
+    """
+    s = make_sync_strategy(
+        [FakePosition("600132.SSE", 2600, 38.154, 2600)],
+        vt_symbols=["600132.SSE"],
+        recorded={"600132.SSE": 2600},           # 与券商一致
+    )
+
+    s.sync_broker_positions()
+
+    assert s.entry_prices["600132.SSE"] == pytest.approx(38.154), "一致时也必须补齐成本价"
+    assert any("一致" in log for log in s.logs)

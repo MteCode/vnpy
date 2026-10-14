@@ -366,3 +366,94 @@ def test_adopt_can_be_turned_off() -> None:
 
     assert s.pos_data["600132.SSE"] == 0, "开关关闭时不应改动持仓记录"
     assert any("不一致" in log for log in s.logs), "但不一致必须写进日志"
+
+
+# ----------------------------------------------------------------------
+# 盘中启动的预热与重试
+# ----------------------------------------------------------------------
+def make_warmup_strategy(
+    *,
+    n_symbols: int = 100,
+    n_priced: int = 0,
+    first_tick_ago: float | None = None,
+) -> AShareLiveStrategy:
+    """构造一个只用于测试预热判定的策略实例"""
+    obj = object.__new__(AShareLiveStrategy)
+
+    obj.vt_symbols = [f"{600000 + i}.SSE" for i in range(n_symbols)]
+    obj.last_prices = {obj.vt_symbols[i]: 10.0 for i in range(n_priced)}
+    obj.min_price_ratio = 0.8
+    obj.warmup_seconds = 30
+    obj.warmup_warned = False
+    obj.first_tick_at = (
+        datetime.now() - timedelta(seconds=first_tick_ago)
+        if first_tick_ago is not None else None
+    )
+
+    obj.logs = []
+    obj.write_log = obj.logs.append
+
+    return obj
+
+
+def test_not_warmed_up_before_any_tick() -> None:
+    """一个tick都没收到时不许调仓"""
+    assert make_warmup_strategy().is_warmed_up() is False
+
+
+def test_not_warmed_up_on_first_tick() -> None:
+    """
+    收到第一个tick就调仓会把当天毁掉
+
+    102只合约的行情是陆续推来的。第一个tick到达时只有一条价格，
+    is_sellable / is_buyable 全靠它取价：该卖的卖不掉、只买到一两只，
+    而 last_rebalance_date 一置位当天就不再重试。
+    """
+    s = make_warmup_strategy(n_priced=1, first_tick_ago=0.1)
+
+    assert s.is_warmed_up() is False
+
+
+def test_warmed_up_once_prices_cover_threshold() -> None:
+    """行情覆盖率达标就可以调仓，不必等满预热时间"""
+    s = make_warmup_strategy(n_priced=80, first_tick_ago=1)
+
+    assert s.is_warmed_up() is True
+
+
+def test_warmup_times_out_when_coverage_never_arrives() -> None:
+    """
+    覆盖率迟迟上不去也要放行
+
+    停牌股永远不推tick，覆盖率可能永远到不了阈值。
+    死等会一整天不交易，所以超时后按现有价格调仓并留日志。
+    """
+    s = make_warmup_strategy(n_priced=50, first_tick_ago=31)
+
+    assert s.is_warmed_up() is True
+    assert any("覆盖率" in log for log in s.logs), "超时放行必须留日志"
+
+
+def test_warmup_warning_is_logged_once() -> None:
+    """超时告警只写一次，盘中每秒几十个tick不能刷屏"""
+    s = make_warmup_strategy(n_priced=50, first_tick_ago=31)
+
+    for _ in range(50):
+        s.is_warmed_up()
+
+    assert len(s.logs) == 1
+
+
+def test_warn_once_dedupes_by_reason() -> None:
+    """同一个原因只记一次，换了原因再记"""
+    s = object.__new__(AShareLiveStrategy)
+    s.skip_warned = ""
+    s.logs = []
+    s.write_log = s.logs.append
+
+    for _ in range(20):
+        s.warn_once("asset", "取不到账户资产")
+    assert len(s.logs) == 1
+
+    s.warn_once("signal", "没有可用信号")
+    assert len(s.logs) == 2

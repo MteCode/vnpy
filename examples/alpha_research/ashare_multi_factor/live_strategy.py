@@ -122,6 +122,14 @@ class AShareLiveStrategy(StrategyTemplate):
     # 不一致的情况无论开关如何都会写日志。
     adopt_broker_pos: int = 1
 
+    # 盘中启动时的预热。102只合约的行情是陆续推来的，第一个tick到达时
+    # last_prices 只有一条，而 is_sellable / is_buyable 全靠它取价：
+    # 此时调仓会卖不掉、只买到一两只，而且 last_rebalance_date 一置位
+    # 当天就不再重试。所以等行情铺开到一定覆盖率再动手。
+    # 覆盖率迟迟上不去（停牌股永远不推tick）则按 warmup_seconds 兜底放行。
+    min_price_ratio: float = 0.8
+    warmup_seconds: int = 30
+
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
     rebalance_now: int = 0
@@ -133,7 +141,7 @@ class AShareLiveStrategy(StrategyTemplate):
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute",
         "buy_wait_seconds", "cash_settle_seconds",
-        "adopt_broker_pos", "rebalance_now",
+        "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "rebalance_now",
     ]
     variables: list = ["signal_date", "position_count", "risk_level", "drawdown", "pending_buy"]
 
@@ -157,6 +165,9 @@ class AShareLiveStrategy(StrategyTemplate):
         # 与回测口径一致，详见 rebalance 的说明
         self.pending_buy: bool = False
         self.sell_sent_at: datetime | None = None
+        self.first_tick_at: datetime | None = None
+        self.warmup_warned: bool = False
+        self.skip_warned: str = ""
 
         # 展示用变量
         self.position_count: int = 0
@@ -332,6 +343,9 @@ class AShareLiveStrategy(StrategyTemplate):
     # ------------------------------------------------------------------
     def on_tick(self, tick: TickData) -> None:
         """Tick回调"""
+        if self.first_tick_at is None:
+            self.first_tick_at = datetime.now()
+
         if tick.last_price:
             self.last_prices[tick.vt_symbol] = tick.last_price
 
@@ -373,10 +387,50 @@ class AShareLiveStrategy(StrategyTemplate):
             if (dt.hour, dt.minute) < (self.rebalance_hour, self.rebalance_minute):
                 return
 
-        self.last_rebalance_date = today
+        if not self.is_warmed_up():
+            return
 
         self.load_signal()
-        self.run_strategy()
+
+        # 只有真的调成了才记下日期。资金推送每7秒一次，启动后第一个tick时
+        # 账户数据可能还是空的，run_strategy 会直接返回——那就下个tick再试，
+        # 而不是记成"今天已调过"然后整天不动。
+        if self.run_strategy():
+            self.last_rebalance_date = today
+
+    def warn_once(self, key: str, message: str) -> None:
+        """同一个原因只写一次日志，避免逐tick刷屏"""
+        if self.skip_warned == key:
+            return
+
+        self.skip_warned = key
+        self.write_log(message)
+
+    def is_warmed_up(self) -> bool:
+        """行情是否已铺开到足以调仓"""
+        if self.first_tick_at is None:
+            return False
+
+        if not self.vt_symbols:
+            return False
+
+        covered: float = len(self.last_prices) / len(self.vt_symbols)
+        if covered >= self.min_price_ratio:
+            return True
+
+        waited: float = (datetime.now() - self.first_tick_at).total_seconds()
+        if waited < self.warmup_seconds:
+            return False
+
+        if not self.warmup_warned:
+            self.warmup_warned = True
+            self.write_log(
+                f"预热{self.warmup_seconds}秒后行情覆盖率仅{covered:.0%}"
+                f"（{len(self.last_prices)}/{len(self.vt_symbols)}），"
+                f"按现有价格调仓，取不到价的合约会被跳过"
+            )
+
+        return True
 
     def check_pending_buy(self) -> None:
         """
@@ -418,16 +472,28 @@ class AShareLiveStrategy(StrategyTemplate):
     # ------------------------------------------------------------------
     # 主逻辑
     # ------------------------------------------------------------------
-    def run_strategy(self) -> None:
-        """执行一次完整的调仓与风控"""
+    def run_strategy(self) -> bool:
+        """
+        执行一次完整的调仓与风控
+
+        Returns
+        -------
+        bool
+            是否真的调成了。返回False时调用方不会记下调仓日期，
+            下个tick还会再试一次。
+        """
+        # 这两个分支每个tick都会走到，盘中一秒能来几十个tick，
+        # 不去重会把日志刷爆。同一个原因只记一次。
         if not self.signal_ranks:
-            self.write_log("没有可用信号，跳过本次调仓")
-            return
+            self.warn_once("signal", "没有可用信号，等下一个tick重试")
+            return False
 
         portfolio_value: float = self.get_portfolio_value()
         if portfolio_value <= 0:
-            self.write_log("取不到账户资产，跳过本次调仓")
-            return
+            self.warn_once("asset", "取不到账户资产，等下一个tick重试")
+            return False
+
+        self.skip_warned = ""
 
         # 只动用限定的那部分资金，回撤与仓位都按这个基数算
         if self.max_capital:
@@ -453,6 +519,8 @@ class AShareLiveStrategy(StrategyTemplate):
         self.position_count = len(self.get_pos_symbols())
         self.rebalance_portfolio_with_prices()
         self.put_event()
+
+        return True
 
     def rebalance(self, portfolio_value: float) -> None:
         """按信号排名调整组合"""

@@ -457,3 +457,57 @@ def test_warn_once_dedupes_by_reason() -> None:
 
     s.warn_once("signal", "没有可用信号")
     assert len(s.logs) == 2
+
+
+# ----------------------------------------------------------------------
+# 资金上限
+# ----------------------------------------------------------------------
+def make_capital_strategy(*, cash: float, holdings: float, max_capital: float):
+    """构造一个只用于测试资金基数的策略实例"""
+    obj = object.__new__(AShareLiveStrategy)
+    obj.max_capital = max_capital
+    obj.get_available_cash = lambda: cash
+    obj.get_holding_value = lambda: holdings
+    return obj
+
+
+def test_trading_capital_is_capped() -> None:
+    """
+    模拟账户有1004万而上限是20万，少设一次限就会按整个账户开仓
+
+    单票目标金额会从 20万*0.95/10 = 1.9万 变成 1004万*0.95/10 = 95万，
+    直接击穿"总资金不超过20万"的硬约束。
+    """
+    s = make_capital_strategy(cash=9_940_892, holdings=100_902, max_capital=200_000)
+
+    assert s.get_portfolio_value() == pytest.approx(10_041_794)
+    assert s.get_trading_capital() == 200_000
+
+
+def test_trading_capital_uses_account_when_below_cap() -> None:
+    """账户资产低于上限时按实际资产算，不虚增"""
+    s = make_capital_strategy(cash=50_000, holdings=30_000, max_capital=200_000)
+
+    assert s.get_trading_capital() == 80_000
+
+
+def test_zero_max_capital_means_no_cap() -> None:
+    """max_capital=0 表示不限制，用整个账户"""
+    s = make_capital_strategy(cash=9_940_892, holdings=100_902, max_capital=0)
+
+    assert s.get_trading_capital() == pytest.approx(10_041_794)
+
+
+def test_both_buy_paths_use_the_cap() -> None:
+    """
+    调仓和"卖单成交后补买"两条路径都必须走受限基数
+
+    买入是在 check_pending_buy 里执行的，它和 run_strategy 是两个入口。
+    只在一个入口设限，另一个就会按整个账户下单。
+    """
+    import inspect
+
+    for name in ("run_strategy", "check_pending_buy"):
+        src = inspect.getsource(getattr(AShareLiveStrategy, name))
+        assert "get_trading_capital()" in src, f"{name} 没有走受限资金基数"
+        assert "get_portfolio_value()" not in src, f"{name} 直接用了未设限的总资产"

@@ -461,7 +461,7 @@ class AShareLiveStrategy(StrategyTemplate):
             # 卖单都处理完了，但账户资金可能还没刷新，再等一轮
             return
 
-        portfolio_value: float = self.get_portfolio_value()
+        portfolio_value: float = self.get_trading_capital()
         if portfolio_value <= 0:
             return
 
@@ -488,16 +488,12 @@ class AShareLiveStrategy(StrategyTemplate):
             self.warn_once("signal", "没有可用信号，等下一个tick重试")
             return False
 
-        portfolio_value: float = self.get_portfolio_value()
+        portfolio_value: float = self.get_trading_capital()
         if portfolio_value <= 0:
             self.warn_once("asset", "取不到账户资产，等下一个tick重试")
             return False
 
         self.skip_warned = ""
-
-        # 只动用限定的那部分资金，回撤与仓位都按这个基数算
-        if self.max_capital:
-            portfolio_value = min(portfolio_value, self.max_capital)
 
         self.risk.update(portfolio_value)
         self.risk_level = self.risk.level.value
@@ -737,6 +733,21 @@ class AShareLiveStrategy(StrategyTemplate):
     def get_portfolio_value(self) -> float:
         """账户总资产"""
         return self.get_available_cash() + self.get_holding_value()
+
+    def get_trading_capital(self) -> float:
+        """
+        策略可动用的资金基数，受 max_capital 限制
+
+        仓位大小和回撤都按这个基数算。必须走这个函数，不能直接用
+        get_portfolio_value：模拟账户有1004万而上限是20万，少设一次限
+        就会按整个账户开仓，单票目标金额从1.9万变成95万。
+        """
+        value: float = self.get_portfolio_value()
+
+        if self.max_capital:
+            value = min(value, self.max_capital)
+
+        return value
 
     def get_last_price(self, vt_symbol: str) -> float:
         """最新价"""

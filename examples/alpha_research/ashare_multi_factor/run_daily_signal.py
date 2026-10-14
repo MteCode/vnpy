@@ -81,6 +81,8 @@ signal/.daily_status.json，失败时退出码非0，计划任务历史里能看
 
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -144,9 +146,38 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+# 日志文件句柄，main 里打开。屏幕和文件各写一份：前台运行时能实时看到
+# 进度，事后复盘有完整记录，两者不依赖 bat 的重定向
+LOG_FILE = None
+
+ANSI: re.Pattern = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def open_log(lab: Path) -> Path:
+    """打开当天的日志文件（追加）"""
+    global LOG_FILE
+
+    folder: Path = lab / "log"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    path: Path = folder / f"daily_signal_{datetime.now():%Y%m%d}.log"
+    LOG_FILE = path.open("a", encoding="utf-8")
+
+    return path
+
+
+def emit(line: str) -> None:
+    """一行同时写屏幕和日志文件"""
+    print(line, flush=True)
+
+    if LOG_FILE:
+        LOG_FILE.write(ANSI.sub("", line) + "\n")
+        LOG_FILE.flush()
+
+
 def log(message: str) -> None:
-    """带时间戳的日志，计划任务的输出会被重定向到文件"""
-    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {message}", flush=True)
+    """带时间戳的日志"""
+    emit(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {message}")
 
 
 def load_calendar(span_days: int = CALENDAR_SPAN_DAYS) -> list[str]:
@@ -218,14 +249,41 @@ def run_step(name: str, cmd: list[str]) -> float:
 
     t0: float = time.time()
 
-    result = subprocess.run(
-        cmd, cwd=HERE, text=True, encoding="utf-8", errors="replace"
+    # 子进程的输出逐段转发到屏幕和日志文件，每行带上本步骤已用时间。
+    # 按块读而不是按行读：tqdm 的进度条用 \r 原地刷新、不换行，按行读会
+    # 一直卡在管道里，几十分钟看不到进度（实测）。
+    env: dict = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.Popen(
+        cmd, cwd=HERE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
 
+    buffer: str = ""
+    last: str = ""
+    while True:
+        chunk: bytes = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+        if not chunk:
+            break
+
+        buffer += chunk.decode("utf-8", errors="replace")
+        parts: list[str] = re.split(r"[\r\n]", buffer)
+        buffer = parts.pop()
+
+        for part in parts:
+            text: str = ANSI.sub("", part).strip()
+            # tqdm 同一进度会重复刷新好几次，只留变化的
+            if not text or text == last:
+                continue
+            last = text
+            emit(f"    [{name} +{time.time() - t0:6.0f}s] {text}")
+
+    if buffer.strip():
+        emit(f"    [{name} +{time.time() - t0:6.0f}s] {ANSI.sub('', buffer).strip()}")
+
+    returncode: int = proc.wait()
     elapsed: float = time.time() - t0
 
-    if result.returncode != 0:
-        raise RuntimeError(f"{name}失败，退出码 {result.returncode}")
+    if returncode != 0:
+        raise RuntimeError(f"{name}失败，退出码 {returncode}")
 
     log(f"{name}完成，耗时 {elapsed:.1f}秒")
 
@@ -396,7 +454,11 @@ def main() -> int:
 
     status: dict = {"run_at": f"{now:%Y-%m-%d %H:%M:%S}"}
 
+    log_path: Path = open_log(lab)
+    log("=" * 60)
     log(f"每日信号生产开始，实验室 {lab}")
+    log(f"日志同时写入 {log_path}")
+    log("步骤：行情更新(约11分钟) -> ST名单刷新(数秒) -> 信号重算(约75分钟) -> 校验 -> 替换")
 
     staging_name: str = f"{args.signal_name}_staging"
     staging: Path = lab / "signal" / f"{staging_name}.parquet"

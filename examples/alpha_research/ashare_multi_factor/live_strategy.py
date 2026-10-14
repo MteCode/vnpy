@@ -39,7 +39,7 @@ from pathlib import Path
 
 from vnpy.trader.constant import Direction, Interval
 from vnpy.trader.object import BarData, SubscribeRequest, TickData, TradeData
-from vnpy.trader.utility import floor_to
+from vnpy.trader.utility import TRADER_DIR, floor_to
 
 from vnpy_portfoliostrategy import StrategyTemplate
 
@@ -138,6 +138,14 @@ class AShareLiveStrategy(StrategyTemplate):
     # 所以每个交易日第一个tick到来时按最新信号补订阅。
     pool_size: int = 100
 
+    # 记账用的费率估计。QMT 的成交回报不带手续费，按券商常见费率估算：
+    # 佣金双向万2.5、最低5元；印花税卖出万5；过户费双向十万分之一。
+    # 和券商对账单会有几块钱的出入，用来区分策略收益足够。
+    commission_rate: float = 0.00025
+    min_commission: float = 5.0
+    stamp_tax_rate: float = 0.0005
+    transfer_fee_rate: float = 0.00001
+
     # 调试用：启动后收到第一个tick就立刻调仓一次，不等调仓时点。
     # 上线跑实盘务必设回0，否则任何时间重启策略都会立即发单
     rebalance_now: int = 0
@@ -149,11 +157,16 @@ class AShareLiveStrategy(StrategyTemplate):
         "stop_loss", "max_drawdown", "reduce_drawdown",
         "price_add", "rebalance_hour", "rebalance_minute",
         "buy_wait_seconds", "cash_settle_seconds",
-        "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "pool_size", "rebalance_now",
+        "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "pool_size", "commission_rate", "min_commission", "stamp_tax_rate",
+        "transfer_fee_rate", "rebalance_now",
     ]
     variables: list = [
         "signal_date", "position_count", "risk_level", "drawdown",
         "pending_buy", "last_rebalance_trade_date",
+        # 策略自己的账本。多个策略共用一个账户时，界面的资金和持仓表是
+        # 账户级的、分不出策略；这几项按本策略自己的成交核算，组合策略
+        # 窗口里每个策略一行。realized_pnl 与 total_fee 会落盘，重启不丢
+        "total_pnl", "pnl_pct", "realized_pnl", "holding_pnl", "total_fee",
     ]
 
     def __init__(self, strategy_engine, strategy_name, vt_symbols, setting) -> None:
@@ -193,6 +206,14 @@ class AShareLiveStrategy(StrategyTemplate):
         # 组合回撤凭空放大、误触发减仓），交易判断只认今天的tick。
         self.current_day: str = ""
         self.tick_days: dict[str, str] = {}
+
+        # 策略账本
+        self.total_pnl: float = 0
+        self.pnl_pct: float = 0
+        self.realized_pnl: float = 0
+        self.holding_pnl: float = 0
+        self.total_fee: float = 0
+        self.pnl_updated_at: datetime | None = None
 
         # 展示用变量
         self.position_count: int = 0
@@ -514,6 +535,13 @@ class AShareLiveStrategy(StrategyTemplate):
         if tick.pre_close:
             self.pre_closes[tick.vt_symbol] = tick.pre_close
 
+        # 持仓盈亏随行情变，每10秒刷新一次界面上的账本，逐tick算没必要
+        now: datetime = datetime.now()
+        if not self.pnl_updated_at or (now - self.pnl_updated_at).total_seconds() >= 10:
+            self.pnl_updated_at = now
+            self.update_pnl()
+            self.put_event()
+
         # 日线策略不等收盘，到点用最新价调仓
         self.check_rebalance_time(tick.datetime)
 
@@ -537,6 +565,19 @@ class AShareLiveStrategy(StrategyTemplate):
 
         vnpy 常驻运行，日级别的状态得靠日期翻转来推进，不能靠重启。
         """
+        # 前一个交易日收盘后的账本落一行，形成本策略自己的净值曲线
+        if self.current_day:
+            self.update_pnl()
+            self.append_ledger("daily", {
+                "date": self.current_day,
+                "total_pnl": round(self.total_pnl, 2),
+                "pnl_pct": self.pnl_pct,
+                "realized_pnl": round(self.realized_pnl, 2),
+                "holding_pnl": round(self.holding_pnl, 2),
+                "total_fee": round(self.total_fee, 2),
+                "positions": len(self.get_pos_symbols()),
+            })
+
         # 持仓天数是"交易日"天数。启动当天由 sync_broker_positions 按昨仓
         # 设好，不在这里加
         if self.current_day:
@@ -965,8 +1006,22 @@ class AShareLiveStrategy(StrategyTemplate):
     # ------------------------------------------------------------------
     # 成交回调
     # ------------------------------------------------------------------
+    def update_trade(self, trade: TradeData) -> None:
+        """
+        成交推送入口
+
+        组合策略引擎收到成交只调 update_trade（更新 pos_data），从来不调
+        on_trade。原先所有成交后的处理都写在 on_trade 里，实盘一次都没执行过：
+        新买入的票不记成本价，check_stop_loss 拿不到成本价直接跳过——
+        策略自己买的票没有止损。
+        """
+        super().update_trade(trade)
+        self.on_trade(trade)
+
     def on_trade(self, trade: TradeData) -> None:
-        """成交回调"""
+        """成交回调，由 update_trade 在 pos_data 更新之后调用"""
+        self.book_trade(trade)
+
         if trade.direction == Direction.LONG:
             old_pos: float = self.get_pos(trade.vt_symbol) - trade.volume
             old_price: float = self.entry_prices.get(trade.vt_symbol, 0)
@@ -988,6 +1043,97 @@ class AShareLiveStrategy(StrategyTemplate):
     # ------------------------------------------------------------------
     # 账户与价格
     # ------------------------------------------------------------------
+    def calculate_fee(self, trade: TradeData) -> float:
+        """按费率估算一笔成交的费用"""
+        amount: float = trade.price * trade.volume
+
+        fee: float = max(amount * self.commission_rate, self.min_commission)
+        fee += amount * self.transfer_fee_rate
+
+        if trade.direction == Direction.SHORT:
+            fee += amount * self.stamp_tax_rate
+
+        return fee
+
+    def book_trade(self, trade: TradeData) -> None:
+        """
+        把一笔成交记进本策略的账本
+
+        必须在 on_trade 更新成本价之前调用：卖出的已实现盈亏要用卖出前的
+        持仓成本。
+        """
+        fee: float = self.calculate_fee(trade)
+        self.total_fee += fee
+
+        realized: float = 0
+        if trade.direction == Direction.SHORT:
+            cost: float = self.entry_prices.get(trade.vt_symbol, 0)
+            if cost:
+                realized = (trade.price - cost) * trade.volume
+                self.realized_pnl += realized
+            else:
+                self.write_log(f"{trade.vt_symbol} 卖出时没有成本价，这笔已实现盈亏无法计入")
+
+        self.append_ledger("trades", {
+            "datetime": trade.datetime.strftime("%Y-%m-%d %H:%M:%S") if trade.datetime else "",
+            "vt_symbol": trade.vt_symbol,
+            "direction": "买" if trade.direction == Direction.LONG else "卖",
+            "price": trade.price,
+            "volume": trade.volume,
+            "amount": round(trade.price * trade.volume, 2),
+            "fee": round(fee, 2),
+            "realized_pnl": round(realized, 2),
+            "vt_tradeid": trade.vt_tradeid,
+        })
+
+        self.update_pnl()
+
+        # 已实现盈亏和累计费用只能靠逐笔累加，丢了就找不回来，每笔成交都落盘
+        self.sync_data()
+
+    def update_pnl(self) -> None:
+        """
+        刷新账本
+
+        收益率的分母是 max_capital——它就是分给这个策略的资金。
+        没设上限时退回当前组合市值，此时收益率只有参考意义。
+        """
+        self.holding_pnl = sum(
+            (self.get_last_price(s) - self.entry_prices[s]) * pos
+            for s, pos in self.pos_data.items()
+            if pos and self.entry_prices.get(s) and self.get_last_price(s)
+        )
+        self.total_pnl = round(self.realized_pnl + self.holding_pnl - self.total_fee, 2)
+
+        base: float = self.max_capital or self.get_holding_value() or 0
+        self.pnl_pct = round(self.total_pnl / base * 100, 2) if base else 0
+
+        self.holding_pnl = round(self.holding_pnl, 2)
+
+    def append_ledger(self, kind: str, row: dict) -> None:
+        """
+        追加一行到本策略的账本文件
+
+        <TRADER_DIR>/strategy_ledger/<策略名>_<kind>.csv，每个策略一份，
+        多个策略共用账户时按文件就能分开复盘。写失败不能影响交易。
+        """
+        import csv
+
+        try:
+            folder: Path = Path(TRADER_DIR) / "strategy_ledger"
+            folder.mkdir(parents=True, exist_ok=True)
+
+            path: Path = folder / f"{self.strategy_name}_{kind}.csv"
+            is_new: bool = not path.exists()
+
+            with path.open("a", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=list(row))
+                if is_new:
+                    writer.writeheader()
+                writer.writerow(row)
+        except Exception as e:                                 # noqa: BLE001
+            self.write_log(f"账本写入失败：{e}")
+
     def get_available_cash(self) -> float:
         """从网关推送的账户数据取可用资金"""
         main_engine = getattr(self.strategy_engine, "main_engine", None)

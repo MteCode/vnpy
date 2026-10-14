@@ -928,6 +928,13 @@ def make_day_strategy() -> AShareLiveStrategy:
     obj.refresh_pool = lambda: obj.refreshed.append(1)
     obj.check_rebalance_time = lambda dt: None
     obj.check_pending_buy = lambda: None
+    obj.entry_prices = {}
+    obj.pnl_updated_at = None
+    obj.realized_pnl = obj.total_fee = 0.0
+    obj.max_capital = 200_000
+    obj.ledger = []
+    obj.append_ledger = lambda kind, row: obj.ledger.append((kind, row))
+    obj.put_event = lambda: None
     return obj
 
 
@@ -1112,3 +1119,98 @@ def test_rebalance_sells_st_bought_yesterday() -> None:
 
     sold = {k for k, v in s.targets.items() if v == 0}
     assert sold == {"603359.SSE"}, f"只该卖 ST，实际 {sold}"
+
+
+
+# ----------------------------------------------------------------------
+# 成交入口与策略账本
+# ----------------------------------------------------------------------
+class Trade:
+    def __init__(self, vt_symbol: str, direction, price: float, volume: int) -> None:
+        self.vt_symbol = vt_symbol
+        self.direction = direction
+        self.price = price
+        self.volume = volume
+        self.datetime = datetime(2026, 10, 15, 9, 35)
+        self.vt_tradeid = f"QMT.{vt_symbol}.{price}"
+        self.vt_orderid = "QMT.1"
+
+
+def make_ledger_strategy() -> AShareLiveStrategy:
+    obj = make_st_strategy()
+    obj.pos_data = defaultdict(int)
+    obj.entry_prices = {}
+    obj.holding_days = defaultdict(int)
+    obj.exit_symbols = set()
+    obj.last_prices = {}
+    obj.realized_pnl = obj.total_fee = 0.0
+    obj.max_capital = 200_000
+    obj.commission_rate, obj.min_commission = 0.00025, 5.0
+    obj.stamp_tax_rate, obj.transfer_fee_rate = 0.0005, 0.00001
+    obj.ledger = []
+    obj.append_ledger = lambda kind, row: obj.ledger.append((kind, row))
+    obj.synced = 0
+    obj.sync_data = lambda: setattr(obj, "synced", obj.synced + 1)
+    obj.put_event = lambda: None
+    return obj
+
+
+def test_update_trade_runs_on_trade() -> None:
+    """
+    引擎只调 update_trade，成交后的处理必须从这里进去
+
+    原先全写在 on_trade 里，而组合策略引擎从不调 on_trade：新买入的票
+    不记成本价，check_stop_loss 拿不到成本价直接跳过——策略自己买的票
+    没有止损。
+    """
+    s = make_ledger_strategy()
+
+    s.update_trade(Trade("600000.SSE", Direction.LONG, 10.0, 1000))
+
+    assert s.pos_data["600000.SSE"] == 1000
+    assert s.entry_prices["600000.SSE"] == pytest.approx(10.0), "必须记下成本价，否则止损失效"
+
+
+def test_ledger_books_realized_pnl_and_fees() -> None:
+    """买入再卖出：已实现盈亏按卖出前的成本算，费用含佣金、印花税、过户费"""
+    s = make_ledger_strategy()
+
+    s.update_trade(Trade("600000.SSE", Direction.LONG, 10.0, 2000))
+    s.update_trade(Trade("600000.SSE", Direction.SHORT, 11.0, 2000))
+
+    assert s.realized_pnl == pytest.approx(2000.0)
+
+    buy_fee = 5.0 + 20_000 * 0.00001                 # 万2.5不足5元，按5元
+    sell_fee = 5.5 + 22_000 * 0.00001 + 22_000 * 0.0005
+    assert s.total_fee == pytest.approx(buy_fee + sell_fee)
+    assert s.total_pnl == pytest.approx(2000.0 - buy_fee - sell_fee, abs=0.01)
+    assert s.pnl_pct == pytest.approx(s.total_pnl / 200_000 * 100, abs=0.01)
+
+    trades = [row for kind, row in s.ledger if kind == "trades"]
+    assert [r["direction"] for r in trades] == ["买", "卖"]
+    assert trades[1]["realized_pnl"] == pytest.approx(2000.0)
+    assert s.synced == 2, "每笔成交都要落盘，已实现盈亏丢了找不回来"
+
+
+def test_ledger_holding_pnl_marks_to_market() -> None:
+    """持仓盈亏按最新价与成本价算"""
+    s = make_ledger_strategy()
+    s.update_trade(Trade("600000.SSE", Direction.LONG, 10.0, 1000))
+
+    s.last_prices["600000.SSE"] = 10.5
+    s.update_pnl()
+
+    assert s.holding_pnl == pytest.approx(500.0)
+    assert s.total_pnl == pytest.approx(500.0 - s.total_fee, abs=0.01)
+
+
+def test_new_day_writes_previous_day_to_ledger() -> None:
+    """每个交易日翻转时把前一天的账本落一行，形成本策略的净值曲线"""
+    s = make_day_strategy()
+    s.realized_pnl, s.total_fee = 1200.0, 30.0
+
+    s.on_tick(Tick("600000.SSE", "2026-10-15 09:15"))
+
+    daily = [row for kind, row in s.ledger if kind == "daily"]
+    assert len(daily) == 1 and daily[0]["date"] == "2026-10-14"
+    assert daily[0]["total_pnl"] == pytest.approx(1170.0)

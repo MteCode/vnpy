@@ -119,6 +119,8 @@ class AShareLiveStrategy(StrategyTemplate):
     # 不会止损、不会卖出、还会在已有仓位之上重复买入。
     # 只认领 vt_symbols 之内的持仓——这个账户里可能有与策略无关的仓位，
     # 全盘认领会把它们当成策略持仓卖掉。
+    # 同一个账户上跑多个策略时必须设为0：券商持仓分不出是哪个策略的，
+    # 开着的话每个策略都会把全部持仓认领成自己的。
     # 不一致的情况无论开关如何都会写日志。
     adopt_broker_pos: int = 1
 
@@ -387,12 +389,17 @@ class AShareLiveStrategy(StrategyTemplate):
             if self.st_status(vt_symbol) is False:
                 wanted.append(vt_symbol)
 
-        # 持仓必须订阅，否则报不出卖单。券商侧的持仓也带上，供认领
+        # 自己的持仓必须订阅，否则报不出卖单
         wanted.extend(s for s, v in self.pos_data.items() if v)
-        wanted.extend(
-            p.vt_symbol for p in main_engine.get_all_positions()
-            if p.direction == Direction.LONG and p.volume
-        )
+
+        # 券商侧的持仓也带上，供 sync_broker_positions 认领。只在认领开着时做：
+        # 同一个账户上跑多个策略时，这一步会让 B 把 A 的持仓认领成自己的，
+        # 发现不在自己的信号里就卖掉。多策略共用账户必须把 adopt_broker_pos 关掉
+        if self.adopt_broker_pos:
+            wanted.extend(
+                p.vt_symbol for p in main_engine.get_all_positions()
+                if p.direction == Direction.LONG and p.volume
+            )
 
         added: list[str] = [
             s for s in dict.fromkeys(wanted)

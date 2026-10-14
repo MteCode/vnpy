@@ -1,0 +1,271 @@
+"""
+多份信号同口径回测对比
+
+同一套策略参数、同一回测区间、同一股票池、同一初始资金，只换信号，
+逐项对比收益、回撤、夏普、换手和逐年表现。
+
+另外逐笔核对每份信号在回测里**买入过多少次 ST**（按买入当天的时点状态）。
+剔除 ST 是硬性条件：标了 --require-no-st 的信号只要买过一次 ST，脚本就以
+非零退出码结束——说明过滤没有真正生效，结果不能用。
+
+用法：
+    python compare_signals.py --signals walkforward walkforward_nost --require-no-st walkforward_nost
+"""
+
+import argparse
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import polars as pl
+
+from vnpy.trader.constant import Direction, Interval
+
+from vnpy.alpha import AlphaLab, logger
+from vnpy.alpha.strategy import BacktestingEngine
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
+from download_common import filter_boards, parse_boards           # noqa: E402
+from st_filter import require_st_periods, st_symbols_on           # noqa: E402
+
+
+def parse_args() -> argparse.Namespace:
+    """解析命令行参数"""
+    parser = argparse.ArgumentParser(description="多份信号同口径回测对比")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--signals", nargs="+", required=True, help="要对比的信号名")
+    parser.add_argument("--require-no-st", nargs="*", default=[], help="这些信号买过 ST 就报错")
+    parser.add_argument("--universe", default="ASHARE")
+    parser.add_argument("--benchmark", default="000300.SSE")
+    parser.add_argument("--exclude-boards", default="star,bse")
+    parser.add_argument("--start", default="", help="默认取所有信号共同覆盖的起点")
+    parser.add_argument("--end", default="", help="默认取所有信号共同覆盖的终点")
+    parser.add_argument("--capital", type=float, default=200_000)
+    parser.add_argument("--output", default="", help="把结果写成 JSON")
+    return parser.parse_args()
+
+
+def common_range(lab: AlphaLab, names: list[str]) -> tuple[str, str]:
+    """所有信号共同覆盖的区间。区间超出信号范围时，超出的日子会空转稀释结果"""
+    starts, ends = [], []
+
+    for name in names:
+        signal: pl.DataFrame | None = lab.load_signal(name)
+        if signal is None:
+            raise RuntimeError(f"找不到信号 {name}")
+        starts.append(str(signal["datetime"].min())[:10])
+        ends.append(str(signal["datetime"].max())[:10])
+
+    return max(starts), min(ends)
+
+
+def count_st_buys(engine: BacktestingEngine, periods: pl.DataFrame) -> tuple[int, int, list]:
+    """
+    回测里买入 ST 的笔数
+
+    按买入当天的时点状态判断：当天是 ST 才算，后来才戴帽的不算。
+    """
+    buys: list = [t for t in engine.trades.values() if t.direction == Direction.LONG]
+
+    cache: dict[str, set[str]] = {}
+    hits: list = []
+
+    for t in buys:
+        day: str = t.datetime.strftime("%Y-%m-%d")
+        if day not in cache:
+            cache[day] = st_symbols_on(periods, day)
+        if t.vt_symbol in cache[day]:
+            hits.append((day, t.vt_symbol))
+
+    return len(hits), len(buys), hits
+
+
+def yearly_returns(df: pl.DataFrame, value_col: str) -> dict[int, float]:
+    """按年的收益率"""
+    out: dict[int, float] = {}
+
+    by_year = df.group_by(pl.col("date").dt.year().alias("year")).agg(
+        pl.col(value_col).first().alias("first"),
+        pl.col(value_col).last().alias("last"),
+    ).sort("year")
+
+    prev_last: float | None = None
+    for row in by_year.iter_rows(named=True):
+        base: float = prev_last if prev_last else row["first"]
+        out[row["year"]] = row["last"] / base - 1
+        prev_last = row["last"]
+
+    return out
+
+
+def run_one(
+    lab: AlphaLab,
+    name: str,
+    vt_symbols: list[str],
+    start: datetime,
+    end: datetime,
+    capital: float,
+    periods: pl.DataFrame,
+) -> dict:
+    """用策略类默认参数回测一份信号"""
+    signal: pl.DataFrame = lab.load_signal(name)
+
+    engine = BacktestingEngine(lab)
+    engine.set_parameters(
+        vt_symbols=vt_symbols,
+        interval=Interval.DAILY,
+        start=start,
+        end=end,
+        capital=capital,
+        annual_days=242,
+    )
+    engine.add_strategy(AShareMultiFactorStrategy, {}, signal)
+
+    engine.load_data()
+    engine.run_backtesting()
+    engine.calculate_result()
+    stats: dict = engine.calculate_statistics()
+
+    st_hits, buy_count, hits = count_st_buys(engine, periods)
+
+    daily: pl.DataFrame = engine.daily_df.select(["date", "balance"])
+
+    return {
+        "name": name,
+        "stats": stats,
+        "st_buys": st_hits,
+        "buys": buy_count,
+        "st_examples": hits[:10],
+        "yearly": yearly_returns(daily, "balance"),
+        "min_balance": float(daily["balance"].min()),
+        "stop_loss_count": engine.strategy.risk.stop_loss_count,
+        "halt_count": engine.strategy.risk.halt_count,
+    }
+
+
+def load_benchmark(lab: AlphaLab, symbol: str, start: str, end: str) -> dict:
+    """基准的区间与逐年收益"""
+    path: Path = lab.daily_path / f"{symbol}.parquet"
+    df: pl.DataFrame = (
+        pl.read_parquet(path)
+        .with_columns(pl.col("datetime").dt.date().alias("date"))
+        .filter((pl.col("date") >= datetime.strptime(start, "%Y-%m-%d").date())
+                & (pl.col("date") <= datetime.strptime(end, "%Y-%m-%d").date()))
+        .sort("date")
+    )
+
+    close: pl.Series = df["close"]
+    peak: pl.Series = close.cum_max()
+
+    return {
+        "total_return": (close[-1] / close[0] - 1) * 100,
+        "max_ddpercent": float(((close / peak - 1) * 100).min()),
+        "yearly": yearly_returns(df.rename({"close": "value"}), "value"),
+    }
+
+
+def report(results: list[dict], bench: dict) -> None:
+    """打印对比表"""
+    rows: list[tuple[str, str]] = [
+        ("total_return", "总收益 %"),
+        ("annual_return", "年化 %"),
+        ("max_ddpercent", "最大回撤 %"),
+        ("sharpe_ratio", "夏普"),
+        ("return_drawdown_ratio", "收益回撤比"),
+        ("total_trade_count", "成交笔数"),
+        ("daily_turnover", "日均成交额"),
+        ("total_commission", "总手续费"),
+        ("end_balance", "期末资金"),
+    ]
+
+    width: int = 16
+    header: str = f"{'指标':14s}" + "".join(f"{r['name']:>{width}s}" for r in results) + f"{'沪深300':>{width}s}"
+    print("\n" + header)
+    print("-" * len(header.encode("gbk", errors="replace")))
+
+    for key, label in rows:
+        line: str = f"{label:14s}"
+        for r in results:
+            v = r["stats"].get(key, 0)
+            line += f"{v:>{width},.2f}"
+        if key in ("total_return", "max_ddpercent"):
+            line += f"{bench[key]:>{width},.2f}"
+        print(line)
+
+    line = f"{'最低资金':14s}" + "".join(f"{r['min_balance']:>{width},.0f}" for r in results)
+    print(line)
+    line = f"{'止损/清仓次数':12s}" + "".join(
+        f"{r['stop_loss_count']:>{width - 6}d} / {r['halt_count']:<3d}" for r in results
+    )
+    print(line)
+    line = f"{'买入ST笔数':12s}" + "".join(
+        f"{r['st_buys']:>{width - 8}d} / {r['buys']:<5d}" for r in results
+    )
+    print(line)
+
+    years: list[int] = sorted(set().union(*[r["yearly"].keys() for r in results]))
+    print(f"\n{'年份':6s}" + "".join(f"{r['name']:>{width}s}" for r in results)
+          + f"{'沪深300':>{width}s}" + "".join(f"{'超额:' + r['name']:>{width + 4}s}" for r in results))
+    for y in years:
+        b: float = bench["yearly"].get(y, 0)
+        line = f"{y:<6d}" + "".join(f"{r['yearly'].get(y, 0) * 100:>{width}.2f}" for r in results)
+        line += f"{b * 100:>{width}.2f}"
+        line += "".join(f"{(r['yearly'].get(y, 0) - b) * 100:>{width + 4}.2f}" for r in results)
+        print(line)
+
+
+def main() -> int:
+    """主函数"""
+    args: argparse.Namespace = parse_args()
+
+    lab: AlphaLab = AlphaLab(args.lab)
+    periods: pl.DataFrame = require_st_periods(args.lab)
+
+    start, end = common_range(lab, args.signals)
+    start = args.start or start
+    end = args.end or end
+    logger.info(f"回测区间 {start} ~ {end}，资金 {args.capital:,.0f}")
+
+    vt_symbols: list[str] = lab.load_component_symbols(args.universe, start, end)
+    exclude = parse_boards(args.exclude_boards)
+    if exclude:
+        vt_symbols = filter_boards(vt_symbols, exclude)
+    logger.info(f"股票池 {len(vt_symbols)} 只")
+
+    results: list[dict] = []
+    for name in args.signals:
+        logger.info(f"回测信号 {name}")
+        results.append(run_one(
+            lab, name, vt_symbols,
+            datetime.strptime(start, "%Y-%m-%d"), datetime.strptime(end, "%Y-%m-%d"),
+            args.capital, periods,
+        ))
+
+    bench: dict = load_benchmark(lab, args.benchmark, start, end)
+    report(results, bench)
+
+    if args.output:
+        out = {
+            "range": [start, end],
+            "capital": args.capital,
+            "benchmark": bench,
+            "results": [{**r, "stats": {k: (str(v) if not isinstance(v, (int, float)) else v)
+                                        for k, v in r["stats"].items()}} for r in results],
+        }
+        Path(args.output).write_text(json.dumps(out, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+
+    failed: list[str] = [r["name"] for r in results if r["name"] in args.require_no_st and r["st_buys"]]
+    if failed:
+        for r in results:
+            if r["name"] in failed:
+                print(f"\n*** {r['name']} 买入过 {r['st_buys']} 次 ST，过滤没有生效：{r['st_examples']}")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

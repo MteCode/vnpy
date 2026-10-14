@@ -1040,3 +1040,29 @@ def test_refresh_pool_is_quiet_when_nothing_new() -> None:
     s.refresh_pool()
 
     assert s.logs == [] and s.first_tick_at == "untouched"
+
+
+def test_refresh_pool_leaves_broker_holdings_alone_when_not_adopting() -> None:
+    """
+    多策略共用账户时，不能把别的策略的持仓拉进来
+
+    券商持仓分不出是哪个策略的。认领开着的话，B 会把 A 的持仓订进来、
+    认领成自己的，发现不在自己的信号里就卖掉。
+    """
+    other = FakePosition("000001.SZSE", 1000, 10.0, 1000)
+
+    s = make_st_strategy()
+    s.strategy_engine = FakeEngine(FakeMainEngine(positions=[other]))
+    s.signal_ranks = {}
+    s.pool_size = 5
+    s.vt_symbols = []
+    s.pos_data = defaultdict(int)
+    s.first_tick_at, s.warmup_warned = None, True
+
+    s.adopt_broker_pos = 0
+    s.refresh_pool()
+    assert s.vt_symbols == [], "认领关着时不能订别人的持仓"
+
+    s.adopt_broker_pos = 1
+    s.refresh_pool()
+    assert s.vt_symbols == ["000001.SZSE"]

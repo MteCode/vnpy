@@ -57,6 +57,9 @@ class Board(Enum):
 # 留出取整和浮点误差的余量。ST股票为5%，仅凭行情数据无法识别。
 # 创业板注册制改革：自这一天起涨跌幅从10%调为20%
 CHINEXT_20PCT_FROM: date = date(2020, 8, 24)
+# 主板风险警示（ST、*ST）股票：自这一天起涨跌幅从5%调为10%，与普通主板股相同。
+# 由 tushare 涨跌停价反推得到：2026-07-03 主板 ST 全部为5%，07-06 起全部为10%
+MAIN_ST_10PCT_FROM: date = date(2026, 7, 6)
 
 
 BOARD_LIMIT_PCT: dict[Board, float] = {

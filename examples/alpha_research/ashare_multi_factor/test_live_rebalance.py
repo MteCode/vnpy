@@ -890,25 +890,48 @@ def test_holding_st_triggers_rebalance_off_cycle() -> None:
     assert any("603359.SSE" in log for log in obj.logs)
 
 
-def test_st_main_board_limit_is_five_percent() -> None:
-    """主板 ST 涨跌停是5%，创业板 ST 仍是20%"""
+def test_st_main_board_limit_is_five_percent_before_reform() -> None:
+    """2026-07-06 之前主板 ST 涨跌停是5%，创业板 ST 仍是20%"""
     s = make_st_strategy()
+    s.current_day = "2026-07-03"
 
     assert s.get_limit_pct("603359.SSE") == pytest.approx(0.048)
     assert s.get_limit_pct("600000.SSE") == pytest.approx(0.098)
     assert s.get_limit_pct("300831.SZSE") == pytest.approx(0.195)
 
 
-def test_st_limit_down_is_not_sellable_at_minus_five() -> None:
+def test_st_main_board_limit_is_ten_percent_from_reform() -> None:
+    """2026-07-06 起主板 ST 与普通主板股一样是10%"""
+    s = make_st_strategy()
+    s.current_day = "2026-07-06"
+
+    assert s.get_limit_pct("603359.SSE") == pytest.approx(0.098)
+    assert s.get_limit_pct("300831.SZSE") == pytest.approx(0.195)
+
+
+def test_st_limit_down_is_not_sellable_at_minus_five_before_reform() -> None:
     """
-    -5% 的主板 ST 就是跌停，卖不出去
+    改革前 -5% 的主板 ST 就是跌停，卖不出去
 
     按板块的10%去判，-5%会被当成可卖，卖单挂在跌停价上排队永远不成交。
     """
     s = make_st_strategy()
+    s.current_day = "2026-07-03"
     s.pre_closes = {"603359.SSE": 2.00}
     s.last_prices = {"603359.SSE": 1.90}
 
+    assert s.is_limit_down("603359.SSE") is True
+
+
+def test_st_minus_five_is_sellable_after_reform() -> None:
+    """改革后主板 ST 跌 5% 还没跌停，应当卖得出去；按旧的5%判会把 ST 卡在手里"""
+    s = make_st_strategy()
+    s.current_day = "2026-10-15"
+    s.pre_closes = {"603359.SSE": 2.00}
+    s.last_prices = {"603359.SSE": 1.90}
+
+    assert s.is_limit_down("603359.SSE") is False
+    s.last_prices = {"603359.SSE": 1.80}
     assert s.is_limit_down("603359.SSE") is True
 
 

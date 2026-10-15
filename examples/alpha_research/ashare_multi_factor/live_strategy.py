@@ -34,7 +34,7 @@ T日收盘发单、T+1开盘成交的那段跳空。
 
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from vnpy.trader.constant import Direction, Interval
@@ -51,7 +51,7 @@ from vnpy_portfoliostrategy import StrategyTemplate
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 
-from download_common import BOARD_LIMIT_PCT, Board, get_board   # noqa: E402
+from download_common import BOARD_LIMIT_PCT, MAIN_ST_10PCT_FROM, Board, get_board   # noqa: E402
 from risk_manager import RiskManager                         # noqa: E402
 from st_filter import is_st_name                             # noqa: E402
 
@@ -957,13 +957,17 @@ class AShareLiveStrategy(StrategyTemplate):
         """
         涨跌幅限制比例
 
-        主板 ST 是 5%，按板块取的 10% 会把跌停的 ST 判成可卖：卖单挂在
-        跌停价上排队不成交。创业板 ST 与普通股一样是 20%。
+        主板 ST 在 2026-07-06 之前是 5%，按板块取的 10% 会把跌停的 ST 判成可卖：
+        卖单挂在跌停价上排队不成交。自 2026-07-06 起主板 ST 改为 10%，此后再按
+        5% 判，-5% 就会被当成跌停而不卖。创业板 ST 与普通股一样是 20%。
         与 BOARD_LIMIT_PCT 一样略低于名义值，给交易所的价格取整留余量。
         """
         board: Board = get_board(vt_symbol)
 
-        if board in (Board.SSE_MAIN, Board.SZSE_MAIN) and self.st_status(vt_symbol):
+        day: date = (datetime.strptime(self.current_day, "%Y-%m-%d").date()
+                     if self.current_day else datetime.now().date())
+        if (board in (Board.SSE_MAIN, Board.SZSE_MAIN) and day < MAIN_ST_10PCT_FROM
+                and self.st_status(vt_symbol)):
             return 0.048
 
         return BOARD_LIMIT_PCT[board]

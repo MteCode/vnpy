@@ -38,13 +38,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--signals", nargs="+", required=True, help="要对比的信号名")
     parser.add_argument("--require-no-st", nargs="*", default=[], help="这些信号买过 ST 就报错")
-    parser.add_argument("--universe", default="ASHARE")
+    parser.add_argument(
+        "--universe", default="ASHARE",
+        help="股票池键名；SIGNAL 表示只用信号里出现过的股票（小股票池策略加载快得多）"
+    )
     parser.add_argument("--benchmark", default="000300.SSE")
     parser.add_argument("--exclude-boards", default="star,bse")
     parser.add_argument("--start", default="", help="默认取所有信号共同覆盖的起点")
     parser.add_argument("--end", default="", help="默认取所有信号共同覆盖的终点")
     parser.add_argument("--capital", type=float, default=200_000)
     parser.add_argument("--output", default="", help="把结果写成 JSON")
+    parser.add_argument(
+        "--set", action="append", default=[], metavar="KEY=VALUE",
+        help="覆盖策略参数，可多次给出，例如 --set top_k=1 --set max_weight=1.0。"
+             "在默认值或 --gui-params 的基础上再覆盖"
+    )
     parser.add_argument(
         "--gui-params", action="store_true",
         help="用回测界面上次保存的组合与风控参数，而不是策略类默认值。"
@@ -111,6 +119,21 @@ GUI_PARAM_KEYS: list[str] = [
     "top_k", "n_drop", "rebalance_days", "min_days", "min_order_value",
     "stop_loss", "max_drawdown", "reduce_drawdown",
 ]
+
+
+def parse_overrides(items: list[str]) -> dict:
+    """--set key=value 解析成参数字典，数值按策略类默认值的类型转换"""
+    out: dict = {}
+
+    for item in items:
+        key, _, raw = item.partition("=")
+        if not hasattr(AShareMultiFactorStrategy, key):
+            raise SystemExit(f"策略没有参数 {key}")
+
+        default = getattr(AShareMultiFactorStrategy, key)
+        out[key] = type(default)(float(raw)) if isinstance(default, (int, float)) else raw
+
+    return out
 
 
 def load_gui_params() -> dict:
@@ -181,6 +204,7 @@ def load_benchmark(lab: AlphaLab, symbol: str, start: str, end: str) -> dict:
     peak: pl.Series = close.cum_max()
 
     return {
+        "name": symbol,
         "total_return": (close[-1] / close[0] - 1) * 100,
         "max_ddpercent": float(((close / peak - 1) * 100).min()),
         "yearly": yearly_returns(df.rename({"close": "value"}), "value"),
@@ -202,7 +226,7 @@ def report(results: list[dict], bench: dict) -> None:
     ]
 
     width: int = 16
-    header: str = f"{'指标':14s}" + "".join(f"{r['name']:>{width}s}" for r in results) + f"{'沪深300':>{width}s}"
+    header: str = f"{'指标':14s}" + "".join(f"{r['name']:>{width}s}" for r in results) + f"{bench['name']:>{width}s}"
     print("\n" + header)
     print("-" * len(header.encode("gbk", errors="replace")))
 
@@ -228,7 +252,7 @@ def report(results: list[dict], bench: dict) -> None:
 
     years: list[int] = sorted(set().union(*[r["yearly"].keys() for r in results]))
     print(f"\n{'年份':6s}" + "".join(f"{r['name']:>{width}s}" for r in results)
-          + f"{'沪深300':>{width}s}" + "".join(f"{'超额:' + r['name']:>{width + 4}s}" for r in results))
+          + f"{bench['name']:>{width}s}" + "".join(f"{'超额:' + r['name']:>{width + 4}s}" for r in results))
     for y in years:
         b: float = bench["yearly"].get(y, 0)
         line = f"{y:<6d}" + "".join(f"{r['yearly'].get(y, 0) * 100:>{width}.2f}" for r in results)
@@ -249,14 +273,21 @@ def main() -> int:
     end = args.end or end
     logger.info(f"回测区间 {start} ~ {end}，资金 {args.capital:,.0f}")
 
-    vt_symbols: list[str] = lab.load_component_symbols(args.universe, start, end)
+    if args.universe == "SIGNAL":
+        vt_symbols: list[str] = sorted({
+            s for name in args.signals for s in lab.load_signal(name)["vt_symbol"].unique()
+        })
+    else:
+        vt_symbols = lab.load_component_symbols(args.universe, start, end)
     exclude = parse_boards(args.exclude_boards)
     if exclude:
         vt_symbols = filter_boards(vt_symbols, exclude)
     logger.info(f"股票池 {len(vt_symbols)} 只")
 
     setting: dict = load_gui_params() if args.gui_params else {}
-    used: dict = {k: setting.get(k, getattr(AShareMultiFactorStrategy, k)) for k in GUI_PARAM_KEYS}
+    setting.update(parse_overrides(args.set))
+    used: dict = {k: setting.get(k, getattr(AShareMultiFactorStrategy, k))
+                  for k in dict.fromkeys(GUI_PARAM_KEYS + list(setting))}
     logger.info(f"策略参数（{'回测界面' if args.gui_params else '策略类默认值'}）：{used}")
 
     results: list[dict] = []

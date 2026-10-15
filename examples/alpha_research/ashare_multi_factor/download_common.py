@@ -14,6 +14,7 @@
 """
 
 import math
+from datetime import date
 from enum import Enum
 
 from vnpy.trader.constant import Exchange
@@ -54,6 +55,10 @@ class Board(Enum):
 
 # 各板块的涨跌幅限制。这里用略小于真实值的阈值判断是否涨跌停，
 # 留出取整和浮点误差的余量。ST股票为5%，仅凭行情数据无法识别。
+# 创业板注册制改革：自这一天起涨跌幅从10%调为20%
+CHINEXT_20PCT_FROM: date = date(2020, 8, 24)
+
+
 BOARD_LIMIT_PCT: dict[Board, float] = {
     Board.SSE_MAIN: 0.098,
     Board.SZSE_MAIN: 0.098,
@@ -97,7 +102,11 @@ def get_board(vt_symbol: str) -> Board:
     if exchange_str == Exchange.SSE.value:
         return Board.STAR if symbol.startswith(("688", "689")) else Board.SSE_MAIN
 
-    return Board.CHINEXT if symbol.startswith(("300", "301")) else Board.SZSE_MAIN
+    # 创业板按"30"前缀识别，不能只列 300/301：302 号段（如 302132 中航成飞）
+    # 也是创业板。只列两段时它被当成深市主板，涨跌停按10%算（实际20%），
+    # 实盘会把涨10%当成涨停而不去买、把跌10%当成跌停而不去卖。
+    # 与交易所给出的当日涨跌停价逐只核对过：4423 只里只剩新股和 S 股不同。
+    return Board.CHINEXT if symbol.startswith("30") else Board.SZSE_MAIN
 
 
 def filter_boards(vt_symbols: list[str], exclude: set[Board]) -> list[str]:

@@ -133,3 +133,20 @@ def test_position_count_scales_with_capital(capital: float, expected: int) -> No
 
     assert count == expected
     assert value >= s.min_order_value
+
+
+def test_chinext_limit_before_reform_is_10pct() -> None:
+    """
+    创业板注册制改革（2020-08-24）前涨跌幅是10%
+
+    一律按20%判断的话，改革前涨了10%已经封死的创业板股票会被当成没涨停，
+    回测在买不到的价格上成交。
+    """
+    from datetime import datetime
+
+    s = make_strategy()
+
+    assert s.get_limit_pct("300750.SZSE", datetime(2020, 8, 21)) == pytest.approx(0.098)
+    assert s.get_limit_pct("300750.SZSE", datetime(2020, 8, 24)) == pytest.approx(0.195)
+    assert s.get_limit_pct("302132.SZSE", datetime(2026, 10, 14)) == pytest.approx(0.195)
+    assert s.get_limit_pct("600000.SSE", datetime(2026, 10, 14)) == pytest.approx(0.098)

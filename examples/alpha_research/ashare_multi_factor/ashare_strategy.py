@@ -23,6 +23,8 @@ A股多因子选股策略（含风控）
 
 from collections import defaultdict
 
+from datetime import datetime
+
 import polars as pl
 
 from vnpy.trader.object import BarData, TradeData
@@ -31,7 +33,7 @@ from vnpy.trader.utility import floor_to
 
 from vnpy.alpha import AlphaStrategy
 
-from download_common import BOARD_LIMIT_PCT, get_board
+from download_common import BOARD_LIMIT_PCT, CHINEXT_20PCT_FROM, Board, get_board
 
 from risk_manager import RiskManager
 
@@ -454,14 +456,21 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # ------------------------------------------------------------------
     # A股交易规则检查
     # ------------------------------------------------------------------
-    def get_limit_pct(self, vt_symbol: str) -> float:
+    def get_limit_pct(self, vt_symbol: str, day: datetime | None = None) -> float:
         """
         获取股票的涨跌幅限制比例
 
         主板10%、创业板与科创板20%、北交所30%。
-        ST股票为5%，仅凭行情数据无法识别，此处不做区分。
+        创业板 2020-08-24 注册制改革前是10%：一律按20%判断的话，改革前涨了10%
+        已经封死的创业板股票会被当成没涨停，回测在买不到的价格上成交。
+        ST股票为5%，仅凭行情数据无法识别，此处不做区分（信号已剔除 ST）。
         """
-        return BOARD_LIMIT_PCT[get_board(vt_symbol)]
+        board: Board = get_board(vt_symbol)
+
+        if board == Board.CHINEXT and day is not None and day.date() < CHINEXT_20PCT_FROM:
+            return BOARD_LIMIT_PCT[Board.SZSE_MAIN]
+
+        return BOARD_LIMIT_PCT[board]
 
     def is_suspended(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
         """判断是否停牌（当日没有K线推送或成交量为零）"""
@@ -481,7 +490,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if not pre_close:
             return False
 
-        return bar.close_price >= pre_close * (1 + self.get_limit_pct(vt_symbol))
+        return bar.close_price >= pre_close * (1 + self.get_limit_pct(vt_symbol, bar.datetime))
 
     def is_limit_down(self, vt_symbol: str, bars: dict[str, BarData]) -> bool:
         """判断是否跌停（跌停无法卖出）"""
@@ -493,7 +502,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         if not pre_close:
             return False
 
-        return bar.close_price <= pre_close * (1 - self.get_limit_pct(vt_symbol))
+        return bar.close_price <= pre_close * (1 - self.get_limit_pct(vt_symbol, bar.datetime))
 
     def is_buyable(self, vt_symbol: str, bars: dict[str, BarData], budget: float = 0) -> bool:
         """判断当日是否可以买入"""

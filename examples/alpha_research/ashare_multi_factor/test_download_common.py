@@ -241,3 +241,19 @@ def test_strategy_uses_shared_board_logic() -> None:
         expected = BOARD_LIMIT_PCT[get_board(vt_symbol)]
         actual = AShareMultiFactorStrategy.get_limit_pct(None, vt_symbol)
         assert actual == expected, f"{vt_symbol} 涨跌幅上限不一致"
+
+
+def test_chinext_302_segment() -> None:
+    """
+    302 号段也是创业板
+
+    原先只认 300/301，302132（中航成飞）被当成深市主板，涨跌停按10%算，
+    与交易所实际的20%不符。
+    """
+    from download_common import Board, get_board
+
+    assert get_board("302132.SZSE") == Board.CHINEXT
+    assert get_board("300750.SZSE") == Board.CHINEXT
+    assert get_board("301622.SZSE") == Board.CHINEXT
+    assert get_board("002892.SZSE") == Board.SZSE_MAIN
+    assert get_board("000001.SZSE") == Board.SZSE_MAIN

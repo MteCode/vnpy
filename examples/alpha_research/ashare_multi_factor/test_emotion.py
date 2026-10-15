@@ -158,3 +158,69 @@ def test_actual_limit_close_detected(pre: float) -> None:
     up, _ = limit_prices(pre, 0.10)
     r = flags(pre_close=pre, open=pre, high=up, low=pre, close=up)
     assert r["is_zt"], f"昨收 {pre} 涨停价 {up} 没识别出来"
+
+
+# ----------------------------------------------------------------------
+# 回测模拟
+# ----------------------------------------------------------------------
+from emotion_backtest import Costs, simulate, STAMP_CUT                # noqa: E402
+
+D = [date(2026, 3, 2), date(2026, 3, 3), date(2026, 3, 4), date(2026, 3, 5)]
+NO_COST = Costs(commission=0, min_commission=0, transfer=0, stamp_old=0, stamp_new=0, slippage=0)
+
+
+def bars(prices: dict, open_dt: dict | None = None) -> dict:
+    """{(代码, 日期): (复权开盘, 复权收盘, 可交易, 开盘跌停)}"""
+    open_dt = open_dt or {}
+    return {(s, d): (o, c, True, open_dt.get((s, d), False)) for (s, d), (o, c) in prices.items()}
+
+
+def test_buy_next_open_sell_following_open() -> None:
+    """t 日选出，t+1 开盘买，t+2 开盘卖，收益只取两个开盘价之间"""
+    mkt = bars({("A", D[1]): (10.0, 12.0), ("A", D[2]): (11.0, 9.0)})
+    eq, trades = simulate({D[0]: ["A"]}, mkt, D[:3], 100_000, 1, NO_COST)
+
+    assert len(trades) == 1
+    assert trades[0]["buy"] == D[1] and trades[0]["sell"] == D[2]
+    assert trades[0]["ret"] == pytest.approx(0.10)
+    assert eq[-1][1] == pytest.approx(110_000)
+
+
+def test_never_sells_on_buy_day() -> None:
+    """T+1：买入当天的收盘就算大涨也不能卖"""
+    mkt = bars({("A", D[1]): (10.0, 11.0)})
+    _, trades = simulate({D[0]: ["A"]}, mkt, D[:2], 100_000, 1, NO_COST)
+
+    assert trades == []
+
+
+def test_open_limit_down_holds_until_sellable() -> None:
+    """开盘跌停卖不出，顺延到下一个交易日开盘"""
+    mkt = bars(
+        {("A", D[1]): (10.0, 10.0), ("A", D[2]): (9.0, 9.0), ("A", D[3]): (8.5, 8.5)},
+        open_dt={("A", D[2]): True},
+    )
+    _, trades = simulate({D[0]: ["A"]}, mkt, D, 100_000, 1, NO_COST)
+
+    assert len(trades) == 1
+    assert trades[0]["sell"] == D[3]
+    assert trades[0]["ret"] == pytest.approx(-0.15)
+
+
+def test_costs_are_charged() -> None:
+    """平盘进出，亏掉的正好是两边冲击成本与手续费"""
+    c = Costs()
+    mkt = bars({("A", D[1]): (10.0, 10.0), ("A", D[2]): (10.0, 10.0)})
+    eq, trades = simulate({D[0]: ["A"]}, mkt, D[:3], 100_000, 1, c)
+
+    assert trades[0]["ret"] < -2 * c.slippage
+    assert eq[-1][1] < 100_000 * (1 - 2 * c.slippage)
+
+
+def test_stamp_tax_halved_after_cut() -> None:
+    """2023-08-28 起印花税从千1降到万5"""
+    c = Costs()
+    before = c.sell_fee(100_000, date(2023, 8, 25))
+    after = c.sell_fee(100_000, STAMP_CUT)
+
+    assert before - after == pytest.approx(100_000 * 0.0005)

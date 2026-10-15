@@ -110,6 +110,49 @@ def random_tree(rng: random.Random, depth: int) -> Node:
     return Node("binary", rng.choice(BINARY), [random_tree(rng, depth - 1), random_tree(rng, depth - 1)])
 
 
+def parse_formula(text: str) -> Node:
+    """把 str(Node) 的输出解析回表达式树，用于从结果文件重建因子"""
+    kinds: dict[str, str] = {**{o: "unary" for o in UNARY}, **{o: "binary" for o in BINARY},
+                             **{o: "ts" for o in TS}, **{o: "ts2" for o in TS2}}
+    pos: int = 0
+
+    def parse() -> Node:
+        nonlocal pos
+        start: int = pos
+        while pos < len(text) and (text[pos].isalnum() or text[pos] == "_"):
+            pos += 1
+        name: str = text[start:pos]
+        if pos >= len(text) or text[pos] != "(":
+            if name not in FIELDS:
+                raise ValueError(f"未知字段 {name}：{text}")
+            return Node("field", name)
+
+        if name not in kinds:
+            raise ValueError(f"未知算子 {name}：{text}")
+        kind: str = kinds[name]
+        pos += 1
+        children: list[Node] = [parse()]
+        if kind in ("binary", "ts2"):
+            pos += 2                                                   # ", "
+            children.append(parse())
+        window: int = 0
+        if kind in ("ts", "ts2"):
+            pos += 2
+            start = pos
+            while text[pos].isdigit():
+                pos += 1
+            window = int(text[start:pos])
+        if text[pos] != ")":
+            raise ValueError(f"第 {pos} 个字符应为右括号：{text}")
+        pos += 1
+        return Node(kind, name, children, window)
+
+    node: Node = parse()
+    if pos != len(text):
+        raise ValueError(f"公式末尾有多余内容：{text}")
+    return node
+
+
 def to_qlib(node: Node) -> str:
     """转写成 Qlib 表达式。截面排名 Qlib 表达式不支持，原样标出"""
     k, op, ch, w = node.kind, node.op, node.children, node.window
@@ -263,7 +306,9 @@ def neutralize(factor: np.ndarray, z_rank: np.ndarray, buckets: int = 20) -> np.
     """
     rf: np.ndarray = cs_rank(factor)
     gap: np.ndarray = np.isnan(rf) | np.isnan(z_rank)
-    group: np.ndarray = np.where(gap, -1, np.minimum((z_rank * buckets).astype(np.int32), buckets - 1))
+    # 先把空值换成0再转整数：np.where 两个分支都会算，NaN 转 int 会每次告警刷屏
+    bucket: np.ndarray = np.minimum(np.nan_to_num(z_rank * buckets).astype(np.int32), buckets - 1)
+    group: np.ndarray = np.where(gap, -1, bucket)
 
     out: np.ndarray = np.full_like(rf, np.nan)
     for g in range(buckets):
@@ -465,11 +510,43 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-corr", type=float, default=0.7)
     parser.add_argument("--keep", type=int, default=10)
     parser.add_argument("--seed", type=int, default=20261015)
+    parser.add_argument("--resave", action="store_true",
+                        help="不重新挖掘，按 mined_factors.json 里入选的公式重新生成信号")
     return parser.parse_args()
 
 
 def log(msg: str) -> None:
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {msg}", flush=True)
+
+
+def save_signal(lab_path: str, name: str, f: np.ndarray, sign: float, rows: np.ndarray,
+                dates: list, symbols: list[str]) -> None:
+    """
+    存成 vnpy 信号，方向统一成"越大越好"
+
+    覆盖验证期和测试期：持仓数、调仓周期要在验证期里选，再到测试期跑一次。
+    挖掘期不存——那一段的回测是自己考自己。
+    """
+    from vnpy.alpha import AlphaLab
+
+    block: np.ndarray = (f[rows] * sign).astype(np.float64)
+    rr, cc = np.nonzero(~np.isnan(block))
+    days: list[datetime] = [datetime.strptime(dates[i], "%Y-%m-%d") for i in rows]
+    AlphaLab(lab_path).save_signal(name, pl.DataFrame({
+        "datetime": [days[i] for i in rr],
+        "vt_symbol": [f"{symbols[j][2:]}.{'SSE' if symbols[j][:2] == 'SH' else 'SZSE'}" for j in cc],
+        "signal": block[rr, cc],
+    }).with_columns(pl.col("datetime").cast(pl.Datetime("us"))))
+
+
+def resave(args: argparse.Namespace, data: dict, z_rank: np.ndarray, rows: np.ndarray,
+           dates: list, symbols: list[str], out_dir: Path) -> None:
+    """按结果文件里入选的公式重建因子并重新存信号"""
+    result: dict = json.loads((out_dir / "mined_factors.json").read_text(encoding="utf-8"))
+    for rec in result["selected"]:
+        f: np.ndarray = neutralize(evaluate(parse_formula(rec["formula"]), data), z_rank)
+        save_signal(args.lab, rec["name"], f, 1.0 if rec["train_ic"] > 0 else -1.0, rows, dates, symbols)
+        log(f"{rec['name']} 已重存（{dates[rows[0]]} ~ {dates[rows[-1]]}）：{rec['formula']}")
 
 
 def main() -> None:
@@ -484,6 +561,11 @@ def main() -> None:
 
     d: np.ndarray = np.array(dates)
     idx: dict[str, np.ndarray] = {k: np.flatnonzero((d >= a) & (d <= b)) for k, (a, b) in SPLITS.items()}
+    signal_rows: np.ndarray = np.concatenate([idx["valid"], idx["test"]])
+
+    if args.resave:
+        resave(args, data, cs_rank(classic_factors(data)["liquidity"]), signal_rows, dates, symbols, out_dir)
+        return
 
     # 进化用的抽样：1500 只股票、挖掘期隔天
     rng = np.random.default_rng(args.seed)
@@ -533,10 +615,6 @@ def main() -> None:
     log(f"复核 {len(results)} 个：通过验证 {passed} 个，其中够新的入选 {len(kept)} 个")
 
     # 测试期只在最后对入选的报告一次
-    from vnpy.alpha import AlphaLab
-    lab = AlphaLab(args.lab)
-    test_dates: list = [datetime.strptime(dates[i], "%Y-%m-%d") for i in idx["test"]]
-
     final: list[dict] = []
     for n, (rec, f, raw) in enumerate(kept, 1):
         te = ic_stats(daily_rank_ic(f, label, idx["test"]))
@@ -546,14 +624,7 @@ def main() -> None:
         final.append(rec)
 
         # 存成信号：方向按挖掘期 IC 统一成"越大越好"
-        sign: float = 1.0 if rec["train_ic"] > 0 else -1.0
-        block: np.ndarray = (f[idx["test"]] * sign).astype(np.float64)
-        rr, cc = np.nonzero(~np.isnan(block))
-        lab.save_signal(rec["name"], pl.DataFrame({
-            "datetime": [test_dates[i] for i in rr],
-            "vt_symbol": [f"{symbols[j][2:]}.{'SSE' if symbols[j][:2] == 'SH' else 'SZSE'}" for j in cc],
-            "signal": block[rr, cc],
-        }).with_columns(pl.col("datetime").cast(pl.Datetime("us"))))
+        save_signal(args.lab, rec["name"], f, 1.0 if rec["train_ic"] > 0 else -1.0, signal_rows, dates, symbols)
 
     (out_dir / "mined_factors.json").write_text(json.dumps(
         {"args": vars(args), "evaluated": len(hof), "finalists": results, "selected": final},
@@ -566,7 +637,7 @@ def main() -> None:
         closest: str = f"{r['closest_classic']}({r['max_corr_classic']:.2f})"
         print(f"{r['name']:10s}{r['train_ic']:>9.4f}{r['valid_ic']:>9.4f}{r['valid_t']:>8.1f}"
               f"{r['test_ic']:>9.4f}{r['test_icir']:>10.3f}{r['test_t']:>8.1f}{closest:>18s}  {r['formula']}")
-    log(f"结果：{out_dir / 'mined_factors.json'}；信号 mined_01 ~ mined_{len(final):02d} 已存入实验室（测试期）")
+    log(f"结果：{out_dir / 'mined_factors.json'}；信号 mined_01 ~ mined_{len(final):02d} 已存入实验室（验证期+测试期）")
 
 
 if __name__ == "__main__":

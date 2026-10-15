@@ -20,7 +20,7 @@ from scipy.stats import spearmanr
 sys.path.insert(0, str(Path(__file__).parent))
 
 from factor_mining import (                                              # noqa: E402
-    Node, cs_rank, daily_rank_ic, evaluate, lead, random_tree, shift, to_qlib, ts_corr,
+    Node, cs_rank, daily_rank_ic, evaluate, lead, parse_formula, random_tree, shift, to_qlib, ts_corr,
 )
 
 rng = np.random.default_rng(7)
@@ -98,6 +98,23 @@ def test_random_trees_evaluate_and_translate() -> None:
         assert out.shape == X.shape
         q = to_qlib(t)
         assert q.count("(") == q.count(")")
+
+
+def test_parse_formula_round_trip() -> None:
+    """结果文件里存的是公式文本，重建出来的树必须与原树完全一致，算出的值也一致"""
+    r = random.Random(1)
+    for _ in range(300):
+        t = random_tree(r, 6)
+        back = parse_formula(str(t))
+        assert str(back) == str(t)
+        assert np.array_equal(evaluate(back, DATA), evaluate(t, DATA), equal_nan=True)
+
+
+def test_parse_formula_rejects_garbage() -> None:
+    with pytest.raises(ValueError):
+        parse_formula("foo(close)")
+    with pytest.raises(ValueError):
+        parse_formula("ts_mean(close, 5) extra")
 
 
 def test_qlib_translation_examples() -> None:

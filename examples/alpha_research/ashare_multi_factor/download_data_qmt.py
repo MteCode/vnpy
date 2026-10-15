@@ -94,10 +94,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--end", default=datetime.now().strftime("%Y-%m-%d"), help="结束日期")
     parser.add_argument("--skip-download", action="store_true", help="跳过下载，直接读取本地已有数据")
     parser.add_argument(
-        "--dividend", choices=["front", "back"], default="back",
-        help="K线序列的复权方式，默认后复权。不要用前复权做长周期回测："
-             "向前扣减累计分红会让高分红股被扣穿，实测5222只里53只出现负价"
-             "（茅台-101元）。一手金额的失真问题由另存的真实价解决，不靠复权方式"
+        "--dividend", choices=["front", "back", "front_ratio", "back_ratio"], default="back",
+        help="K线序列的复权方式。研究用 back_ratio（等比后复权）："
+             "QMT 的 back 是等差后复权（送转按比例、现金分红按金额累加），"
+             "分红越多的股票收益率被压得越扁——实测平安银行的日收益只剩真实值的77%%，"
+             "茅台约80%%；back_ratio 的日收益与真实价格完全一致。"
+             "不要用前复权做长周期回测：向前扣减累计分红会让高分红股被扣穿出现负价。"
+             "默认值暂留 back，是为了不让增量更新把等比数据接到已有的等差历史后面"
     )
     return parser.parse_args()
 
@@ -110,6 +113,14 @@ def to_xt_date(date: str) -> str:
 def to_xt_symbol(vt_symbol: str) -> str:
     """把vt_symbol转换成迅投格式的代码"""
     return f"{vt_symbol.split('.')[0]}.{to_market_suffix(vt_symbol)}"
+
+
+DIVIDEND_NAMES: dict[str, str] = {
+    "front": "前复权（等差）",
+    "back": "后复权（等差）",
+    "front_ratio": "前复权（等比）",
+    "back_ratio": "后复权（等比）",
+}
 
 
 def load_market_data(
@@ -280,7 +291,7 @@ def main() -> None:
     # 2. 标定单位（用一只流动性好的主板股票，且必须是不复权数据）
     volume_scale, turnover_scale = calibrate("600000.SH", "20240101", "20240131")
 
-    logger.info(f"复权方式：{'前复权' if args.dividend == 'front' else '后复权'}")
+    logger.info(f"复权方式：{DIVIDEND_NAMES[args.dividend]}")
 
     # 3. 下载历史数据到本地
     if not args.skip_download:

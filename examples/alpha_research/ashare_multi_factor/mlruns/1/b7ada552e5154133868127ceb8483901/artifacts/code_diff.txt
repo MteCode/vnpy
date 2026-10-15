@@ -1,0 +1,92 @@
+diff --git a/examples/alpha_research/ashare_multi_factor/qlib_example.py b/examples/alpha_research/ashare_multi_factor/qlib_example.py
+index 5534da41..99bbc3a1 100644
+--- a/examples/alpha_research/ashare_multi_factor/qlib_example.py
++++ b/examples/alpha_research/ashare_multi_factor/qlib_example.py
+@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--valid", nargs=2, default=["2023-01-01", "2023-12-31"])
+     parser.add_argument("--test", nargs=2, default=["2024-01-01", "2026-10-14"])
+     parser.add_argument("--signal-name", default="qlib_lgb_alpha158")
++    parser.add_argument(
++        "--mlflow-db", default="D:/WorkSpace/alpha_lab/qlib_mlruns/mlflow.db",
++        help="Qlib 用 mlflow 记录实验。mlflow 3 起不再接受默认的 ./mlruns 文件目录，"
++             "训练完往里写指标时直接抛异常，所以改用 SQLite"
++    )
+     parser.add_argument(
+         "--kernels", type=int, default=2,
+         help="Qlib 读数据的并行进程数。全市场 Alpha158 内存占用很大，开多了会把内存打满"
+@@ -47,6 +52,32 @@ def parse_args() -> argparse.Namespace:
+     return parser.parse_args()
+ 
+ 
++def to_vnpy_signal(pred) -> pl.DataFrame:
++    """
++    Qlib 的预测（pd.Series，索引 datetime/instrument）转成 vnpy 信号表
++
++    不能用 .dt.to_pydatetime() 逐个转成 Python 对象再塞给 polars：那样得到的
++    是 Object 列，cast 成时间类型直接报错（实测，在全量训练跑完之后才炸）。
++    走 pl.from_pandas 让 datetime64 原样转过去，再统一成实验室用的微秒精度。
++    """
++    from export_qlib_data import from_qlib_code
++
++    frame = pred.rename("signal").reset_index()
++
++    df: pl.DataFrame = pl.from_pandas(frame[["datetime", "instrument", "signal"]])
++
++    return (
++        df.with_columns(
++            pl.col("datetime").cast(pl.Datetime("us")),
++            pl.col("instrument").map_elements(from_qlib_code, return_dtype=pl.Utf8).alias("vt_symbol"),
++            pl.col("signal").cast(pl.Float64),
++        )
++        .select(["datetime", "vt_symbol", "signal"])
++        .drop_nulls()
++        .sort(["datetime", "vt_symbol"])
++    )
++
++
+ def log(msg: str) -> None:
+     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {msg}", flush=True)
+ 
+@@ -61,10 +92,24 @@ def main() -> None:
+     from qlib.data.dataset import DatasetH
+ 
+     from vnpy.alpha import AlphaLab
+-    from export_qlib_data import from_qlib_code
+     from st_filter import count_st, require_st_periods
+ 
+-    qlib.init(provider_uri=args.qlib_data, region=REG_CN, kernels=args.kernels)
++    db: Path = Path(args.mlflow_db)
++    db.parent.mkdir(parents=True, exist_ok=True)
++
++    qlib.init(
++        provider_uri=args.qlib_data,
++        region=REG_CN,
++        kernels=args.kernels,
++        exp_manager={
++            "class": "MLflowExpManager",
++            "module_path": "qlib.workflow.expm",
++            "kwargs": {
++                "uri": "sqlite:///" + db.as_posix(),
++                "default_exp_name": "vnpy_qlib",
++            },
++        },
++    )
+     log(f"Qlib 数据源 {args.qlib_data}，股票池 {args.instruments}")
+ 
+     log("构造 Alpha158 数据集（因子计算，全市场需要一段时间）")
+@@ -113,14 +158,7 @@ def main() -> None:
+         f"共 {len(daily_ic)} 天")
+ 
+     # 转成 vnpy 的信号格式
+-    frame = pred.rename("signal").reset_index()
+-    signal: pl.DataFrame = pl.DataFrame({
+-        "datetime": frame["datetime"].dt.to_pydatetime(),
+-        "vt_symbol": [from_qlib_code(c) for c in frame["instrument"]],
+-        "signal": frame["signal"].astype(float),
+-    }).with_columns(
+-        pl.col("datetime").cast(pl.Datetime("us"))
+-    ).drop_nulls().sort(["datetime", "vt_symbol"])
++    signal: pl.DataFrame = to_vnpy_signal(pred)
+ 
+     # 硬性条件：股票池已按时点剔除 ST，这里再核对一遍，有一行就报错
+     st_rows: int = count_st(signal, require_st_periods(args.lab))

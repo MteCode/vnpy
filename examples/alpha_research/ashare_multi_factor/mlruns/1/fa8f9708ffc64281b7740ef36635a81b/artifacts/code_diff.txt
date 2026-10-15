@@ -1,0 +1,40 @@
+diff --git a/examples/alpha_research/ashare_multi_factor/qlib_example.py b/examples/alpha_research/ashare_multi_factor/qlib_example.py
+index 5534da41..6e5dce2f 100644
+--- a/examples/alpha_research/ashare_multi_factor/qlib_example.py
++++ b/examples/alpha_research/ashare_multi_factor/qlib_example.py
+@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--valid", nargs=2, default=["2023-01-01", "2023-12-31"])
+     parser.add_argument("--test", nargs=2, default=["2024-01-01", "2026-10-14"])
+     parser.add_argument("--signal-name", default="qlib_lgb_alpha158")
++    parser.add_argument(
++        "--mlflow-db", default="D:/WorkSpace/alpha_lab/qlib_mlruns/mlflow.db",
++        help="Qlib 用 mlflow 记录实验。mlflow 3 起不再接受默认的 ./mlruns 文件目录，"
++             "训练完往里写指标时直接抛异常，所以改用 SQLite"
++    )
+     parser.add_argument(
+         "--kernels", type=int, default=2,
+         help="Qlib 读数据的并行进程数。全市场 Alpha158 内存占用很大，开多了会把内存打满"
+@@ -64,7 +69,22 @@ def main() -> None:
+     from export_qlib_data import from_qlib_code
+     from st_filter import count_st, require_st_periods
+ 
+-    qlib.init(provider_uri=args.qlib_data, region=REG_CN, kernels=args.kernels)
++    db: Path = Path(args.mlflow_db)
++    db.parent.mkdir(parents=True, exist_ok=True)
++
++    qlib.init(
++        provider_uri=args.qlib_data,
++        region=REG_CN,
++        kernels=args.kernels,
++        exp_manager={
++            "class": "MLflowExpManager",
++            "module_path": "qlib.workflow.expm",
++            "kwargs": {
++                "uri": "sqlite:///" + db.as_posix(),
++                "default_exp_name": "vnpy_qlib",
++            },
++        },
++    )
+     log(f"Qlib 数据源 {args.qlib_data}，股票池 {args.instruments}")
+ 
+     log("构造 Alpha158 数据集（因子计算，全市场需要一段时间）")

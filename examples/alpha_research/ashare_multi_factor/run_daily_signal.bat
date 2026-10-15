@@ -13,7 +13,7 @@ chcp 65001 > nul
 
 for %%i in ("%~dp0..\..\..") do set REPO_DIR=%%~fi
 set VENV_PYTHON=%REPO_DIR%\.venv\Scripts\python.exe
-set LAB_DIR=D:\WorkSpace\alpha_lab\ashare10y
+set LAB_DIR=D:\WorkSpace\alpha_lab\ashare10y_v2
 set LOG_DIR=%LAB_DIR%\log
 
 rem Force UTF-8 on stdout/stderr for this process tree. chcp only changes the

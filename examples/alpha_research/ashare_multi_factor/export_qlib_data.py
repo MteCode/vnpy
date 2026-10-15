@@ -50,7 +50,7 @@ FIELDS: list[str] = ["open", "high", "low", "close", "vwap", "volume", "factor",
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="实验室数据转 Qlib 格式")
-    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--out", default=r"D:\WorkSpace\alpha_lab\qlib_cn")
     parser.add_argument("--benchmark", default="000300.SSE")
     return parser.parse_args()

@@ -94,7 +94,7 @@ import polars as pl
 
 HERE: Path = Path(__file__).resolve().parent
 
-DEFAULT_LAB: str = r"D:\WorkSpace\alpha_lab\ashare10y"
+DEFAULT_LAB: str = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
 DEFAULT_SIGNAL: str = "walkforward"
 
 # 校验门槛。全市场排除科创板和北交所后约4600只，最后一个交易日的信号

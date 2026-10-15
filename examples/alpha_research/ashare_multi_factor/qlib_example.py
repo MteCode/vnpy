@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Qlib 训练并把信号接回 vnpy")
     parser.add_argument("--qlib-data", default=r"D:\WorkSpace\alpha_lab\qlib_cn")
-    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--instruments", default="ashare_nost")
     parser.add_argument("--train", nargs=2, default=["2019-01-01", "2022-12-31"])
     parser.add_argument("--valid", nargs=2, default=["2023-01-01", "2023-12-31"])

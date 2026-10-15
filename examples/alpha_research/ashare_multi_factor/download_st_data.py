@@ -9,7 +9,7 @@ token 从 tushare 自己保存的位置读取（ts.set_token 写入的那份）�
 脚本里不出现明文。
 
 用法：
-    python download_st_data.py --lab D:/WorkSpace/alpha_lab/ashare10y
+    python download_st_data.py --lab D:/WorkSpace/alpha_lab/ashare10y_v2
 """
 
 import argparse
@@ -33,7 +33,7 @@ PAGE_SIZE: int = 10000
 def parse_args() -> argparse.Namespace:
     """解析命令行参数"""
     parser = argparse.ArgumentParser(description="下载 ST 区间数据")
-    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument(
         "--no-check", action="store_true",
         help="不和 miniQMT 当前的证券简称做交叉核对"

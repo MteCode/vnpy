@@ -62,7 +62,7 @@ class AShareLiveStrategy(StrategyTemplate):
     author = "ashare_multi_factor"
 
     # ---------------- 数据来源 ----------------
-    lab_path: str = r"D:\WorkSpace\alpha_lab\ashare10y"
+    lab_path: str = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
     signal_name: str = "walkforward"
 
     # ---------------- 组合构建参数 ----------------

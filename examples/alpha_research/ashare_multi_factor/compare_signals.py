@@ -35,7 +35,7 @@ from st_filter import require_st_periods, st_symbols_on           # noqa: E402
 def parse_args() -> argparse.Namespace:
     """解析命令行参数"""
     parser = argparse.ArgumentParser(description="多份信号同口径回测对比")
-    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--signals", nargs="+", required=True, help="要对比的信号名")
     parser.add_argument("--require-no-st", nargs="*", default=[], help="这些信号买过 ST 就报错")
     parser.add_argument("--universe", default="ASHARE")

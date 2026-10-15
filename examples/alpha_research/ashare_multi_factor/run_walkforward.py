@@ -18,7 +18,7 @@
 换成LightGBM就完全不同，每折都要重训。
 
 用法：
-    python run_walkforward.py --lab D:/WorkSpace/alpha_lab/ashare10y
+    python run_walkforward.py --lab D:/WorkSpace/alpha_lab/ashare10y_v2
 """
 
 import argparse
@@ -56,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     """解析命令行参数"""
     parser = argparse.ArgumentParser(description="滚动训练生成连续样本外信号")
 
-    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y")
+    parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--universe", default=MARKET_UNIVERSE_KEY)
     parser.add_argument("--start", default="2016-01-01", help="数据起始日期")
     parser.add_argument("--end", default=datetime.now().strftime("%Y-%m-%d"))

@@ -55,7 +55,7 @@ UNIVERSE_SIZE: int = 100
 # 要刷新订阅池的策略类名
 STRATEGY_CLASS: str = "AShareLiveStrategy"
 
-LAB_PATH: str = r"D:\WorkSpace\alpha_lab\ashare10y"
+LAB_PATH: str = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
 
 # 必须和策略参数里的 signal_name 一致。订阅池取自A信号、策略交易B信号时，
 # 策略看中的股票可能根本没订阅行情，买不进去。

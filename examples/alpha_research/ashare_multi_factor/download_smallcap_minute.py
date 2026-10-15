@@ -35,7 +35,7 @@ from download_common import Board, filter_boards, to_vt_symbol        # noqa: E4
 from st_filter import require_st_periods, st_symbols_on               # noqa: E402
 
 
-ST_LAB: str = r"D:\WorkSpace\alpha_lab\ashare10y"
+ST_LAB: str = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
 
 
 def parse_args() -> argparse.Namespace:

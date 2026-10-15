@@ -45,6 +45,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--end", default="", help="默认取所有信号共同覆盖的终点")
     parser.add_argument("--capital", type=float, default=200_000)
     parser.add_argument("--output", default="", help="把结果写成 JSON")
+    parser.add_argument(
+        "--gui-params", action="store_true",
+        help="用回测界面上次保存的组合与风控参数，而不是策略类默认值。"
+             "两边参数不同时结果可以差很多，对不上时先用它核对"
+    )
     return parser.parse_args()
 
 
@@ -101,6 +106,20 @@ def yearly_returns(df: pl.DataFrame, value_col: str) -> dict[int, float]:
     return out
 
 
+# 回测界面的参数键，与 vnpy_alphabacktester/ui/widget.py 里 strategy_setting 一致
+GUI_PARAM_KEYS: list[str] = [
+    "top_k", "n_drop", "rebalance_days", "min_days", "min_order_value",
+    "stop_loss", "max_drawdown", "reduce_drawdown",
+]
+
+
+def load_gui_params() -> dict:
+    """读回测界面上次保存的参数"""
+    path: Path = Path.home() / ".vntrader" / "alpha_backtester_setting.json"
+    saved: dict = json.loads(path.read_text(encoding="utf-8"))
+    return {k: saved[k] for k in GUI_PARAM_KEYS if k in saved}
+
+
 def run_one(
     lab: AlphaLab,
     name: str,
@@ -109,8 +128,9 @@ def run_one(
     end: datetime,
     capital: float,
     periods: pl.DataFrame,
+    setting: dict | None = None,
 ) -> dict:
-    """用策略类默认参数回测一份信号"""
+    """回测一份信号。setting 为空时用策略类默认参数"""
     signal: pl.DataFrame = lab.load_signal(name)
 
     engine = BacktestingEngine(lab)
@@ -122,7 +142,7 @@ def run_one(
         capital=capital,
         annual_days=242,
     )
-    engine.add_strategy(AShareMultiFactorStrategy, {}, signal)
+    engine.add_strategy(AShareMultiFactorStrategy, setting or {}, signal)
 
     engine.load_data()
     engine.run_backtesting()
@@ -235,13 +255,17 @@ def main() -> int:
         vt_symbols = filter_boards(vt_symbols, exclude)
     logger.info(f"股票池 {len(vt_symbols)} 只")
 
+    setting: dict = load_gui_params() if args.gui_params else {}
+    used: dict = {k: setting.get(k, getattr(AShareMultiFactorStrategy, k)) for k in GUI_PARAM_KEYS}
+    logger.info(f"策略参数（{'回测界面' if args.gui_params else '策略类默认值'}）：{used}")
+
     results: list[dict] = []
     for name in args.signals:
         logger.info(f"回测信号 {name}")
         results.append(run_one(
             lab, name, vt_symbols,
             datetime.strptime(start, "%Y-%m-%d"), datetime.strptime(end, "%Y-%m-%d"),
-            args.capital, periods,
+            args.capital, periods, setting,
         ))
 
     bench: dict = load_benchmark(lab, args.benchmark, start, end)

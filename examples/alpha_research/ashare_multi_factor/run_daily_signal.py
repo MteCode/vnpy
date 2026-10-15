@@ -515,6 +515,18 @@ def main() -> int:
             "--lab", str(lab),
         ])
 
+        # 概念板块成分快照，给情绪龙头研究攒时点数据（QMT 只有当天名单）。
+        # 不是信号生产的必要条件，失败只记一笔，不影响后面
+        try:
+            status["concept_sec"] = run_step("概念快照", [
+                sys.executable, "snapshot_concepts.py",
+                "--lab", str(lab),
+                "--date", target.replace("-", ""),
+            ])
+        except RuntimeError as e:
+            status["concept_error"] = str(e)
+            log(f"概念快照失败，不影响信号生产：{e}")
+
         # 5. 重算信号到暂存名
         status["signal_sec"] = run_step("信号重算", [
             sys.executable, "run_walkforward.py",

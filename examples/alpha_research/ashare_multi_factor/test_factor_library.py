@@ -88,3 +88,18 @@ def test_registry_counts() -> None:
     for cat, _ in FACTORS.values():
         counts[cat] = counts.get(cat, 0) + 1
     assert counts == {"alpha101": 31, "momentum": 20, "risk": 25, "reversal": 3, "liquidity": 35, "size": 3}
+
+
+def test_top_excess_picks_the_long_end() -> None:
+    """因子等于未来收益时，前 k 只超额为正、最后 k 只为负；不可买的股票不能被选中"""
+    from factor_library import top_excess
+    label = rng.normal(size=(30, 400))
+    mask = np.ones_like(label, dtype=bool)
+    rows = np.arange(30)
+    assert top_excess(label, label, rows, mask, 10) > 0
+    assert top_excess(label, label, rows, mask, 10, bottom=True) < 0
+
+    # 收益最高的那只每天都不可买：结果必须比可买时小
+    blocked = mask.copy()
+    blocked[np.arange(30), label.argmax(axis=1)] = False
+    assert top_excess(label, label, rows, blocked, 1) < top_excess(label, label, rows, mask, 1)

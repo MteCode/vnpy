@@ -111,6 +111,29 @@ def filter_st(df: pl.DataFrame, periods: pl.DataFrame) -> pl.DataFrame:
     return df.join(flagged, on=["datetime", "vt_symbol"], how="anti")
 
 
+def filter_st_next_day(signal: pl.DataFrame, periods: pl.DataFrame) -> pl.DataFrame:
+    """
+    剔除信号日或下一个交易日处于 ST 的行
+
+    回测在 t 日收盘按信号下单、t+1 日成交。t 日还不是 ST、t+1 日戴帽的股票，
+    只按 t 日剔除会在 t+1 买进一只 ST——回测里实际发生过。戴帽在前一晚就已公告，
+    实盘下单前按名称也能识别，所以按 t+1 的状态剔除不是未来函数。
+    下一个交易日取信号里出现的下一个日期。
+    """
+    if signal.is_empty() or periods.is_empty():
+        return signal
+
+    days: pl.DataFrame = signal.select(pl.col("datetime").unique().sort())
+    days = days.with_columns(pl.col("datetime").shift(-1).alias("next_dt"))
+    with_next: pl.DataFrame = signal.join(days, on="datetime", how="left")
+
+    out: pl.DataFrame = filter_st(with_next, periods)
+    probe: pl.DataFrame = out.select(pl.col("next_dt").alias("datetime"), "vt_symbol").drop_nulls()
+    st_next: pl.DataFrame = probe.join(filter_st(probe, periods), on=["datetime", "vt_symbol"], how="anti")
+    st_next = st_next.rename({"datetime": "next_dt"})
+    return out.join(st_next, on=["next_dt", "vt_symbol"], how="anti").drop("next_dt")
+
+
 def count_st(df: pl.DataFrame, periods: pl.DataFrame) -> int:
     """df 中处于 ST 区间的行数，用于日志"""
     return df.height - filter_st(df, periods).height

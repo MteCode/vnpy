@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
 from compare_signals import count_st_buys, yearly_returns         # noqa: E402
 from download_common import filter_boards, parse_boards           # noqa: E402
-from st_filter import require_st_periods                          # noqa: E402
+from st_filter import filter_st_next_day, require_st_periods      # noqa: E402
 
 PERIODS: dict[str, tuple[str, str]] = {
     "valid": ("2021-01-01", "2022-12-31"),
@@ -140,7 +140,8 @@ def main() -> int:
         first_ok: str = (datetime.strptime(PERIODS["valid"][0], "%Y-%m-%d") + timedelta(days=10)).strftime("%Y-%m-%d")
         if sig is None or str(sig["datetime"].min())[:10] > first_ok:
             raise SystemExit(f"信号 {name} 不存在或不覆盖验证期，先运行 python factor_mining.py --resave")
-        signals[name] = sig
+        # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
+        signals[name] = filter_st_next_day(sig, periods)
 
     vt_symbols: list[str] = sorted({s for sig in signals.values() for s in sig["vt_symbol"].unique()})
     vt_symbols = filter_boards(vt_symbols, parse_boards(args.exclude_boards))

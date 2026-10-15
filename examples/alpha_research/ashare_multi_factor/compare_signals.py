@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
 from download_common import filter_boards, parse_boards           # noqa: E402
-from st_filter import require_st_periods, st_symbols_on           # noqa: E402
+from st_filter import filter_st_next_day, require_st_periods, st_symbols_on   # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -154,7 +154,8 @@ def run_one(
     setting: dict | None = None,
 ) -> dict:
     """回测一份信号。setting 为空时用策略类默认参数"""
-    signal: pl.DataFrame = lab.load_signal(name)
+    # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
+    signal: pl.DataFrame = filter_st_next_day(lab.load_signal(name), periods)
 
     engine = BacktestingEngine(lab)
     engine.set_parameters(

@@ -663,6 +663,26 @@ def _nls(p: Panel) -> np.ndarray:
 # ----------------------------------------------------------------------
 # 评估
 # ----------------------------------------------------------------------
+def top_excess(f: np.ndarray, label: np.ndarray, rows: np.ndarray, mask: np.ndarray, k: int,
+               bottom: bool = False) -> float:
+    """
+    每天买因子排名前 k 只（bottom=True 时为最后 k 只）、持有 5 天，相对可买股票平均的超额，逐日平均（%）
+
+    IC 衡量的是全部股票的排序，而只做多的策略只用到最前面几只。两者可以完全背离：
+    IC 可能大半来自"把最差的排到最后"，排在最前的却是一堆波动最大的票。
+    这个指标直接看策略真正会买的那一头。mask 为当天可买的股票（流动性够、次日不是一字涨停）。
+    """
+    out: list[float] = []
+    for t in rows:
+        ok: np.ndarray = mask[t] & ~np.isnan(f[t]) & ~np.isnan(label[t])
+        if ok.sum() < 200:
+            continue
+        v, y = f[t][ok], label[t][ok]
+        pick: np.ndarray = np.argpartition(v, k)[:k] if bottom else np.argpartition(-v, k)[:k]
+        out.append(float(y[pick].mean() - y.mean()))
+    return float(np.mean(out)) * 100 if out else np.nan
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="因子库：量价因子三段 IC")
     parser.add_argument("--qlib-data", default="D:/WorkSpace/alpha_lab/qlib_cn_v2")
@@ -670,6 +690,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tushare", default=r"D:\WorkSpace\alpha_lab\tushare")
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--save-signals", action="store_true", help="通过验证的因子存成信号（验证期+测试期）")
+    parser.add_argument("--mined", action="store_true", help="同时评估 mining/mined_factors.json 里挖掘出的因子")
     return parser.parse_args()
 
 
@@ -699,10 +720,24 @@ def main() -> None:
     with np.errstate(invalid="ignore", divide="ignore"):
         z_rank: np.ndarray = cs_rank(np.log(ts_mean(p.amount, 20)))
 
-    names: list[str] = args.only or list(FACTORS)
+    # 可买：20 日均成交额 ≥ 500 万（与回测的流动性门槛一致），次日开盘不是涨停（跳空 ≥ 9.5% 一律视为买不到）
+    with np.errstate(invalid="ignore", divide="ignore"):
+        buyable: np.ndarray = (ts_mean(p.amount, 20) >= 5e6) & ~(lead(p.o, 1) / p.c - 1 >= 0.095)
+
+    registry: dict[str, tuple[str, Callable[[Panel], np.ndarray]]] = dict(FACTORS)
+    if args.mined:
+        from factor_mining import evaluate, parse_formula
+        mined: dict = json.loads((Path(args.lab) / "mining" / "mined_factors.json").read_text(encoding="utf-8"))
+        tree_data: dict[str, np.ndarray] = {"open": p.o, "high": p.h, "low": p.l, "close": p.c, "vwap": p.vw,
+                                            "volume": p.v, "ret": p.ret}
+        for r in mined["selected"]:
+            registry[r["name"]] = ("mined", lambda _p, fm=r["formula"]: neutralize(
+                evaluate(parse_formula(fm), tree_data), z_rank))
+
+    names: list[str] = args.only or list(registry)
     rows: list[dict] = []
     for n, name in enumerate(names, 1):
-        cat, fn = FACTORS[name]
+        cat, fn = registry[name]
         t0: float = time.time()
         try:
             f: np.ndarray = fn(p).astype(np.float64)
@@ -727,11 +762,19 @@ def main() -> None:
             rec["pass_valid"] = bool(np.sign(tr_ic) == np.sign(va_ic) and abs(va_ic) >= 0.5 * abs(tr_ic)
                                      and abs(va_t) > 3 and abs(rec["train_t"]) > 3)
             rec["note"] = ""
+
+        # 只做多：按挖掘期方向排好，看最前/最后 k 只的超额
+        sign: float = 1.0 if (tr_ic if not np.isnan(tr_ic) else va_ic) > 0 else -1.0
+        for k in ("valid", "test"):
+            for top in (10, 50):
+                rec[f"{k}_top{top}"] = top_excess(f * sign, label, idx[k], buyable, top)
+            rec[f"{k}_bottom10"] = top_excess(f * sign, label, idx[k], buyable, 10, bottom=True)
         rows.append(rec)
         log(f"[{n}/{len(names)}] {name:32s} 挖掘IC {tr_ic:+.4f}  验证IC {va_ic:+.4f}  测试IC {rec['test_ic']:+.4f}"
-            f"  测试ICIR {rec['test_icir']:+.3f}  {'通过' if rec['pass_valid'] else ''}  {time.time() - t0:.1f}s")
+            f"  测试ICIR {rec['test_icir']:+.3f}  前10超额 验证{rec['valid_top10']:+.2f}% 测试{rec['test_top10']:+.2f}%"
+            f"  {'通过' if rec['pass_valid'] else ''}  {time.time() - t0:.1f}s")
 
-        if args.save_signals and rec["pass_valid"]:
+        if args.save_signals and rec["pass_valid"] and cat != "mined":
             from factor_mining import save_signal
             rows_sig: np.ndarray = np.concatenate([idx["valid"], idx["test"]])
             save_signal(args.lab, f"lib_{name}", f, 1.0 if tr_ic > 0 else -1.0, rows_sig, dates, symbols)
@@ -742,11 +785,13 @@ def main() -> None:
     (out_dir / f"ic_report_{stamp}.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1, default=float),
                                                     encoding="utf-8")
 
-    passed: pl.DataFrame = report.filter(pl.col("pass_valid")).sort(pl.col("test_icir").abs(), descending=True)
-    log(f"共 {report.height} 个因子，通过验证 {passed.height} 个。报告：{out_dir / f'ic_report_{stamp}.csv'}")
-    with pl.Config(tbl_rows=60, tbl_width_chars=200, tbl_hide_dataframe_shape=True):
-        print(passed.select(["name", "category", "train_ic", "valid_ic", "test_ic", "test_icir", "test_t",
-                             "test_ic_neu", "coverage"]))
+    # 只按验证期排序：测试期只看、不参与挑选
+    passed: pl.DataFrame = report.filter(pl.col("pass_valid")).sort("valid_top10", descending=True)
+    log(f"共 {report.height} 个因子，通过验证 {passed.height} 个，其中验证期前10只有正超额 "
+        f"{passed.filter(pl.col('valid_top10') > 0).height} 个。报告：{out_dir / f'ic_report_{stamp}.csv'}")
+    with pl.Config(tbl_rows=130, tbl_width_chars=220, tbl_hide_dataframe_shape=True, tbl_cols=12):
+        print(passed.select(["name", "category", "valid_ic", "test_ic", "test_icir", "valid_top10", "test_top10",
+                             "valid_top50", "test_top50", "valid_bottom10", "test_bottom10"]))
 
 
 if __name__ == "__main__":

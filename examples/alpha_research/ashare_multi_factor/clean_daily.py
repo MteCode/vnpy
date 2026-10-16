@@ -192,8 +192,8 @@ def main() -> None:
                                          | (pl.col("vwap") > pl.col("high") * 1.01))).alias("bad_vwap"),
         (~no_limit & ((pl.col("high") > pl.col("up_limit") + TOL_PRICE)
                       | (pl.col("low") < pl.col("down_limit") - TOL_PRICE))).fill_null(False).alias("over_limit"),
-        ((pl.col("_close_prev").is_not_null() & ((pl.col("pre_close") - pl.col("_close_prev")).abs() > 0.005)
-          & ((pl.col("adj_factor") - pl.col("_adj_prev")).abs() < 1e-9))).fill_null(False).alias("preclose_gap"),
+        (pl.col("_close_prev").is_not_null() & ((pl.col("pre_close") - pl.col("_close_prev")).abs() > 0.005)
+          & ((pl.col("adj_factor") - pl.col("_adj_prev")).abs() < 1e-9)).fill_null(False).alias("preclose_gap"),
     ).drop(["_adj_prev", "_close_prev"])
 
     dup_keys = dup.with_columns(pl.lit(True).alias("dup"))

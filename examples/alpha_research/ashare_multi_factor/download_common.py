@@ -14,7 +14,7 @@
 """
 
 import math
-from datetime import date
+from datetime import date, datetime, timedelta
 from enum import Enum
 
 from vnpy.trader.constant import Exchange
@@ -372,3 +372,24 @@ def report_result(lab: AlphaLab, vt_symbols: list[str], failed: list[str]) -> No
 
     if failed:
         logger.warning(f"失败列表（前20个）：{failed[:20]}")
+
+
+def qmt_deadline(deadline: str, force: bool = False, now: datetime | None = None) -> datetime:
+    """
+    QMT 批量下载的截止时刻：下一个 deadline（HH:MM）
+
+    下载与实盘共用一个 miniQMT 客户端，交易时段跑批量下载会拖慢行情和下单。
+    工作日 deadline ~ 15:30 之间启动的直接拒绝——否则"下一个 08:30"是明天，
+    会一路跑穿整个交易日。force=True 时放行（节假日补数据用）。
+    """
+    now = now or datetime.now()
+    hh, mm = (int(x) for x in deadline.split(":"))
+    stop: datetime = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    close: datetime = now.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    if not force and now.weekday() < 5 and stop <= now < close:
+        raise SystemExit(f"现在是交易时段（{deadline}~15:30），不启动 QMT 批量下载，以免影响实盘。"
+                         f"收盘后再运行，或加 --force")
+    if stop <= now:
+        stop += timedelta(days=1)
+    return stop

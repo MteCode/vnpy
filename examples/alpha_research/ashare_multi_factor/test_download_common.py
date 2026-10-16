@@ -257,3 +257,18 @@ def test_chinext_302_segment() -> None:
     assert get_board("301622.SZSE") == Board.CHINEXT
     assert get_board("002892.SZSE") == Board.SZSE_MAIN
     assert get_board("000001.SZSE") == Board.SZSE_MAIN
+
+
+def test_qmt_deadline_refuses_trading_hours() -> None:
+    """工作日 08:30~15:30 不启动 QMT 批量下载；收盘后启动，截止到次日 08:30"""
+    from datetime import datetime
+
+    from download_common import qmt_deadline
+
+    with pytest.raises(SystemExit):
+        qmt_deadline("08:30", now=datetime(2026, 10, 16, 11, 0))          # 周五盘中
+    assert qmt_deadline("08:30", now=datetime(2026, 10, 16, 19, 0)) == datetime(2026, 10, 17, 8, 30)
+    assert qmt_deadline("08:30", now=datetime(2026, 10, 16, 2, 0)) == datetime(2026, 10, 16, 8, 30)
+    # 周六白天、或者显式 force，都放行
+    assert qmt_deadline("08:30", now=datetime(2026, 10, 17, 11, 0)) == datetime(2026, 10, 18, 8, 30)
+    assert qmt_deadline("08:30", force=True, now=datetime(2026, 10, 16, 11, 0)) == datetime(2026, 10, 17, 8, 30)

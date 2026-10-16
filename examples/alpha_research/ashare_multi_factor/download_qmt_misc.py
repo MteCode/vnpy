@@ -27,7 +27,7 @@ miniQMT 的非行情数据：财务、股本、除权、板块成分、合约信
 import argparse
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -35,7 +35,7 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from download_common import to_vt_symbol                              # noqa: E402
+from download_common import qmt_deadline, to_vt_symbol                # noqa: E402
 
 TABLES: list[str] = ["Balance", "Income", "CashFlow", "Capital", "HolderNum",
                      "Top10Holder", "Top10FlowHolder", "PershareIndex"]
@@ -53,6 +53,7 @@ def log(msg: str) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="miniQMT 财务、股本、除权、板块、合约数据")
     parser.add_argument("--out", default=r"D:\WorkSpace\alpha_lab\qmt")
+    parser.add_argument("--force", action="store_true", help="交易时段也启动（节假日补数据用）")
     parser.add_argument("--deadline", default="08:30")
     parser.add_argument("--refresh-days", type=int, default=7)
     parser.add_argument("--skip-fin", action="store_true")
@@ -139,11 +140,8 @@ def main() -> None:
     (out / "log").mkdir(parents=True, exist_ok=True)
     LOG_FILE = out / "log" / f"qmt_misc_{datetime.now():%Y%m%d}.log"
 
-    hh, mm = (int(x) for x in args.deadline.split(":"))
+    deadline: datetime = qmt_deadline(args.deadline, args.force)
     now: datetime = datetime.now()
-    deadline: datetime = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if deadline <= now:
-        deadline += timedelta(days=1)
 
     from xtquant import xtdata                                        # type: ignore
     xtdata.enable_hello = False

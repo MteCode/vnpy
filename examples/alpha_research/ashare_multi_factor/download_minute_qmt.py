@@ -43,7 +43,7 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from download_common import to_vt_symbol                              # noqa: E402
+from download_common import qmt_deadline, to_vt_symbol                # noqa: E402
 
 INDEXES: list[str] = [
     "000001.SH", "000016.SH", "000300.SH", "000905.SH", "000852.SH", "000688.SH",
@@ -64,6 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="全市场分钟线/分笔下载（miniQMT）")
     parser.add_argument("--out", default=r"D:\WorkSpace\alpha_lab\minute")
     parser.add_argument("--periods", nargs="+", default=["1m", "5m"], choices=["1d", "1m", "5m", "tick"])
+    parser.add_argument("--force", action="store_true", help="交易时段也启动（节假日补数据用）")
     parser.add_argument("--deadline", default="08:30", help="到这个时刻停止，把客户端让给实盘")
     parser.add_argument("--limit", type=int, default=0, help="只下前 N 只，试跑用")
     return parser.parse_args()
@@ -158,11 +159,7 @@ def main() -> None:
     (out / "log").mkdir(parents=True, exist_ok=True)
     LOG_FILE = out / "log" / f"minute_{datetime.now():%Y%m%d}.log"
 
-    hh, mm = (int(x) for x in args.deadline.split(":"))
-    now: datetime = datetime.now()
-    deadline: datetime = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if deadline <= now:
-        deadline += timedelta(days=1)
+    deadline: datetime = qmt_deadline(args.deadline, args.force)
 
     from xtquant import xtdata                                        # type: ignore
     xtdata.enable_hello = False

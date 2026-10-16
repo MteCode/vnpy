@@ -47,6 +47,7 @@ def make_strategy(
 ) -> AShareLiveStrategy:
     """构造一个不依赖策略引擎的实盘策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
 
     obj.trading = True
     obj.pending_buy = False
@@ -273,6 +274,7 @@ def make_sync_strategy(
 ) -> AShareLiveStrategy:
     """构造一个只用于测试持仓对齐的策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
 
     obj.vt_symbols = vt_symbols
     obj.pos_data = defaultdict(int, recorded or {})
@@ -421,6 +423,7 @@ def make_warmup_strategy(
 ) -> AShareLiveStrategy:
     """构造一个只用于测试预热判定的策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
 
     obj.vt_symbols = [f"{600000 + i}.SSE" for i in range(n_symbols)]
     obj.last_prices = {obj.vt_symbols[i]: 10.0 for i in range(n_priced)}
@@ -489,6 +492,7 @@ def test_warmup_warning_is_logged_once() -> None:
 def test_warn_once_dedupes_by_reason() -> None:
     """同一个原因只记一次，换了原因再记"""
     s = object.__new__(AShareLiveStrategy)
+    s.tp_blocked = {}
     s.skip_warned = ""
     s.logs = []
     s.write_log = s.logs.append
@@ -507,6 +511,7 @@ def test_warn_once_dedupes_by_reason() -> None:
 def make_capital_strategy(*, cash: float, holdings: float, max_capital: float):
     """构造一个只用于测试资金基数的策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
     obj.max_capital = max_capital
     obj.get_available_cash = lambda: cash
     obj.get_holding_value = lambda: holdings
@@ -573,6 +578,7 @@ def make_cadence_strategy(*, last: str, signal_through: str | None, days: int = 
     收盘后生成的，所以它永远是「今天的上一个交易日」。
     """
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
     obj.rebalance_days = days
     obj.last_rebalance_trade_date = last
     obj.signal_dates = (
@@ -657,6 +663,7 @@ def test_daily_cadence_still_works() -> None:
 def make_pool_strategy(*, pool: list[str], ranks: list[str], top_k: int = 10):
     """构造一个只用于测试订阅池告警的策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
     obj.vt_symbols = pool
     obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
     obj.top_k = top_k
@@ -726,6 +733,8 @@ def test_buy_shortfall_is_logged_with_the_reason() -> None:
     ranks = ["300999.SZSE", "301000.SZSE", "600050.SSE"]
 
     obj = object.__new__(AShareLiveStrategy)
+
+    obj.tp_blocked = {}
     obj.vt_symbols = pool
     obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
     obj.top_k, obj.cash_ratio, obj.max_weight = 10, 0.95, 0.15
@@ -772,6 +781,7 @@ ST_NAMES = {
 def make_st_strategy(**kw) -> AShareLiveStrategy:
     """构造一个带合约简称的策略实例"""
     obj = object.__new__(AShareLiveStrategy)
+    obj.tp_blocked = {}
     obj.strategy_engine = FakeEngine(FakeMainEngine(
         names=kw.get("names", ST_NAMES), missing=kw.get("missing", set())
     ))
@@ -1258,3 +1268,79 @@ def test_costs_restored_even_when_positions_match() -> None:
 
     assert s.entry_prices["600132.SSE"] == pytest.approx(38.154), "一致时也必须补齐成本价"
     assert any("一致" in log for log in s.logs)
+
+
+# ----------------------------------------------------------------------
+# 个股止盈
+# ----------------------------------------------------------------------
+def make_tp_strategy(take_profit: float = 0.30) -> AShareLiveStrategy:
+    from risk_manager import RiskManager
+    s = make_st_strategy()
+    s.take_profit, s.reentry_days = take_profit, 10
+    s.risk = RiskManager(take_profit=take_profit)
+    s.pos_data = defaultdict(int, {"600000.SSE": 1000, "600182.SSE": 1000})
+    s.get_pos_symbols = lambda: [k for k, v in s.pos_data.items() if v]
+    s.entry_prices = {"600000.SSE": 10.0, "600182.SSE": 10.0}
+    s.exit_symbols = set()
+    return s
+
+
+def test_take_profit_sells_and_blocks_rebuy() -> None:
+    """涨到 +30% 卖出，并在 10 个交易日内禁止买回；没到的不动"""
+    s = make_tp_strategy()
+    prices = {"600000.SSE": 13.0, "600182.SSE": 12.9}
+    s.get_last_price = prices.get
+
+    s.check_take_profit()
+
+    assert s.exit_symbols == {"600000.SSE"}
+    assert s.tp_blocked == {"600000.SSE": 10}
+    assert any("止盈" in log for log in s.logs)
+
+
+def test_take_profit_disabled_when_zero() -> None:
+    s = make_tp_strategy(take_profit=0.0)
+    s.get_last_price = lambda v: 20.0
+
+    s.check_take_profit()
+
+    assert s.exit_symbols == set() and s.tp_blocked == {}
+
+
+def test_execute_buy_skips_take_profit_blocked() -> None:
+    """止盈后排名再高也不买回"""
+    ranks = ["600000.SSE", "600182.SSE", "601988.SSE"]
+    obj = make_st_strategy(names={"600000.SSE": "浦发银行", "600182.SSE": "S佳通", "601988.SSE": "中国银行"})
+    obj.tp_blocked = {"600000.SSE": 3}
+    obj.vt_symbols = list(ranks)
+    obj.signal_ranks = {s: i for i, s in enumerate(ranks)}
+    obj.top_k, obj.cash_ratio, obj.max_weight = 2, 0.95, 0.15
+    obj.min_order_value, obj.min_volume = 10_000, 100
+    obj.weight_warned, obj.pending_buy = True, True
+    obj.pos_data = defaultdict(int)
+    obj.target_data = defaultdict(int)
+    obj.set_target = lambda s, v: obj.target_data.__setitem__(s, v)
+    obj.get_pos = lambda s: obj.pos_data.get(s, 0)
+    obj.get_pos_symbols = lambda: []
+    obj.get_available_cash = lambda: 200_000.0
+    obj.is_buyable = lambda s, b: True
+    obj.get_last_price = lambda s: 10.0
+    obj.risk = type("R", (), {"can_open": lambda self: True, "get_position_scale": lambda self: 1.0})()
+
+    obj.execute_buy(40_000)
+
+    bought = {s for s, v in obj.target_data.items() if v}
+    assert bought == {"600182.SSE", "601988.SSE"}, f"买到了 {bought}"
+
+
+def test_take_profit_block_counts_down_per_trading_day() -> None:
+    """禁止买回按交易日倒数：一天只减 1，减到 0 就解除"""
+    s = make_day_strategy()
+    s.tp_blocked = {"600000.SSE": 2, "600182.SSE": 1}
+
+    s.on_tick(Tick("600000.SSE", "2026-10-15 09:30"))
+    s.on_tick(Tick("600000.SSE", "2026-10-15 09:31"))
+    assert s.tp_blocked == {"600000.SSE": 1}, "同一天多个 tick 只减一次"
+
+    s.on_tick(Tick("600000.SSE", "2026-10-16 09:30"))
+    assert s.tp_blocked == {}

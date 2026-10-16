@@ -58,6 +58,14 @@ VARIANT_SETS: dict[str, dict[str, dict]] = {
         "E7 移动20/10": {**NO_PORTFOLIO, "trail_start": 0.20, "trail_drop": 0.10},
         "E8 移动30/15": {**NO_PORTFOLIO, "trail_start": 0.30, "trail_drop": 0.15},
     },
+    # 确认：2019-2022 选出的止盈 30%，在 2023 起的样本外，分别加在"只留个股风控"与"默认组合风控"上
+    # 事先约定只看"加止盈是否比不加好"，不在四个里挑最好的
+    "confirm": {
+        "B0 只留个股止损": {**NO_PORTFOLIO},
+        "B1 只留个股止损+止盈30": {**NO_PORTFOLIO, "take_profit": 0.30},
+        "A0 组合风控+个股止损": {},
+        "A1 组合风控+个股止损+止盈30": {"take_profit": 0.30},
+    },
 }
 VARIANTS: dict[str, dict] = VARIANT_SETS["portfolio"]
 

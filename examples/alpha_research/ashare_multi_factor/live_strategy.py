@@ -89,6 +89,11 @@ class AShareLiveStrategy(StrategyTemplate):
     reduce_drawdown: float = -0.08
     reduce_scale: float = 0.5
     cooldown_days: int = 10
+    # 个股固定止盈：较成本上涨 take_profit 即卖出，0 为不启用。卖出后 reentry_days
+    # 个交易日内不再买回——信号多半仍把它排在前面，不挡住下个调仓日又买回来，止盈等于没做。
+    # 回测（2019-2022 选参、2023 起样本外确认）：止盈30% 在有/无组合风控下都提高收益与夏普
+    take_profit: float = 0.0
+    reentry_days: int = 10
 
     # ---------------- 交易参数 ----------------
     price_add: float = 0.02
@@ -154,7 +159,7 @@ class AShareLiveStrategy(StrategyTemplate):
         "lab_path", "signal_name",
         "top_k", "n_drop", "rebalance_days", "min_days",
         "max_weight", "cash_ratio", "max_capital", "min_order_value", "min_turnover",
-        "stop_loss", "max_drawdown", "reduce_drawdown",
+        "stop_loss", "max_drawdown", "reduce_drawdown", "take_profit", "reentry_days",
         "price_add", "rebalance_hour", "rebalance_minute",
         "buy_wait_seconds", "cash_settle_seconds",
         "adopt_broker_pos", "min_price_ratio", "warmup_seconds", "pool_size", "commission_rate", "min_commission", "stamp_tax_rate",
@@ -163,6 +168,8 @@ class AShareLiveStrategy(StrategyTemplate):
     variables: list = [
         "signal_date", "position_count", "risk_level", "drawdown",
         "pending_buy", "last_rebalance_trade_date",
+        # 止盈卖出后禁止买回的股票及剩余交易日数，落盘，重启不丢
+        "tp_blocked",
         # 策略自己的账本。多个策略共用一个账户时，界面的资金和持仓表是
         # 账户级的、分不出策略；这几项按本策略自己的成交核算，组合策略
         # 窗口里每个策略一行。realized_pnl 与 total_fee 会落盘，重启不丢
@@ -220,12 +227,16 @@ class AShareLiveStrategy(StrategyTemplate):
         self.risk_level: str = "normal"
         self.drawdown: float = 0
 
+        # 止盈卖出后禁止买回：{代码: 剩余交易日数}，每个新交易日减 1
+        self.tp_blocked: dict[str, int] = {}
+
         self.risk: RiskManager = RiskManager(
             stop_loss=self.stop_loss,
             max_drawdown=self.max_drawdown,
             reduce_drawdown=self.reduce_drawdown,
             reduce_scale=self.reduce_scale,
             cooldown_days=self.cooldown_days,
+            take_profit=self.take_profit,
         )
 
     # ------------------------------------------------------------------
@@ -603,6 +614,9 @@ class AShareLiveStrategy(StrategyTemplate):
                 if pos:
                     self.holding_days[vt_symbol] += 1
 
+            # 止盈后的禁止买回按交易日倒数。vnpy 没运行的日子不会减，只会挡得更久
+            self.tp_blocked = {s: n - 1 for s, n in self.tp_blocked.items() if n > 1}
+
         self.current_day = day
         self.write_log(f"新交易日 {day}")
 
@@ -756,6 +770,7 @@ class AShareLiveStrategy(StrategyTemplate):
                 self.rebalance(portfolio_value)
 
             self.check_stop_loss()
+            self.check_take_profit()
 
         self.apply_exits()
 
@@ -856,6 +871,10 @@ class AShareLiveStrategy(StrategyTemplate):
             if self.get_pos(vt_symbol):
                 continue
 
+            # 止盈卖出后的禁止买回期
+            if self.tp_blocked.get(vt_symbol, 0) > 0:
+                continue
+
             # 不在订阅池里就报不出单。信号是全市场4586只的排名，而订阅池
             # 是添加策略时固化的一百来只，池子越旧跳过的越多——必须计数，
             # 否则组合悄悄换成池里的次优名单也看不出来。
@@ -933,6 +952,29 @@ class AShareLiveStrategy(StrategyTemplate):
             self.write_log(
                 f"触发止损 {vt_symbol} 成本{entry:.2f} 现价{price:.2f} "
                 f"浮亏{price / entry - 1:.2%}"
+            )
+
+    def check_take_profit(self) -> None:
+        """个股固定止盈：较成本上涨 take_profit 即卖出，并在 reentry_days 个交易日内禁止买回"""
+        if not self.take_profit:
+            return
+
+        for vt_symbol in self.get_pos_symbols():
+            if vt_symbol in self.exit_symbols:
+                continue
+
+            price: float = self.get_last_price(vt_symbol)
+            entry: float = self.entry_prices.get(vt_symbol, 0)
+
+            reason: str = self.risk.check_take_profit(price, entry, price)
+            if not reason:
+                continue
+
+            self.exit_symbols.add(vt_symbol)
+            self.tp_blocked[vt_symbol] = self.reentry_days
+            self.write_log(
+                f"触发{reason} {vt_symbol} 成本{entry:.2f} 现价{price:.2f} "
+                f"浮盈{price / entry - 1:.2%}，{self.reentry_days} 个交易日内不再买回"
             )
 
     def apply_exits(self) -> None:

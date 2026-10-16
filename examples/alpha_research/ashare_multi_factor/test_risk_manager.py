@@ -205,3 +205,40 @@ def test_reduce_level_is_not_a_one_way_ratchet() -> None:
 
     assert rm.level == RiskLevel.NORMAL
     assert rm.get_position_scale() == 1.0
+
+
+# ----------------------------------------------------------------------
+# 个股止盈
+# ----------------------------------------------------------------------
+def test_take_profit_disabled_by_default() -> None:
+    m = make_manager()
+    assert m.check_take_profit(20.0, 10.0, 20.0) == ""
+
+
+def test_fixed_take_profit_triggers_at_threshold() -> None:
+    m = make_manager(take_profit=0.30)
+    assert m.check_take_profit(12.9, 10.0, 12.9) == ""
+    assert m.check_take_profit(13.0, 10.0, 13.0) == "止盈"
+    assert m.take_profit_count == 1
+
+
+def test_trailing_only_after_reaching_start() -> None:
+    """没涨到启动线之前，从最高点回落不算移动止盈（否则就是一条更紧的止损）"""
+    m = make_manager(trail_start=0.20, trail_drop=0.10)
+    # 最高只涨了 15%，回落 10% 不触发
+    assert m.check_take_profit(10.35, 10.0, 11.5) == ""
+    # 最高涨到 30%，回落 10% 触发
+    assert m.check_take_profit(11.7, 10.0, 13.0) == "移动止盈"
+    # 回落不到 10% 不触发
+    assert m.check_take_profit(11.8, 10.0, 13.0) == ""
+    assert m.trail_count == 1
+
+
+def test_trailing_uses_current_price_as_peak_when_higher() -> None:
+    m = make_manager(trail_start=0.20, trail_drop=0.10)
+    assert m.check_take_profit(13.0, 10.0, 12.0) == ""
+
+
+def test_take_profit_ignores_missing_entry_price() -> None:
+    m = make_manager(take_profit=0.10, trail_start=0.1, trail_drop=0.05)
+    assert m.check_take_profit(20.0, 0, 20.0) == ""

@@ -65,6 +65,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     reduce_drawdown: float = -0.10      # 组合减仓线
     reduce_scale: float = 0.5           # 触发减仓线后的仓位比例
     cooldown_days: int = 10             # 清仓后暂停开仓的交易日数
+    take_profit: float = 0.0            # 个股固定止盈线（0.3=涨30%卖出），0为不启用
+    trail_start: float = 0.0            # 移动止盈启动涨幅，0为不启用
+    trail_drop: float = 0.0             # 移动止盈：从持仓最高价回落多少卖出
+    reentry_days: int = 10              # 止盈卖出后多少个交易日内不再买回
 
     # ---------------- 交易成本参数 ----------------
     open_rate: float = 0.0005           # 买入费率（佣金）
@@ -75,6 +79,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         """策略初始化回调"""
         self.holding_days: defaultdict = defaultdict(int)   # 个股持仓天数
         self.entry_prices: dict[str, float] = {}            # 个股持仓成本
+        self.peak_prices: dict[str, float] = {}             # 个股持仓以来的最高收盘价（移动止盈用）
+        self.blocked_until: dict[str, int] = {}             # 止盈卖出后禁止买回，到第几根K线为止
+        self.exit_log: list[tuple[int, str]] = []           # (K线序号, 代码)：止盈卖出的决定，供核对用
+        self.buy_log: list[tuple[int, str]] = []            # (K线序号, 代码)：买入的决定，供核对用
         self.pre_closes: dict[str, float] = {}              # 个股上一交易日收盘价
         self.bar_count: int = 0                             # 已回放的K线数量
 
@@ -94,7 +102,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             max_drawdown=self.max_drawdown,
             reduce_drawdown=self.reduce_drawdown,
             reduce_scale=self.reduce_scale,
-            cooldown_days=self.cooldown_days
+            cooldown_days=self.cooldown_days,
+            take_profit=self.take_profit,
+            trail_start=self.trail_start,
+            trail_drop=self.trail_drop,
         )
 
         self.write_log("A股多因子策略初始化完成")
@@ -119,14 +130,18 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if not self.get_pos(trade.vt_symbol):
                 self.holding_days.pop(trade.vt_symbol, None)
                 self.entry_prices.pop(trade.vt_symbol, None)
+                self.peak_prices.pop(trade.vt_symbol, None)
                 self.exit_symbols.discard(trade.vt_symbol)
 
     def on_bars(self, bars: dict[str, BarData]) -> None:
         """K线切片回调"""
-        # 更新持仓天数
+        # 更新持仓天数与持仓以来最高价
         for vt_symbol, pos in self.pos_data.items():
             if pos:
                 self.holding_days[vt_symbol] += 1
+                bar = bars.get(vt_symbol)
+                if bar and bar.close_price:
+                    self.peak_prices[vt_symbol] = max(self.peak_prices.get(vt_symbol, 0), bar.close_price)
 
         # 更新组合净值与风控档位
         self.risk.update(self.get_portfolio_value())
@@ -150,8 +165,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                     # 调仓次日，卖单已撮合、现金确定，此时才买
                     self.execute_buy(bars, signal)
 
-                # 个股止损每日检查，优先级高于调仓
+                # 个股止损、止盈每日检查，优先级高于调仓
                 self.check_stop_loss(bars)
+                self.check_take_profit(bars)
 
             self.bar_count += 1
 
@@ -187,6 +203,31 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             self.write_log(
                 f"触发止损 {vt_symbol} 成本{entry_price:.2f} "
                 f"现价{bar.close_price:.2f} 浮亏{bar.close_price / entry_price - 1:.2%}"
+            )
+
+    def check_take_profit(self, bars: dict[str, BarData]) -> None:
+        """个股止盈检查（固定止盈与移动止盈），卖出后 reentry_days 内不再买回"""
+        for vt_symbol in self.get_pos_symbols():
+            if vt_symbol in self.exit_symbols:
+                continue
+
+            bar: BarData | None = bars.get(vt_symbol)
+            if not bar or not bar.close_price:
+                continue
+
+            entry_price: float = self.entry_prices.get(vt_symbol, 0)
+            reason: str = self.risk.check_take_profit(bar.close_price, entry_price,
+                                                      self.peak_prices.get(vt_symbol, 0))
+            if not reason:
+                continue
+
+            self.exit_symbols.add(vt_symbol)
+            # 不挡住的话，信号多半仍把它排在前面，下个调仓日又买回来，止盈等于没做
+            self.blocked_until[vt_symbol] = self.bar_count + self.reentry_days
+            self.exit_log.append((self.bar_count, vt_symbol))
+            self.write_log(
+                f"触发{reason} {vt_symbol} 成本{entry_price:.2f} 最高{self.peak_prices.get(vt_symbol, 0):.2f} "
+                f"现价{bar.close_price:.2f} 浮盈{bar.close_price / entry_price - 1:.2%}"
             )
 
     def liquidate_all(self) -> None:
@@ -300,6 +341,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if self.get_pos(vt_symbol):
                 continue
 
+            if self.blocked_until.get(vt_symbol, -1) > self.bar_count:
+                continue
+
             if not self.is_buyable(vt_symbol, bars, target_value):
                 continue
 
@@ -318,6 +362,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 continue
 
             self.set_target(vt_symbol, volume)
+            self.buy_log.append((self.bar_count, vt_symbol))
 
             available -= self.get_notional(bar, volume) * (1 + self.open_rate)
 

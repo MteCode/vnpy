@@ -45,7 +45,10 @@ class RiskManager:
         max_drawdown: float = -0.15,
         reduce_drawdown: float = -0.10,
         reduce_scale: float = 0.5,
-        cooldown_days: int = 10
+        cooldown_days: int = 10,
+        take_profit: float = 0.0,
+        trail_start: float = 0.0,
+        trail_drop: float = 0.0,
     ) -> None:
         """
         Parameters
@@ -60,12 +63,20 @@ class RiskManager:
             触发减仓线后的仓位比例
         cooldown_days : int
             触发清仓后暂停开仓的交易日数
+        take_profit : float
+            固定止盈线，0.30表示较成本上涨30%卖出；0为不启用
+        trail_start, trail_drop : float
+            移动止盈：持仓期间最高价较成本涨幅达到 trail_start 后，
+            从最高价回落 trail_drop 即卖出；任一为0则不启用
         """
         self.stop_loss: float = stop_loss
         self.max_drawdown: float = max_drawdown
         self.reduce_drawdown: float = reduce_drawdown
         self.reduce_scale: float = reduce_scale
         self.cooldown_days: int = cooldown_days
+        self.take_profit: float = take_profit
+        self.trail_start: float = trail_start
+        self.trail_drop: float = trail_drop
 
         # 净值状态
         self.peak_value: float = 0
@@ -79,6 +90,8 @@ class RiskManager:
         # 统计
         self.halt_count: int = 0
         self.stop_loss_count: int = 0
+        self.take_profit_count: int = 0
+        self.trail_count: int = 0
 
     # ------------------------------------------------------------------
     # 组合层风控
@@ -156,6 +169,29 @@ class RiskManager:
 
         self.stop_loss_count += 1
         return True
+
+    def check_take_profit(self, price: float, entry_price: float, peak_price: float) -> str:
+        """
+        判断个股是否触发止盈，返回原因（"止盈" / "移动止盈"），不触发返回空串
+
+        peak_price 是持仓以来的最高价（含当前价）。移动止盈只在涨幅曾经达到
+        trail_start 之后才生效，否则它就是一条更紧的止损线，和 stop_loss 重复。
+        """
+        if not entry_price or not price:
+            return ""
+
+        if self.take_profit and price / entry_price - 1 >= self.take_profit:
+            self.take_profit_count += 1
+            return "止盈"
+
+        peak: float = max(peak_price or 0, price)
+        if (self.trail_start and self.trail_drop
+                and peak / entry_price - 1 >= self.trail_start
+                and price / peak - 1 <= -self.trail_drop):
+            self.trail_count += 1
+            return "移动止盈"
+
+        return ""
 
     # ------------------------------------------------------------------
     # 状态描述

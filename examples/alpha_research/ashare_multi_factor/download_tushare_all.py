@@ -54,8 +54,10 @@ import polars as pl
 BY_DATE: list[str] = [
     "daily", "adj_factor", "daily_basic", "stk_limit", "suspend_d", "moneyflow",
     "hk_hold", "margin_detail", "top_list", "top_inst", "block_trade",
-    "index_dailybasic", "fund_daily", "fund_adj", "fund_share",
+    "index_dailybasic", "fund_daily", "fund_adj", "fund_share", "share_float",
 ]
+# 不是按交易日（trade_date）查询的逐日接口：限售解禁按公告日。按月整段拉会超过翻页上限
+DATE_PARAM: dict[str, str] = {"share_float": "ann_date"}
 
 # 按股票逐只拉的接口
 BY_STOCK: list[str] = [
@@ -76,7 +78,9 @@ RECENT_REFETCH: int = 5
 # 每个交易日都应当有数据的接口；早于 FIRST_DAY 的空文件是真的没有数据，不重拉
 ALWAYS_NONEMPTY: set[str] = {"daily", "adj_factor", "daily_basic", "stk_limit", "moneyflow", "margin_detail",
                              "index_dailybasic", "fund_daily", "fund_adj"}
-FIRST_DAY: dict[str, str] = {"daily": "19901219", "adj_factor": "19901219", "daily_basic": "19910101",
+COVER_LIKE_DAILY: set[str] = {"adj_factor", "daily_basic", "stk_limit", "moneyflow"}
+# 1990 年代复权因子、每日指标本身就不全（不是下载残缺），从 1998 年起才校验，免得每次重拉
+FIRST_DAY: dict[str, str] = {"daily": "19901219", "adj_factor": "19980101", "daily_basic": "19980101",
                              "stk_limit": "20070101", "moneyflow": "20100101", "margin_detail": "20100331",
                              "index_dailybasic": "20040101", "fund_daily": "20050101", "fund_adj": "20050101"}
 warnings.simplefilter("ignore", FutureWarning)              # pandas 合并含空列的表时的提示，不影响结果
@@ -181,9 +185,13 @@ def load(out: Path, name: str) -> pl.DataFrame:
 # ----------------------------------------------------------------------
 # 三类拉法
 # ----------------------------------------------------------------------
-def is_empty_file(path: Path) -> bool:
+def row_count(path: Path) -> int:
     import pyarrow.parquet as pq
-    return pq.read_metadata(path).num_rows == 0
+    return pq.read_metadata(path).num_rows
+
+
+def is_empty_file(path: Path) -> bool:
+    return row_count(path) == 0
 
 
 def by_date(c: Client, out: Path, api: str, days: list[str]) -> str:
@@ -200,12 +208,19 @@ def by_date(c: Client, out: Path, api: str, days: list[str]) -> str:
         p: Path = folder / d[:4] / f"{d}.parquet"
         if d in recent or not p.exists():
             return True
-        return api in ALWAYS_NONEMPTY and d >= first and is_empty_file(p)
+        if api in ALWAYS_NONEMPTY and d >= first and is_empty_file(p):
+            return True
+        # 覆盖面应与日线相当的接口：行数不到当天日线的 90% 视为不完整（tushare 偶尔返回残缺结果且不报错）
+        if api in COVER_LIKE_DAILY and d >= first:
+            ref: Path = out / "daily" / d[:4] / f"{d}.parquet"
+            if ref.exists() and row_count(p) < 0.9 * row_count(ref):
+                return True
+        return False
 
     todo: list[str] = [d for d in days if need(d)]
     rows: int = 0
     for i, d in enumerate(todo, 1):
-        df: pd.DataFrame = c.query(api, trade_date=d)
+        df: pd.DataFrame = c.query(api, **{DATE_PARAM.get(api, "trade_date"): d})
         save(df, folder / d[:4] / f"{d}.parquet")
         rows += len(df)
         if i % 250 == 0:
@@ -216,8 +231,11 @@ def by_date(c: Client, out: Path, api: str, days: list[str]) -> str:
 def by_stock(c: Client, out: Path, api: str, codes: list[str], start: str, end: str, refresh_days: int) -> str:
     folder: Path = out / api
     fresh: float = time.time() - refresh_days * 86400
+    # 文件为空的也重拉：tushare 偶尔对正常上市的公司返回空表（2026-10 实测财务指标空了上百只）。
+    # 真的没有数据的老股票每次会多一次调用，总共几百次，可以接受
     todo: list[str] = [s for s in codes
-                       if not (p := folder / f"{s}.parquet").exists() or p.stat().st_mtime < fresh]
+                       if not (p := folder / f"{s}.parquet").exists() or p.stat().st_mtime < fresh
+                       or is_empty_file(p)]
     rows: int = 0
     for i, s in enumerate(todo, 1):
         kw: dict = {"ts_code": s} if api in NO_DATE_RANGE else {"ts_code": s, "start_date": start, "end_date": end}
@@ -272,7 +290,17 @@ def whole(c: Client, out: Path, api: str, start: str, end: str) -> str:
     elif api == "fund_basic":
         parts = [c.query(api, market=m) for m in ("E", "O")]
     elif api == "namechange":
-        parts = [c.query(api, start_date=a, end_date=b) for a, b in years("19900101", end)]
+        # 逐年拉并核对：2026-10-15 实测 2023 年只返回了 5 条（正常 500 多条）且不报错。
+        # 2000 年后每年都有数百条更名，少于 100 条就重试
+        for a, b in years("19900101", end):
+            df = c.query(api, start_date=a, end_date=b)
+            for _ in range(3):
+                if a < "20000101" or len(df) >= 100:
+                    break
+                log(f"  namechange {a[:4]} 年只有 {len(df)} 条，疑似不完整，重试")
+                time.sleep(5)
+                df = c.query(api, start_date=a, end_date=b)
+            parts.append(df)
     elif api == "disclosure_date":
         parts = [c.query(api, end_date=q) for q in quarters(start, end)]
     elif api in ("index_daily", "index_weight"):
@@ -289,7 +317,7 @@ def whole(c: Client, out: Path, api: str, start: str, end: str) -> str:
             raise SkipDataset("依赖的 concept 没拉到（该接口每小时限 1 次），概念成分用 QMT 每日快照")
         id_col: str = "code" if "code" in concepts.columns else "ts_code"
         parts = [c.query(api, id=i) for i in concepts[id_col].dropna().unique()]
-    elif api in ("share_float", "report_rc"):
+    elif api == "report_rc":
         parts = [c.query(api, start_date=a, end_date=b) for a, b in months(start, end)]
     elif api in ("cn_cpi", "cn_ppi", "cn_m"):
         parts = [c.query(api, start_m=start[:6], end_m=end[:6])]
@@ -306,7 +334,7 @@ def whole(c: Client, out: Path, api: str, start: str, end: str) -> str:
 
 WHOLE: list[str] = [
     "stock_basic", "trade_cal", "stock_company", "new_share", "namechange", "disclosure_date",
-    "share_float", "report_rc", "repurchase", "index_basic", "index_daily", "index_weight",
+    "report_rc", "repurchase", "index_basic", "index_daily", "index_weight",
     "index_classify", "index_member_all", "concept", "concept_detail", "fund_basic",
     "moneyflow_hsgt", "margin", "shibor", "cn_cpi", "cn_ppi", "cn_m", "cn_gdp",
 ]

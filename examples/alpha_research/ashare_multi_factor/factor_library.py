@@ -690,6 +690,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tushare", default=r"D:\WorkSpace\alpha_lab\tushare")
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--save-signals", action="store_true", help="通过验证的因子存成信号（验证期+测试期）")
+    parser.add_argument("--fin", action="store_true", help="同时评估 85 个财务因子（fin_factors.py）")
+    parser.add_argument("--fin-only", action="store_true", help="只评估财务因子（量价因子已经算过时用）")
     parser.add_argument("--mined", action="store_true", help="同时评估 mining/mined_factors.json 里挖掘出的因子")
     return parser.parse_args()
 
@@ -708,6 +710,13 @@ def main() -> None:
     basic = load_basic(Path(args.tushare), dates, symbols, out_dir / "basic.npz")
     index = load_index(dates, out_dir / "index_daily.parquet")
     p = Panel(data, dates, symbols, basic, index)
+    args.fin = args.fin or args.fin_only
+    if args.fin:
+        import fin_factors                                            # noqa: F401  注册财务因子
+        log("载入财务数据（首次需逐只读取并派生单季/TTM，之后读缓存）")
+        p.fin = fin_factors.load_fin(Path(args.tushare), dates, symbols, out_dir / "fin_quarterly.parquet")
+        p.dividend = fin_factors.load_dividend(Path(args.tushare), dates, symbols)
+        log(f"财务：{len(p.fin.rows)} 只股票有财报")
     log(f"面板 {len(dates)} 天（{dates[0]} ~ {dates[-1]}）× {len(symbols)} 只；"
         f"每日指标覆盖 {np.mean(~np.isnan(basic['circ_mv'][~np.isnan(p.c)])):.1%}")
 
@@ -725,6 +734,12 @@ def main() -> None:
         buyable: np.ndarray = (ts_mean(p.amount, 20) >= 5e6) & ~(lead(p.o, 1) / p.c - 1 >= 0.095)
 
     registry: dict[str, tuple[str, Callable[[Panel], np.ndarray]]] = dict(FACTORS)
+    fin_cats: tuple[str, ...] = ("growth", "quality", "value")
+    if args.fin:
+        # 本文件作为脚本运行时是 __main__，fin_factors 导入的是另一份 factor_library 模块，
+        # 财务因子注册在那一份的 FACTORS 里，要显式并进来
+        import fin_factors
+        registry.update({k: v for k, v in fin_factors.FACTORS.items() if v[0] in fin_cats})
     if args.mined:
         from factor_mining import evaluate, parse_formula
         mined: dict = json.loads((Path(args.lab) / "mining" / "mined_factors.json").read_text(encoding="utf-8"))
@@ -734,7 +749,13 @@ def main() -> None:
             registry[r["name"]] = ("mined", lambda _p, fm=r["formula"]: neutralize(
                 evaluate(parse_formula(fm), tree_data), z_rank))
 
-    names: list[str] = args.only or list(registry)
+
+    def wanted(cat: str) -> bool:
+        if args.fin_only:
+            return cat in fin_cats
+        return args.fin or cat not in fin_cats
+
+    names: list[str] = args.only or [n for n, (c, _) in registry.items() if wanted(c)]
     rows: list[dict] = []
     for n, name in enumerate(names, 1):
         cat, fn = registry[name]
@@ -745,6 +766,8 @@ def main() -> None:
             log(f"[{n}/{len(names)}] {name} 计算失败：{type(e).__name__} {e}")
             continue
         f[~np.isfinite(f)] = np.nan
+        if hasattr(p, "fin"):
+            p.fin.clear()                                             # 财务字段矩阵很占内存，用完即清
         fn_neu: np.ndarray = neutralize(f, z_rank)
 
         rec: dict = {"name": name, "category": cat}
@@ -780,7 +803,7 @@ def main() -> None:
             save_signal(args.lab, f"lib_{name}", f, 1.0 if tr_ic > 0 else -1.0, rows_sig, dates, symbols)
 
     report: pl.DataFrame = pl.DataFrame(rows)
-    stamp: str = "partial" if args.only else "all"
+    stamp: str = "partial" if args.only else ("fin" if args.fin_only else "all")
     report.write_csv(out_dir / f"ic_report_{stamp}.csv")
     (out_dir / f"ic_report_{stamp}.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1, default=float),
                                                     encoding="utf-8")

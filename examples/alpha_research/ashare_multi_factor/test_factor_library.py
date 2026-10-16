@@ -86,7 +86,8 @@ def test_registry_counts() -> None:
     """量价部分 117 个：Alpha101 31、动量 20、风险 25、反转 3、流动性 35、市值 3"""
     counts: dict[str, int] = {}
     for cat, _ in FACTORS.values():
-        counts[cat] = counts.get(cat, 0) + 1
+        if cat not in ("growth", "quality", "value"):                 # 财务因子由 fin_factors 注册，另有测试
+            counts[cat] = counts.get(cat, 0) + 1
     assert counts == {"alpha101": 31, "momentum": 20, "risk": 25, "reversal": 3, "liquidity": 35, "size": 3}
 
 

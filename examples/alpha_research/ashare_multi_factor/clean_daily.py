@@ -88,22 +88,36 @@ def board_expr() -> pl.Expr:
 
 
 def st_periods(base: Path, lab: str) -> tuple[pl.DataFrame, str]:
-    """ST 区间（vt_symbol, start, end）。优先用全历史的 namechange，没有就用实验室的"""
+    """
+    ST 区间（vt_symbol, start, end）：tushare namechange 与实验室 ST 区间取并集
+
+    剔除 ST 是硬性条件，宁可多剔：2026-10-15 那次全量下载里 namechange 的 2023 年
+    只拿到 5 条（tushare 当时返回了不完整的结果且不报错），单用它会漏掉上百只 ST。
+    实验室的 ST 区间由每日任务维护、带与 QMT 的交叉核对；namechange 覆盖更早的年份。
+    """
+    from st_filter import load_st_periods
+    parts: list[pl.DataFrame] = []
+    sources: list[str] = []
+
     path: Path = base / "namechange" / "namechange.parquet"
     if path.exists():
         nc: pl.DataFrame = pl.read_parquet(path).filter(
             pl.col("name").str.contains("ST") | pl.col("name").str.contains("退"))
-        periods = nc.select(
+        parts.append(nc.select(
             to_vt().alias("vt_symbol"),
             pl.col("start_date").str.to_date("%Y%m%d").alias("start"),
             pl.col("end_date").str.to_date("%Y%m%d", strict=False).fill_null(pl.date(2099, 12, 31)).alias("end"),
-        ).unique()
-        return periods, "tushare namechange（全历史）"
+        ))
+        sources.append(f"namechange {parts[-1].height} 个区间")
 
-    from st_filter import require_st_periods
-    lab_p: pl.DataFrame = require_st_periods(lab)
-    return lab_p.select("vt_symbol", pl.col("start").dt.date(), pl.col("end").dt.date()), \
-        "实验室 ST 区间（namechange 还没下完，早年的 ST 可能不全）"
+    lab_p: pl.DataFrame = load_st_periods(lab)
+    if lab_p.height:
+        parts.append(lab_p.select("vt_symbol", pl.col("start").dt.date(), pl.col("end").dt.date()))
+        sources.append(f"实验室 {lab_p.height} 个区间")
+
+    if not parts:
+        raise RuntimeError("没有任何 ST 数据：剔除 ST 是硬性条件，不能在没有 ST 数据时清洗")
+    return pl.concat(parts).unique(), "并集（" + "、".join(sources) + "）"
 
 
 def limit_pct_expr() -> pl.Expr:
@@ -181,8 +195,9 @@ def main() -> None:
 
     up: pl.Expr = pl.coalesce(pl.col("up_limit"), (pl.col("pre_close") * (1 + limit_pct_expr())).round(2))
     down: pl.Expr = pl.coalesce(pl.col("down_limit"), (pl.col("pre_close") * (1 - limit_pct_expr())).round(2))
-    # 无涨跌幅限制：上市首日（主板/创业板注册制后前 5 日、科创前 5 日也无限制，统一放宽到上市 5 天内）
-    no_limit: pl.Expr = pl.col("list_days").fill_null(9999) < 7
+    # 无涨跌幅限制：上市首日（主板/创业板注册制后前 5 日、科创前 5 日也无限制，统一放宽到上市 5 天内）；
+    # 1996-12-16 之前 A 股没有涨跌幅限制
+    no_limit: pl.Expr = (pl.col("list_days").fill_null(9999) < 7) | (pl.col("date") < pl.date(1996, 12, 16))
     df = df.with_columns(up.alias("up_limit"), down.alias("down_limit")).with_columns(
         (pl.col("close") >= pl.col("up_limit") - TOL_PRICE).alias("is_limit_up"),
         (pl.col("close") <= pl.col("down_limit") + TOL_PRICE).alias("is_limit_down"),

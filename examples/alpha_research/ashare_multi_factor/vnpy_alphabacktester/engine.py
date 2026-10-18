@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from ashare_strategy import AShareMultiFactorStrategy     # noqa: E402
 from download_common import Board, filter_boards          # noqa: E402
+from st_filter import filter_st_next_day, require_st_periods    # noqa: E402
 
 
 APP_NAME = "AlphaBacktester"
@@ -202,6 +203,12 @@ class AlphaBacktesterEngine(BaseEngine):
             self.write_log(f"找不到信号：{signal_name}")
             return
 
+        # 剔除 ST 是硬性条件：信号日是 ST 的、以及成交日（下一个交易日）戴帽的都不能买。
+        # 信号生产时只剔了信号日当天的 ST，次日戴帽的会在成交日买进来。没有 ST 数据直接报错
+        before: int = signal.height
+        signal = filter_st_next_day(signal, require_st_periods(self.lab.lab_path))
+        self.write_log(f"按时点剔除 ST（含成交日戴帽）：{before - signal.height} 行")
+
         sig_start: str = str(signal["datetime"].min())[:10]
         sig_end: str = str(signal["datetime"].max())[:10]
         sig_days: int = signal["datetime"].n_unique()
@@ -271,6 +278,7 @@ class AlphaBacktesterEngine(BaseEngine):
         risk = engine.strategy.risk
         self.write_log(
             f"回测完成。个股止损{risk.stop_loss_count}次，"
+            f"个股止盈{risk.take_profit_count + risk.trail_count}次，"
             f"组合回撤清仓{risk.halt_count}次"
         )
 

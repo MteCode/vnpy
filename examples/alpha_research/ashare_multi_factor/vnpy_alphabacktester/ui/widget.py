@@ -115,12 +115,18 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.stop_loss_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
             -0.99, 0, -0.15, step=0.01, decimals=2
         )
+        # 组合清仓线、减仓线填 -1.00（-100%）即关闭组合风控
         self.max_dd_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
-            -0.99, 0, -0.12, step=0.01, decimals=2
+            -1.0, 0, -0.12, step=0.01, decimals=2
         )
         self.reduce_dd_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
-            -0.99, 0, -0.08, step=0.01, decimals=2
+            -1.0, 0, -0.08, step=0.01, decimals=2
         )
+        # 个股止盈：0 为不启用；止盈卖出后多少个交易日内不再买回
+        self.take_profit_spin: QtWidgets.QDoubleSpinBox = self.create_double_spin(
+            0, 5, 0, step=0.05, decimals=2
+        )
+        self.reentry_spin: QtWidgets.QSpinBox = self.create_int_spin(0, 120, 10)
 
         # 排除板块
         # 用网格排布而不是单行：五个中文板块名挤在一行会超出面板宽度被截断
@@ -152,8 +158,10 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         form.addRow("最小委托金额", self.min_order_spin)
         form.addRow(self.create_separator("风控参数"))
         form.addRow("个股止损", self.stop_loss_spin)
-        form.addRow("组合清仓线", self.max_dd_spin)
-        form.addRow("组合减仓线", self.reduce_dd_spin)
+        form.addRow("个股止盈(0=关)", self.take_profit_spin)
+        form.addRow("止盈后不买回(天)", self.reentry_spin)
+        form.addRow("组合清仓线(-1=关)", self.max_dd_spin)
+        form.addRow("组合减仓线(-1=关)", self.reduce_dd_spin)
         form.addRow(self.create_separator("排除板块"))
         form.addRow(board_layout)
 
@@ -280,6 +288,8 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
             "min_days": self.min_days_spin.value(),
             "min_order_value": self.min_order_spin.value(),
             "stop_loss": self.stop_loss_spin.value(),
+            "take_profit": self.take_profit_spin.value(),
+            "reentry_days": self.reentry_spin.value(),
             "max_drawdown": self.max_dd_spin.value(),
             "reduce_drawdown": self.reduce_dd_spin.value(),
             "exclude_boards": [
@@ -317,6 +327,8 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
             "min_days": self.min_days_spin,
             "min_order_value": self.min_order_spin,
             "stop_loss": self.stop_loss_spin,
+            "take_profit": self.take_profit_spin,
+            "reentry_days": self.reentry_spin,
             "max_drawdown": self.max_dd_spin,
             "reduce_drawdown": self.reduce_dd_spin,
         }
@@ -442,6 +454,8 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
                 "min_days": self.min_days_spin.value(),
                 "min_order_value": self.min_order_spin.value(),
                 "stop_loss": self.stop_loss_spin.value(),
+                "take_profit": self.take_profit_spin.value(),
+                "reentry_days": self.reentry_spin.value(),
                 "max_drawdown": self.max_dd_spin.value(),
                 "reduce_drawdown": self.reduce_dd_spin.value(),
             },

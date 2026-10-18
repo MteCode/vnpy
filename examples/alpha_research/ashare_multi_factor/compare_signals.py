@@ -117,7 +117,7 @@ def yearly_returns(df: pl.DataFrame, value_col: str) -> dict[int, float]:
 # 回测界面的参数键，与 vnpy_alphabacktester/ui/widget.py 里 strategy_setting 一致
 GUI_PARAM_KEYS: list[str] = [
     "top_k", "n_drop", "rebalance_days", "min_days", "min_order_value",
-    "stop_loss", "max_drawdown", "reduce_drawdown",
+    "stop_loss", "max_drawdown", "reduce_drawdown", "take_profit", "reentry_days",
 ]
 
 

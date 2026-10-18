@@ -67,6 +67,19 @@ VARIANT_SETS: dict[str, dict[str, dict]] = {
         "A1 组合风控+个股止损+止盈30": {"take_profit": 0.30},
     },
 }
+# 止损 × 止盈网格（组合风控关闭）：名称 S<止损%>T<止盈%>，"--" 表示不启用
+SL_GRID: list[float] = [0.08, 0.10, 0.12, 0.15, 0.20, 0.25, 0.0]
+TP_GRID: list[float] = [0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.0]
+
+
+def sltp_name(sl: float, tp: float) -> str:
+    return f"S{round(sl * 100) if sl else '--'}T{round(tp * 100) if tp else '--'}"
+
+
+VARIANT_SETS["sltp"] = {
+    sltp_name(sl, tp): {**NO_PORTFOLIO, "stop_loss": -sl if sl else 0.0, "take_profit": tp}
+    for sl in SL_GRID for tp in TP_GRID
+}
 VARIANTS: dict[str, dict] = VARIANT_SETS["portfolio"]
 
 

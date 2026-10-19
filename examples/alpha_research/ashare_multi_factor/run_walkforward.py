@@ -22,6 +22,7 @@
 """
 
 import argparse
+import gc
 import sys
 from datetime import datetime
 from functools import partial
@@ -103,6 +104,15 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace, universe: list[str]) 
     # 硬性条件：剔除 ST。缺 ST 数据直接报错，不静默放行
     learn_cut, infer_cut = apply_st_filter(dataset, args.lab)
     logger.info(f"剔除 ST 股票：训练集 {learn_cut:,} 行，预测集 {infer_cut:,} 行")
+
+    # 滚动只用 learn_df / infer_df。原始行情、合并结果、raw_df 各是一份全量大表，
+    # 留着会让后面逐年切片时内存见顶：2026-10-19 机器已提交内存紧张时，训练到
+    # 2024 年那一折（660 万行）分配失败。计算不变，只是提前释放
+    for attr in ("df", "result_df", "raw_df"):
+        if hasattr(dataset, attr):
+            setattr(dataset, attr, None)
+    dataset.feature_results.clear()
+    gc.collect()
 
     return dataset
 

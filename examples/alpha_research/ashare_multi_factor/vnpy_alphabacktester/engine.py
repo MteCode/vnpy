@@ -71,6 +71,7 @@ class AlphaBacktesterEngine(BaseEngine):
         self.lab_path: str = ""
 
         self.backtesting_engine: Any = None
+        self.last_setting: dict = {}
         self.thread: Thread | None = None
 
         self.statistics: dict = {}
@@ -274,6 +275,7 @@ class AlphaBacktesterEngine(BaseEngine):
 
         self.statistics = engine.calculate_statistics()
         self.backtesting_engine = engine
+        self.last_setting = setting
 
         risk = engine.strategy.risk
         self.write_log(
@@ -302,6 +304,35 @@ class AlphaBacktesterEngine(BaseEngine):
             return []
 
         return self.backtesting_engine.get_all_trades()
+
+    def export_report(self, output_dir: str, benchmark_symbol: str) -> dict:
+        """
+        导出详细回测报告（Excel 多工作表 + HTML 图表）
+
+        每日/每月/每年收益、回撤区间、成交明细、逐笔盈亏、每日持仓、个股贡献、
+        卖出原因、风控日志，见 backtest_report.py
+        """
+        if not self.backtesting_engine:
+            return {}
+
+        from backtest_report import build_report
+
+        s: dict = self.last_setting
+        params: dict = {
+            "信号": s.get("signal_name", ""),
+            "区间": f"{s['start']:%Y-%m-%d} ~ {s['end']:%Y-%m-%d}" if s.get("start") else "",
+            "初始资金": s.get("capital", ""),
+            "股票池": s.get("universe", ""),
+            "排除板块": "、".join(b.value for b in s.get("exclude_boards", [])),
+            **s.get("strategy_setting", {}),
+        }
+        try:
+            return build_report(self.backtesting_engine, self.lab, output_dir,
+                                title=s.get("signal_name", "backtest"), params=params,
+                                benchmark=benchmark_symbol)
+        except Exception:                                       # noqa: BLE001
+            self.write_log(f"导出详细报告失败：\n{traceback.format_exc()}")
+            return {}
 
     def export_charts(self, output_dir: str, benchmark_symbol: str) -> list[str]:
         """

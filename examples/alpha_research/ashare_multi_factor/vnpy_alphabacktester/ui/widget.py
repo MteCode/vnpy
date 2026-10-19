@@ -173,6 +173,11 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         self.chart_button.clicked.connect(self.export_charts)
         self.chart_button.setEnabled(False)
 
+        self.report_button: QtWidgets.QPushButton = QtWidgets.QPushButton("导出详细报告")
+        self.report_button.setToolTip("Excel：每日/每月/每年收益、回撤、成交明细、逐笔盈亏、每日持仓、个股贡献；HTML：图表")
+        self.report_button.clicked.connect(self.export_report)
+        self.report_button.setEnabled(False)
+
         hint: QtWidgets.QLabel = QtWidgets.QLabel(
             "因子计算请用命令行脚本完成，\n界面只负责读取已保存的信号做回测。"
         )
@@ -183,6 +188,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
         layout.addLayout(form)
         layout.addWidget(self.run_button)
         layout.addWidget(self.chart_button)
+        layout.addWidget(self.report_button)
         layout.addWidget(hint)
         layout.addStretch()
 
@@ -375,6 +381,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
 
         if self.backtester_engine.get_statistics():
             self.chart_button.setEnabled(True)
+            self.report_button.setEnabled(True)
 
     # ------------------------------------------------------------------
     # 操作
@@ -468,6 +475,7 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
             self.run_button.setEnabled(False)
             self.run_button.setText("回测中...")
             self.chart_button.setEnabled(False)
+            self.report_button.setEnabled(False)
             self.log_edit.clear()
 
     def export_charts(self) -> None:
@@ -484,6 +492,31 @@ class AlphaBacktesterManager(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(
                 self, "导出完成", "图表已保存：\n" + "\n".join(saved)
             )
+
+    def export_report(self) -> None:
+        """导出详细回测报告，完成后打开所在目录"""
+        path: str = QtWidgets.QFileDialog.getExistingDirectory(self, "选择报告保存目录")
+        if not path:
+            return
+
+        self.report_button.setEnabled(False)
+        self.report_button.setText("生成中...")
+        QtWidgets.QApplication.processEvents()
+        try:
+            paths: dict = self.backtester_engine.export_report(path, self.benchmark_line.text())
+        finally:
+            self.report_button.setEnabled(True)
+            self.report_button.setText("导出详细报告")
+
+        if not paths:
+            QtWidgets.QMessageBox.warning(self, "导出失败", "详细报告生成失败，原因见日志")
+            return
+
+        QtWidgets.QMessageBox.information(
+            self, "导出完成", f"Excel：{paths['excel']}\nHTML：{paths['html']}"
+        )
+        import os
+        os.startfile(str(paths["html"]))                # 用默认浏览器打开图表报告
 
     # ------------------------------------------------------------------
     # 结果展示

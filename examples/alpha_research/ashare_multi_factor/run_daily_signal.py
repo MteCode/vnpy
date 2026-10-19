@@ -527,14 +527,22 @@ def main() -> int:
             status["concept_error"] = str(e)
             log(f"概念快照失败，不影响信号生产：{e}")
 
-        # 5. 重算信号到暂存名
-        status["signal_sec"] = run_step("信号重算", [
+        # 5. 重算信号到暂存名。失败就改单进程再试一次：多进程要把整份数据复制给
+        # 每个子进程，机器上开的程序一多就 MemoryError（2026-10-19 实测，已提交
+        # 内存 38/45 GB 时双进程在 pickle 阶段失败），单进程只占一份
+        walkforward_cmd: list[str] = [
             sys.executable, "run_walkforward.py",
             "--lab", str(lab),
             "--end", target,
             "--exclude-boards", args.exclude_boards,
             "--signal-name", staging_name,
-        ])
+        ]
+        try:
+            status["signal_sec"] = run_step("信号重算", walkforward_cmd)
+        except RuntimeError as e:
+            log(f"信号重算失败（{e}），改用单进程重试一次")
+            status["signal_retry"] = str(e)
+            status["signal_sec"] = run_step("信号重算(单进程)", [*walkforward_cmd, "--workers", "1"])
 
         # 6. 校验
         metrics: dict = validate(staging, live, target, calendar)

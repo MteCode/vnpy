@@ -49,6 +49,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--capital", type=float, default=200_000)
     parser.add_argument("--output", default="", help="把结果写成 JSON")
     parser.add_argument(
+        "--report-dir", default="",
+        help="生成详细回测报告（Excel 多工作表 + HTML 图表）到这个目录：每日/每月/每年收益、"
+             "回撤区间、成交明细、逐笔盈亏、每日持仓、个股贡献等"
+    )
+    parser.add_argument(
         "--set", action="append", default=[], metavar="KEY=VALUE",
         help="覆盖策略参数，可多次给出，例如 --set top_k=1 --set max_weight=1.0。"
              "在默认值或 --gui-params 的基础上再覆盖"
@@ -152,6 +157,8 @@ def run_one(
     capital: float,
     periods: pl.DataFrame,
     setting: dict | None = None,
+    report_dir: str = "",
+    report_params: dict | None = None,
 ) -> dict:
     """回测一份信号。setting 为空时用策略类默认参数"""
     # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
@@ -174,6 +181,11 @@ def run_one(
     stats: dict = engine.calculate_statistics()
 
     st_hits, buy_count, hits = count_st_buys(engine, periods)
+
+    if report_dir:
+        from backtest_report import build_report
+        paths = build_report(engine, lab, report_dir, title=name, params=report_params or {})
+        logger.info(f"详细报告：{paths['excel']}  {paths['html']}")
 
     daily: pl.DataFrame = engine.daily_df.select(["date", "balance"])
 
@@ -298,6 +310,9 @@ def main() -> int:
             lab, name, vt_symbols,
             datetime.strptime(start, "%Y-%m-%d"), datetime.strptime(end, "%Y-%m-%d"),
             args.capital, periods, setting,
+            report_dir=args.report_dir,
+            report_params={"信号": name, "区间": f"{start} ~ {end}", "初始资金": args.capital,
+                           "股票池": args.universe, "排除板块": args.exclude_boards, **used},
         ))
 
     bench: dict = load_benchmark(lab, args.benchmark, start, end)

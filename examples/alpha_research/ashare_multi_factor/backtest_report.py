@@ -111,7 +111,11 @@ def parse_logs(engine) -> list[tuple[date, str, str]]:
     return events
 
 
-def trades_frame(engine, names: dict[str, str]) -> pl.DataFrame:
+def name_at(names: "Names | dict", vt_symbol: str, d: date) -> str:
+    return names.at(vt_symbol, d) if isinstance(names, Names) else names.get(vt_symbol, "")
+
+
+def trades_frame(engine, names: "Names | dict") -> pl.DataFrame:
     """
     成交明细，附估算手续费与卖出原因
 
@@ -149,7 +153,7 @@ def trades_frame(engine, names: dict[str, str]) -> pl.DataFrame:
             reason = pending.pop(t.vt_symbol, "调仓卖出")
             pos[t.vt_symbol] -= t.volume
         rows.append({
-            "datetime": t.datetime, "date": d, "vt_symbol": t.vt_symbol, "name": names.get(t.vt_symbol, ""),
+            "datetime": t.datetime, "date": d, "vt_symbol": t.vt_symbol, "name": name_at(names, t.vt_symbol, d),
             "direction": "买入" if is_buy else "卖出", "price": t.price, "volume": t.volume,
             "amount": amount, "fee_est": amount * rate, "reason": reason,
         })
@@ -199,7 +203,7 @@ def round_trips(trades: pl.DataFrame, trade_dates: list[date]) -> pl.DataFrame:
     return pl.DataFrame(rows) if rows else pl.DataFrame()
 
 
-def holdings_frame(engine, names: dict[str, str], daily: pl.DataFrame) -> pl.DataFrame:
+def holdings_frame(engine, names: "Names | dict", daily: pl.DataFrame) -> pl.DataFrame:
     bal: dict[date, float] = dict(zip(daily["date"], daily["balance"], strict=True))
     rows: list[dict] = []
     for d, dr in engine.daily_results.items():
@@ -207,7 +211,7 @@ def holdings_frame(engine, names: dict[str, str], daily: pl.DataFrame) -> pl.Dat
             if pos:
                 close: float = dr.close_prices.get(sym, 0)
                 value: float = pos * close * engine.sizes.get(sym, 1)
-                rows.append({"date": d, "vt_symbol": sym, "name": names.get(sym, ""), "volume": pos,
+                rows.append({"date": d, "vt_symbol": sym, "name": name_at(names, sym, d), "volume": pos,
                              "close": close, "market_value": value, "weight": value / bal.get(d, np.nan)})
     return pl.DataFrame(rows) if rows else pl.DataFrame()
 
@@ -357,15 +361,41 @@ def summary(daily: pl.DataFrame, trips: pl.DataFrame, trades: pl.DataFrame, engi
 # ----------------------------------------------------------------------
 # 输出
 # ----------------------------------------------------------------------
-def load_names(tushare_dir: Path) -> dict[str, str]:
-    path: Path = tushare_dir / "stock_basic" / "stock_basic.parquet"
-    if not path.exists():
-        return {}
-    sb: pl.DataFrame = pl.read_parquet(path, columns=["ts_code", "name"])
-    ex = pl.col("ts_code").str.slice(7)
-    sb = sb.with_columns((pl.col("ts_code").str.slice(0, 6) + "." + pl.when(ex == "SH").then(pl.lit("SSE"))
-                          .when(ex == "SZ").then(pl.lit("SZSE")).otherwise(pl.lit("BSE"))).alias("vt"))
-    return dict(zip(sb["vt"], sb["name"], strict=True))
+class Names:
+    """
+    股票名称（按时点）：成交、持仓那一天的名称，而不是今天的
+
+    用今天的名称会误导：例如 600581 在 2023 年叫"八一钢铁"，2026-03-31 才戴帽成"*ST八钢"，
+    按今天的名称看 2023 年的成交，像是买了 ST。tushare namechange 给出各名称的生效区间。
+    """
+
+    def __init__(self, tushare_dir: Path) -> None:
+        self.current: dict[str, str] = {}
+        self.history: dict[str, list[tuple[str, str, str]]] = {}
+        to_vt = (pl.col("ts_code").str.slice(0, 6) + "." + pl.when(pl.col("ts_code").str.slice(7) == "SH")
+                 .then(pl.lit("SSE")).when(pl.col("ts_code").str.slice(7) == "SZ").then(pl.lit("SZSE"))
+                 .otherwise(pl.lit("BSE")))
+        basic: Path = tushare_dir / "stock_basic" / "stock_basic.parquet"
+        if basic.exists():
+            sb = pl.read_parquet(basic, columns=["ts_code", "name"]).with_columns(to_vt.alias("vt"))
+            self.current = dict(zip(sb["vt"], sb["name"], strict=True))
+        nc_path: Path = tushare_dir / "namechange" / "namechange.parquet"
+        if nc_path.exists():
+            nc = pl.read_parquet(nc_path, columns=["ts_code", "name", "start_date", "end_date"]).with_columns(
+                to_vt.alias("vt"), pl.col("end_date").fill_null("29991231")).sort("start_date")
+            for vt, name, a, b in nc.select(["vt", "name", "start_date", "end_date"]).iter_rows():
+                self.history.setdefault(vt, []).append((a, b, name))
+
+    def at(self, vt_symbol: str, d: date) -> str:
+        key: str = d.strftime("%Y%m%d")
+        for a, b, name in self.history.get(vt_symbol, []):
+            if a <= key <= b:
+                return name
+        return self.current.get(vt_symbol, "")
+
+
+def load_names(tushare_dir: Path) -> Names:
+    return Names(tushare_dir)
 
 
 PCT_COLS: set[str] = {"ret", "cum_ret", "drawdown", "exposure", "bench_ret", "bench_cum", "excess_cum", "return",
@@ -481,7 +511,7 @@ def build_report(engine, lab, out_dir: str | Path, title: str, params: dict, ben
     out: Path = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     capital: float = float(engine.capital)
-    names: dict[str, str] = load_names(Path(tushare_dir))
+    names: Names = load_names(Path(tushare_dir))
 
     daily: pl.DataFrame = attach_benchmark(daily_frame(engine, capital), lab, benchmark)
     trades: pl.DataFrame = trades_frame(engine, names)

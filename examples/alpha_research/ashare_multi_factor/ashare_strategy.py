@@ -25,6 +25,7 @@ from collections import defaultdict
 
 from datetime import datetime
 
+import numpy as np
 import polars as pl
 
 from vnpy.trader.object import BarData, TradeData
@@ -69,6 +70,21 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     trail_start: float = 0.0            # 移动止盈启动涨幅，0为不启用
     trail_drop: float = 0.0             # 移动止盈：从持仓最高价回落多少卖出
     reentry_days: int = 10              # 止盈卖出后多少个交易日内不再买回
+    # 止损扎堆暂停买入：最近 cluster_window 根K线内触发止损 ≥ cluster_stops 次，则 cluster_pause 根K线内
+    # 不开新仓（普跌时止损成片出现，接着买往往接到下跌途中的票）。cluster_stops=0 为不启用
+    cluster_stops: int = 0
+    cluster_window: int = 5
+    cluster_pause: int = 10
+    # 市场宽度过滤：全市场个股日收益中位数近 breadth_days 日累计低于 breadth_floor 时不开新仓。0 为不启用
+    breadth_days: int = 0
+    breadth_floor: float = -0.05
+    # 普跌时暂停止损：全市场个股日收益中位数近 hold_days 日累计低于 hold_floor 时不触发个股止损
+    # （普跌后常有反弹，止损成片卖在底部）。0 为不启用；止盈照常
+    hold_days: int = 0
+    hold_floor: float = -0.05
+    # 止损/止盈卖出后次日就用腾出的现金补仓（默认等到下一个调仓日；2024-01 实测止损后
+    # 空仓两天错过反弹、再在调仓日一次满仓买回）。0 为不启用
+    refill_after_exit: int = 0
 
     # ---------------- 交易成本参数 ----------------
     open_rate: float = 0.0005           # 买入费率（佣金）
@@ -82,6 +98,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         self.peak_prices: dict[str, float] = {}             # 个股持仓以来的最高收盘价（移动止盈用）
         self.blocked_until: dict[str, int] = {}             # 止盈卖出后禁止买回，到第几根K线为止
         self.exit_log: list[tuple[int, str]] = []           # (K线序号, 代码)：止盈卖出的决定，供核对用
+        self.stop_bars: list[int] = []                      # 触发止损的K线序号（止损扎堆判断用）
+        self.pause_until: int = -1                          # 暂停开仓到第几根K线
+        self.refill_at: int = -1                            # 止损止盈后在第几根K线补仓
+        self.market_rets: list[float] = []                  # 全市场个股日收益中位数（市场宽度）
         self.buy_log: list[tuple[int, str]] = []            # (K线序号, 代码)：买入的决定，供核对用
         self.pre_closes: dict[str, float] = {}              # 个股上一交易日收盘价
         self.bar_count: int = 0                             # 已回放的K线数量
@@ -143,6 +163,12 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 if bar and bar.close_price:
                     self.peak_prices[vt_symbol] = max(self.peak_prices.get(vt_symbol, 0), bar.close_price)
 
+        # 市场宽度：全市场个股当日收益的中位数（用前一日收盘价）
+        rets: list[float] = [bar.close_price / self.pre_closes[s] - 1 for s, bar in bars.items()
+                             if bar.close_price and self.pre_closes.get(s)]
+        if rets:
+            self.market_rets.append(float(np.median(rets)))
+
         # 更新组合净值与风控档位
         self.risk.update(self.get_portfolio_value())
 
@@ -164,10 +190,16 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 elif self.pending_buy:
                     # 调仓次日，卖单已撮合、现金确定，此时才买
                     self.execute_buy(bars, signal)
+                elif self.refill_after_exit and self.bar_count == self.refill_at:
+                    self.execute_buy(bars, signal)
 
                 # 个股止损、止盈每日检查，优先级高于调仓
+                before: int = len(self.exit_symbols)
                 self.check_stop_loss(bars)
                 self.check_take_profit(bars)
+                if self.refill_after_exit and len(self.exit_symbols) > before:
+                    # 卖单次日开盘成交，再下一根K线用到账现金补仓（与调仓"先卖后买"一致）
+                    self.refill_at = self.bar_count + 1
 
             self.bar_count += 1
 
@@ -186,6 +218,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # ------------------------------------------------------------------
     def check_stop_loss(self, bars: dict[str, BarData]) -> None:
         """个股止损检查"""
+        if (self.hold_days and len(self.market_rets) >= self.hold_days
+                and sum(self.market_rets[-self.hold_days:]) < self.hold_floor):
+            return
+
         for vt_symbol in self.get_pos_symbols():
             if vt_symbol in self.exit_symbols:
                 continue
@@ -200,6 +236,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 continue
 
             self.exit_symbols.add(vt_symbol)
+            self.stop_bars.append(self.bar_count)
             self.write_log(
                 f"触发止损 {vt_symbol} 成本{entry_price:.2f} "
                 f"现价{bar.close_price:.2f} 浮亏{bar.close_price / entry_price - 1:.2%}"
@@ -317,7 +354,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         """
         self.pending_buy = False
 
-        if not self.risk.can_open():
+        if not self.risk.can_open() or self.buy_paused():
             return
 
         portfolio_value: float = self.get_portfolio_value()
@@ -365,6 +402,22 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             self.buy_log.append((self.bar_count, vt_symbol))
 
             available -= self.get_notional(bar, volume) * (1 + self.open_rate)
+
+    def buy_paused(self) -> bool:
+        """止损扎堆或市场宽度过弱时暂停开新仓（持仓、止损、止盈照常）"""
+        if self.cluster_stops:
+            recent: int = sum(1 for b in self.stop_bars if b > self.bar_count - self.cluster_window)
+            if recent >= self.cluster_stops and self.pause_until < self.bar_count:
+                self.pause_until = self.bar_count + self.cluster_pause
+                self.write_log(f"近{self.cluster_window}日止损{recent}次，暂停开仓{self.cluster_pause}日")
+            if self.bar_count <= self.pause_until:
+                return True
+
+        if self.breadth_days and len(self.market_rets) >= self.breadth_days:
+            if sum(self.market_rets[-self.breadth_days:]) < self.breadth_floor:
+                return True
+
+        return False
 
     def calculate_position_plan(self, portfolio_value: float, scale: float = 1.0) -> tuple[int, float]:
         """

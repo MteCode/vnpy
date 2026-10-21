@@ -80,6 +80,22 @@ VARIANT_SETS["sltp"] = {
     sltp_name(sl, tp): {**NO_PORTFOLIO, "stop_loss": -sl if sl else 0.0, "take_profit": tp}
     for sl in SL_GRID for tp in TP_GRID
 }
+# 普跌月的应对（在实盘参数 止损8%+止盈25%、无组合风控 之上）：只限制开新仓，止损止盈照常
+LIVE: dict = {**NO_PORTFOLIO, "stop_loss": -0.08, "take_profit": 0.25, "reentry_days": 10}
+VARIANT_SETS["crash"] = {
+    "O0 实盘参数": LIVE,
+    "C1 5日止损≥3次停买5日": {**LIVE, "cluster_stops": 3, "cluster_window": 5, "cluster_pause": 5},
+    "C2 5日止损≥3次停买10日": {**LIVE, "cluster_stops": 3, "cluster_window": 5, "cluster_pause": 10},
+    "C3 5日止损≥4次停买10日": {**LIVE, "cluster_stops": 4, "cluster_window": 5, "cluster_pause": 10},
+    "M1 5日宽度<-5%停买": {**LIVE, "breadth_days": 5, "breadth_floor": -0.05},
+    "M2 10日宽度<-8%停买": {**LIVE, "breadth_days": 10, "breadth_floor": -0.08},
+    "M3 20日宽度<-10%停买": {**LIVE, "breadth_days": 20, "breadth_floor": -0.10},
+    "H1 5日宽度<-5%停止损": {**LIVE, "hold_days": 5, "hold_floor": -0.05},
+    "H2 5日宽度<-8%停止损": {**LIVE, "hold_days": 5, "hold_floor": -0.08},
+    "H3 10日宽度<-8%停止损": {**LIVE, "hold_days": 10, "hold_floor": -0.08},
+    "H4 3日宽度<-4%停止损": {**LIVE, "hold_days": 3, "hold_floor": -0.04},
+    "R1 止损止盈后次日补仓": {**LIVE, "refill_after_exit": 1},
+}
 VARIANTS: dict[str, dict] = VARIANT_SETS["portfolio"]
 
 

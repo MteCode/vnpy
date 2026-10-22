@@ -191,10 +191,10 @@ def get_universe(args: argparse.Namespace, lab: AlphaLab) -> tuple[list[str], st
 
         vt_symbols: list[str] = sorted(to_vt_symbol(s) for s in xt_symbols)
 
-        logger.warning(
-            f"全市场股票池取自板块[{sector}]，只包含当前仍在上市的{len(vt_symbols)}只股票，"
-            f"已退市股票不在其中，回测结果存在幸存者偏差。"
-            f"如需完整股票池，用 download_data_tushare.py --universe all 获取含退市股的列表"
+        logger.info(
+            f"板块[{sector}]当前上市{len(vt_symbols)}只，下载这些股票的行情。"
+            f"已退市股票不在板块里，重建股票池时并上实验室已有日线的全部个股"
+            f"（退市股由 add_delisted.py 补入），不会因此产生幸存者偏差"
         )
 
         return vt_symbols, MARKET_UNIVERSE_KEY

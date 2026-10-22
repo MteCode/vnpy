@@ -168,6 +168,9 @@ class AShareLiveStrategy(StrategyTemplate):
     variables: list = [
         "signal_date", "position_count", "risk_level", "drawdown",
         "pending_buy", "last_rebalance_trade_date",
+        # 当天已执行过每日检查的日期，落盘。不落盘的话盘中重启 vnpy，
+        # 重启后会按当时的价格再跑一遍止损、止盈、ST 检查
+        "last_rebalance_date",
         # 止盈卖出后禁止买回的股票及剩余交易日数，落盘，重启不丢
         "tp_blocked",
         # 策略自己的账本。多个策略共用一个账户时，界面的资金和持仓表是

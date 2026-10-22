@@ -302,6 +302,8 @@ vnpy 自带的撮合对 A 股偏乐观，回测改用按实盘规则撮合的 `A
 | 止损 / 止盈次数 | 234 / 46 |
 | 买入 ST | 0 笔 |
 
+> **注意：上表含选参偏差。** 止损 8% + 止盈 25% 是在 2019~2026 整段回测上挑出来的，用同一段历史挑参数再报告它的收益，是一种未来函数，数字偏高。不含选参偏差的样本外表现用 `walkforward_params.py` 计算：止损止盈网格（7 × 7）逐年滚动选，Y 年的参数只看 Y 年之前的回测结果，再把各年样本外收益首尾相接。
+
 详细报告（每日、每月、逐笔、持仓等）可在回测界面点「导出详细报告」，或命令行：
 
 ```bash
@@ -337,6 +339,7 @@ python compare_signals.py --signals walkforward --require-no-st walkforward --st
 | `ashare_strategy.py` | 回测策略（与实盘规则对应） |
 | `ashare_backtesting.py` | A 股回测撮合（停牌、涨跌停、滑点、手续费） |
 | `add_delisted.py` | 把退市股补进实验室（消除幸存者偏差） |
+| `walkforward_params.py` | 止损止盈参数逐年滚动选择（消除选参偏差） |
 | `risk_manager.py` | 止损、止盈、组合风控 |
 | `st_filter.py` | 按时点剔除 ST |
 | `compare_signals.py` / `backtest_report.py` | 回测对比、详细报告 |

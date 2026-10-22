@@ -357,22 +357,25 @@ def build_universe_components(
 
     components: dict[str, list[str]] = {}
 
+    # 当月有K线就算当月成员。原先要求上市日 ≤ 当月1日，月中上市的新股要到
+    # 下个月才进池：实盘当晚算信号时没有它，事后重算的历史信号里却有，
+    # 截断测试（只给数据到某日 vs 给更多数据）在新股上市的月份对不上
     year, month = start_year, start_month
     while (year, month) <= (end_year, end_month):
         date_key: str = f"{year}-{month:02d}-01"
+        next_year, next_month = (year + 1, 1) if month == 12 else (year, month + 1)
+        next_key: str = f"{next_year}-{next_month:02d}-01"
 
         members: list[str] = [
             vt_symbol
             for vt_symbol, (first, last) in ranges.items()
-            if first <= date_key <= last
+            if first < next_key and last >= date_key
         ]
 
         if members:
             components[date_key] = members
 
-        month += 1
-        if month > 12:
-            year, month = year + 1, 1
+        year, month = next_year, next_month
 
     logger.info(f"全市场股票池：{len(components)}个月份，合计{len(ranges)}只股票")
 

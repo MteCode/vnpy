@@ -281,3 +281,24 @@ def test_is_stock_symbol_excludes_indexes() -> None:
     assert is_stock_symbol("000001.SZSE") and is_stock_symbol("300750.SZSE") and is_stock_symbol("302132.SZSE")
     assert not is_stock_symbol("000300.SSE") and not is_stock_symbol("000951.SSE")
     assert not is_stock_symbol("399006.SZSE")
+
+
+def test_universe_includes_mid_month_listing(tmp_path) -> None:
+    """月中上市的新股当月就进股票池；月中退市的当月仍在"""
+    from datetime import datetime as dt
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from download_common import build_universe_components
+
+    for sym, first, last in [("600001.SSE", dt(2022, 11, 1), dt(2023, 1, 31)),
+                             ("001256.SZSE", dt(2022, 12, 5), dt(2023, 1, 31)),
+                             ("600002.SSE", dt(2022, 11, 1), dt(2022, 12, 14))]:
+        pl.DataFrame({"datetime": [first, last]}).write_parquet(tmp_path / f"{sym}.parquet")
+
+    lab = SimpleNamespace(daily_path=tmp_path)
+    comp = build_universe_components(lab, ["600001.SSE", "001256.SZSE", "600002.SSE"], "ASHARE")
+    assert sorted(comp["2022-12-01"]) == ["001256.SZSE", "600001.SSE", "600002.SSE"]
+    assert sorted(comp["2023-01-01"]) == ["001256.SZSE", "600001.SSE"]
+    assert comp["2022-11-01"] == ["600001.SSE", "600002.SSE"]

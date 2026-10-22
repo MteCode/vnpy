@@ -72,7 +72,7 @@ SLIPPAGE: float = 0.001
 SPEC: dict = {
     "vol_mult": 1.5, "rsi_cap": 85.0, "atr_mult": 2.0, "trail_start": 0.30, "trail_drop": 0.08,
     "nh_days": 10, "max_hold": 60, "max_pos": 5, "size": 0.20, "dd_limit": 0.15, "pause_days": 5,
-    "cooldown": 10,
+    "cooldown": 10, "rank": "vol_desc",
 }
 
 # 选参网格：只动方案里含糊或明显影响收益的几项，其余保持原方案
@@ -85,9 +85,31 @@ GRID: dict[str, list] = {
 }
 
 
+# 结构性选择也放进来：原方案没写候选排序；ATR 止损、组合回撤清仓是否该用
+WIDE_GRID: dict[str, list] = {
+    "vol_mult": [1.5, 2.0],
+    "rank": ["vol_desc", "vol_asc", "rsi_asc"],
+    "atr_mult": [2.0, 3.0, 0.0],          # 0 = 不用 ATR 止损
+    "dd_limit": [0.15, 1.0],              # 1.0 = 不用组合回撤清仓
+    "trail_start": [0.20, 0.30],
+    "nh_days": [10, 20, 40],
+}
+
+RANKERS = {
+    "vol_desc": lambda c: sorted(c, key=lambda x: -x[1]),
+    "vol_asc": lambda c: sorted(c, key=lambda x: x[1]),
+    "rsi_asc": lambda c: sorted(c, key=lambda x: x[2]),
+}
+
+
 def param_name(p: dict) -> str:
-    return (f"V{p['vol_mult']:g}A{p['atr_mult']:g}T{round(p['trail_start'] * 100)}"
-            f"D{round(p['trail_drop'] * 100)}N{p['nh_days']}")
+    name: str = (f"V{p['vol_mult']:g}A{p['atr_mult']:g}T{round(p['trail_start'] * 100)}"
+                 f"D{round(p['trail_drop'] * 100)}N{p['nh_days']}")
+    if p["rank"] != "vol_desc":
+        name += f"R{p['rank']}"
+    if p["dd_limit"] < 1:
+        name += f"DD{round(p['dd_limit'] * 100)}"
+    return name
 
 
 # ----------------------------------------------------------------------
@@ -285,7 +307,8 @@ def run(m: Market, p: dict, capital: float) -> Result:
             amount = shares * price
             cash -= amount + fee(amount, False, d)
             entry_hfq: float = b.cols["open_hfq"][i] * (1 + SLIPPAGE)
-            pos[sym] = Position(shares, price, entry_hfq, k, entry_hfq - p["atr_mult"] * atr, entry_hfq,
+            stop: float = entry_hfq - p["atr_mult"] * atr if p["atr_mult"] > 0 else 0.0
+            pos[sym] = Position(shares, price, entry_hfq, k, stop, entry_hfq,
                                 last_hfq=entry_hfq)
             trades.append({"date": d, "vt_symbol": sym, "side": "买", "reason": "", "amount": amount,
                            "ret": 0.0, "held": 0})
@@ -346,7 +369,7 @@ def run(m: Market, p: dict, capital: float) -> Result:
         # 5. 收盘后选次日买入
         if k >= pause_until and m.ok.get(d, False):
             slots: int = p["max_pos"] - (len(pos) - sum(1 for s in pending_sell if s in pos))
-            for sym, vr, rsi, atr in m.candidates.get(d, []):
+            for sym, vr, rsi, atr in RANKERS[p["rank"]](m.candidates.get(d, [])):
                 if slots <= 0:
                     break
                 if vr <= p["vol_mult"] or rsi >= p["rsi_cap"] or sym in pos or cooldown.get(sym, -1) > k:
@@ -381,6 +404,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--first-oos-year", type=int, default=2017)
     p.add_argument("--capital", type=float, default=100_000, help="策略总资金（用户定为 10 万）")
     p.add_argument("--single", action="store_true", help="只用方案原始参数跑一遍")
+    p.add_argument("--wide", action="store_true", help="用 WIDE_GRID（含排序方式、是否用 ATR 止损和组合清仓）")
     p.add_argument("--check-lookahead", default="", metavar="CUT",
                    help="截断测试：数据截到 CUT 与截到 --end 各跑一遍，CUT 之前每天的候选与净值必须完全一致")
     return p.parse_args()
@@ -426,8 +450,9 @@ def main() -> int:
     print(f"[{datetime.now():%H:%M:%S}] {len(m.days)} 个交易日，候选信号 {sum(map(len, m.candidates.values())):,} 个，"
           f"涉及 {len(m.bars)} 只股票", flush=True)
 
+    grid: dict[str, list] = WIDE_GRID if args.wide else GRID
     combos: list[dict] = [SPEC] if args.single else [
-        {**SPEC, **dict(zip(GRID, values, strict=True))} for values in itertools.product(*GRID.values())
+        {**SPEC, **dict(zip(grid, values, strict=True))} for values in itertools.product(*grid.values())
     ]
     frames: list[pl.DataFrame] = []
     for n, p in enumerate(combos, 1):
@@ -443,7 +468,8 @@ def main() -> int:
             print(f"    方案原始参数：{ts}", flush=True)
 
     df = pl.concat(frames)
-    df.write_parquet(out / ("spec_daily.parquet" if args.single else "grid_daily.parquet"))
+    df.write_parquet(out / ("spec_daily.parquet" if args.single else
+                            "wide_daily.parquet" if args.wide else "grid_daily.parquet"))
     yearly = yearly_returns(df, args.capital)
     with pl.Config(tbl_rows=30, tbl_cols=20, tbl_width_chars=200, float_precision=4, tbl_hide_dataframe_shape=True):
         spec_name = param_name(SPEC)

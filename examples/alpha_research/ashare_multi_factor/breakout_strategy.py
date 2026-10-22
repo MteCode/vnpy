@@ -61,7 +61,7 @@ from walkforward_params import chained_daily, rebase, select_by_year, summarize,
 COLUMNS: list[str] = [
     "date", "vt_symbol", "board", "is_st", "suspended", "list_days", "volume",
     "open", "close", "up_limit", "down_limit",
-    "open_hfq", "high_hfq", "low_hfq", "close_hfq",
+    "open_hfq", "high_hfq", "low_hfq", "close_hfq", "circ_mv",
 ]
 CHINEXT_INDEX: str = "399006.SZ"
 # 股票池：沪深主板 + 创业板，剔除科创板、北交所（ST 另按时点剔除）
@@ -97,10 +97,36 @@ WIDE_GRID: dict[str, list] = {
     "mkt_exit": [0, 1, 3],
 }
 
+def rank_combo(c: list[tuple]) -> list[tuple]:
+    """低波动、大市值、离 20 日线近，三项排名相加"""
+    if len(c) < 2:
+        return c
+    score: dict[int, int] = dict.fromkeys(range(len(c)), 0)
+    for key in (lambda x: x[4], lambda x: -x[5], lambda x: x[6]):
+        for r, i in enumerate(sorted(range(len(c)), key=lambda i: key(c[i]))):
+            score[i] += r
+    return [c[i] for i in sorted(range(len(c)), key=lambda i: score[i])]
+
+
+# 同一天候选多于空位时的挑选顺序
 RANKERS = {
     "vol_desc": lambda c: sorted(c, key=lambda x: -x[1]),
     "vol_asc": lambda c: sorted(c, key=lambda x: x[1]),
     "rsi_asc": lambda c: sorted(c, key=lambda x: x[2]),
+    "lowvol": lambda c: sorted(c, key=lambda x: x[4]),         # ATR/价格 低的优先
+    "bigcap": lambda c: sorted(c, key=lambda x: -x[5]),        # 流通市值大的优先
+    "combo": rank_combo,
+}
+
+# 第二轮：大盘退出不用（收益最高）；加入低波动、大市值、综合排序，不创新高天数与持有上限放宽
+WIDE2_GRID: dict[str, list] = {
+    "vol_mult": [1.5, 2.0],
+    "rank": ["vol_desc", "rsi_asc", "lowvol", "bigcap", "combo"],
+    "atr_mult": [2.0, 3.0, 0.0],
+    "dd_limit": [0.15, 1.0],
+    "trail_start": [0.20, 0.30],
+    "nh_days": [10, 20, 40, 60],
+    "max_hold": [60, 120],
 }
 
 
@@ -113,6 +139,8 @@ def param_name(p: dict) -> str:
         name += f"DD{round(p['dd_limit'] * 100)}"
     if p["mkt_exit"]:
         name += f"M{p['mkt_exit']}"
+    if p["max_hold"] != 60:
+        name += f"H{p['max_hold']}"
     return name
 
 
@@ -145,6 +173,7 @@ def add_indicators(df: pl.DataFrame) -> pl.DataFrame:
         (pl.col("volume") / pl.col("volume").rolling_mean(20).shift(1).over(g)).alias("vol_ratio"),
         c.shift(1).over(g).alias("prev_close"),
     )
+    df = df.with_columns((c / pl.col("ma20") - 1).alias("bias20"))
     diff = (c - pl.col("prev_close")).fill_null(0.0)
     tr = pl.max_horizontal(
         pl.col("high_hfq") - pl.col("low_hfq"),
@@ -199,7 +228,7 @@ class SymbolBars:
 class Market:
     days: list[date]
     ok: dict[date, bool]
-    candidates: dict[date, list[tuple]]       # (vt_symbol, vol_ratio, rsi, atr)，按量比降序
+    candidates: dict[date, list[tuple]]       # (vt_symbol, vol_ratio, rsi, atr, natr, circ_mv, bias20)，按量比降序
     bars: dict[str, SymbolBars]
     last_day: dict[str, int]
     below: dict[date, int] = field(default_factory=dict)     # 创业板指连续收在 20 日线下方的天数
@@ -214,11 +243,12 @@ def build_market(start: date, end: date, clean: Path, tushare: Path) -> Market:
         & (pl.col("close_hfq") > pl.col("ma20"))
         & (pl.col("vol_ratio") > min(GRID["vol_mult"])) & pl.col("rsi").is_not_null() & pl.col("atr").is_not_null()
         & (pl.col("list_days") >= 365) & ~pl.col("is_st")
-    ).select(["date", "vt_symbol", "vol_ratio", "rsi", "atr"]).sort(["date", "vol_ratio"], descending=[False, True])
+    ).select(["date", "vt_symbol", "vol_ratio", "rsi", "atr", (pl.col("atr") / pl.col("close_hfq")).alias("natr"),
+              pl.col("circ_mv").fill_null(0.0), "bias20"]).sort(["date", "vol_ratio"], descending=[False, True])
 
     candidates: dict[date, list[tuple]] = {}
-    for d, s, v, r, a in cand.iter_rows():
-        candidates.setdefault(d, []).append((s, v, r, a))
+    for d, *row in cand.iter_rows():
+        candidates.setdefault(d, []).append(tuple(row))
 
     syms: list[str] = cand["vt_symbol"].unique().to_list()
     sub = df.filter(pl.col("vt_symbol").is_in(syms) & (pl.col("date") >= start)).with_columns(
@@ -390,7 +420,7 @@ def run(m: Market, p: dict, capital: float) -> Result:
         # 5. 收盘后选次日买入
         if k >= pause_until and m.ok.get(d, False):
             slots: int = p["max_pos"] - (len(pos) - sum(1 for s in pending_sell if s in pos))
-            for sym, vr, rsi, atr in RANKERS[p["rank"]](m.candidates.get(d, [])):
+            for sym, vr, rsi, atr, *_ in RANKERS[p["rank"]](m.candidates.get(d, [])):
                 if slots <= 0:
                     break
                 if vr <= p["vol_mult"] or rsi >= p["rsi_cap"] or sym in pos or cooldown.get(sym, -1) > k:
@@ -426,6 +456,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--capital", type=float, default=100_000, help="策略总资金（用户定为 10 万）")
     p.add_argument("--single", action="store_true", help="只用方案原始参数跑一遍")
     p.add_argument("--wide", action="store_true", help="用 WIDE_GRID（含排序方式、是否用 ATR 止损和组合清仓）")
+    p.add_argument("--wide2", action="store_true", help="用 WIDE2_GRID（低波动/大市值排序、更长持有）")
     p.add_argument("--check-lookahead", default="", metavar="CUT",
                    help="截断测试：数据截到 CUT 与截到 --end 各跑一遍，CUT 之前每天的候选与净值必须完全一致")
     return p.parse_args()
@@ -471,7 +502,7 @@ def main() -> int:
     print(f"[{datetime.now():%H:%M:%S}] {len(m.days)} 个交易日，候选信号 {sum(map(len, m.candidates.values())):,} 个，"
           f"涉及 {len(m.bars)} 只股票", flush=True)
 
-    grid: dict[str, list] = WIDE_GRID if args.wide else GRID
+    grid: dict[str, list] = WIDE2_GRID if args.wide2 else WIDE_GRID if args.wide else GRID
     combos: list[dict] = [SPEC] if args.single else [
         {**SPEC, **dict(zip(grid, values, strict=True))} for values in itertools.product(*grid.values())
     ]
@@ -489,7 +520,7 @@ def main() -> int:
             print(f"    方案原始参数：{ts}", flush=True)
 
     df = pl.concat(frames)
-    df.write_parquet(out / ("spec_daily.parquet" if args.single else
+    df.write_parquet(out / ("spec_daily.parquet" if args.single else "wide2_daily.parquet" if args.wide2 else
                             "wide_daily.parquet" if args.wide else "grid_daily.parquet"))
     yearly = yearly_returns(df, args.capital)
     with pl.Config(tbl_rows=30, tbl_cols=20, tbl_width_chars=200, float_precision=4, tbl_hide_dataframe_shape=True):

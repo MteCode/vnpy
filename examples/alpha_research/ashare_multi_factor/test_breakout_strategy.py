@@ -32,7 +32,7 @@ def market(open_: list[float], low: list[float], close: list[float], up: float =
         "is_st": np.zeros(n, dtype=bool),
     }
     bars = {"A.SSE": SymbolBars(np.array([epoch(d) for d in DAYS]), cols)}
-    return Market(DAYS, dict.fromkeys(DAYS, True), {DAYS[0]: [("A.SSE", 3.0, 50.0, 1.0)]}, bars,
+    return Market(DAYS, dict.fromkeys(DAYS, True), {DAYS[0]: [("A.SSE", 3.0, 50.0, 1.0, 0.03, 1e5, 0.05)]}, bars,
                   {"A.SSE": epoch(DAYS[-1])})
 
 
@@ -87,3 +87,10 @@ def test_market_exit_sells_all_next_open() -> None:
     sells = [t for t in run(m, {**SPEC, "mkt_exit": 1}, 100_000).trades if t["side"] == "卖"]
     assert sells and sells[0]["reason"] == "大盘跌破20日线" and sells[0]["date"] == DAYS[3]
     assert not [t for t in run(m, SPEC, 100_000).trades if t["side"] == "卖"], "不开大盘退出时不卖"
+
+
+def test_combo_rank_prefers_low_vol_big_cap_near_ma() -> None:
+    from breakout_strategy import rank_combo
+    good = ("G", 2.0, 60.0, 1.0, 0.02, 9e6, 0.03)
+    bad = ("B", 2.0, 60.0, 1.0, 0.08, 1e5, 0.20)
+    assert [c[0] for c in rank_combo([bad, good])] == ["G", "B"]

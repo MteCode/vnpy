@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
 from download_common import filter_boards, parse_boards           # noqa: E402
 from st_filter import filter_st_next_day, require_st_periods, st_symbols_on   # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine     # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -164,7 +165,7 @@ def run_one(
     # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
     signal: pl.DataFrame = filter_st_next_day(lab.load_signal(name), periods)
 
-    engine = BacktestingEngine(lab)
+    engine = AShareBacktestingEngine(lab, st_periods=periods)
     engine.set_parameters(
         vt_symbols=vt_symbols,
         interval=Interval.DAILY,
@@ -179,6 +180,7 @@ def run_one(
     engine.run_backtesting()
     engine.calculate_result()
     stats: dict = engine.calculate_statistics()
+    logger.info(f"{name} 未成交（按实盘规则撤单）：{engine.rejects}")
 
     st_hits, buy_count, hits = count_st_buys(engine, periods)
 
@@ -199,6 +201,7 @@ def run_one(
         "min_balance": float(daily["balance"].min()),
         "stop_loss_count": engine.strategy.risk.stop_loss_count,
         "halt_count": engine.strategy.risk.halt_count,
+        "rejects": dict(engine.rejects),
     }
 
 

@@ -36,6 +36,7 @@ from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
 from compare_signals import count_st_buys                         # noqa: E402
 from download_common import filter_boards, parse_boards           # noqa: E402
 from st_filter import filter_st_next_day, require_st_periods      # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine            # noqa: E402
 
 NO_PORTFOLIO: dict = {"max_drawdown": -1.0, "reduce_drawdown": -1.0}
 
@@ -173,7 +174,7 @@ def main() -> int:
     for s in starts:
         start_dt: datetime = datetime.combine(s, datetime.min.time())
         for name, setting in variants.items():
-            engine = BacktestingEngine(lab)
+            engine = AShareBacktestingEngine(lab, st_periods=periods)
             engine.set_parameters(vt_symbols=syms, interval=Interval.DAILY, start=start_dt, end=end,
                                   capital=args.capital, annual_days=242)
             engine.add_strategy(AShareMultiFactorStrategy, dict(setting), signal)

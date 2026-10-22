@@ -300,6 +300,21 @@ def save_contract_settings(
     logger.info(f"已写入{len(vt_symbols)}个合约的交易参数")
 
 
+def is_stock_symbol(vt_symbol: str) -> bool:
+    """是不是个股（排除指数）：沪市 6 开头，深市 00/30 开头，北交所全部"""
+    symbol, exchange_str = vt_symbol.split(".")
+    if exchange_str == Exchange.SSE.value:
+        return symbol.startswith("6")
+    if exchange_str == Exchange.SZSE.value:
+        return symbol.startswith(("00", "30"))
+    return exchange_str == Exchange.BSE.value
+
+
+def lab_stock_symbols(lab: AlphaLab) -> list[str]:
+    """实验室里有日线文件的全部个股，含已退市的"""
+    return sorted(s for s in (p.stem for p in lab.daily_path.glob("*.parquet")) if is_stock_symbol(s))
+
+
 def build_universe_components(
     lab: AlphaLab,
     vt_symbols: list[str],

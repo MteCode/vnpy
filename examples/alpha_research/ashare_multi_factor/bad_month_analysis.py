@@ -17,7 +17,6 @@ import polars as pl
 from vnpy.trader.constant import Interval
 
 from vnpy.alpha import AlphaLab
-from vnpy.alpha.strategy import BacktestingEngine
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -26,6 +25,7 @@ from ashare_strategy import AShareMultiFactorStrategy                 # noqa: E4
 from compare_signals import parse_overrides                           # noqa: E402
 from download_common import filter_boards, parse_boards               # noqa: E402
 from st_filter import filter_st_next_day, require_st_periods          # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine              # noqa: E402
 
 INDEXES: dict[str, str] = {"000300.SH": "沪深300", "000905.SH": "中证500", "000852.SH": "中证1000",
                            "932000.CSI": "中证2000"}
@@ -44,11 +44,11 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def run_backtest(args: argparse.Namespace, lab: AlphaLab) -> BacktestingEngine:
+def run_backtest(args: argparse.Namespace, lab: AlphaLab) -> AShareBacktestingEngine:
     periods = require_st_periods(args.lab)
     signal = filter_st_next_day(lab.load_signal(args.signal), periods)
     syms = filter_boards(lab.load_component_symbols("ASHARE", args.start, args.end), parse_boards("star,bse"))
-    e = BacktestingEngine(lab)
+    e = AShareBacktestingEngine(lab, st_periods=periods)
     e.set_parameters(vt_symbols=syms, interval=Interval.DAILY, start=datetime.strptime(args.start, "%Y-%m-%d"),
                      end=datetime.strptime(args.end, "%Y-%m-%d"), capital=200_000, annual_days=242)
     e.add_strategy(AShareMultiFactorStrategy, parse_overrides(args.set), signal)

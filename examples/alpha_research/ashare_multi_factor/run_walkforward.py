@@ -130,11 +130,21 @@ def run_folds(dataset: AShareMultiFactor, args: argparse.Namespace) -> tuple[pl.
 
     last_year: int = int(args.end[:4])
 
+    # 训练集末尾剔除标签还没走完的日子。标签是 t+1 到 t+1+h 日的收益，
+    # 当年第一个信号日收盘时，上一年最后 h 个交易日的标签要用到当年的价格，
+    # 实盘那天还看不到。多剔一天留余量
+    purge: int = dataset.label_horizon + 1
+    days: list = dataset.infer_df["datetime"].unique().sort().to_list()
+
     signals: list[pl.DataFrame] = []
     weight_records: list[dict] = []
 
     for year in range(args.first_oos_year, last_year + 1):
-        train_end: str = f"{year - 1}-12-31"
+        before: list = [d for d in days if d.year < year]
+        if len(before) <= purge:
+            logger.warning(f"{year}年之前的交易日不足，跳过")
+            continue
+        train_end: str = before[-1 - purge].strftime("%Y-%m-%d")
         train_start: str = args.start if not args.window else f"{year - args.window}-01-01"
 
         if train_start >= train_end:

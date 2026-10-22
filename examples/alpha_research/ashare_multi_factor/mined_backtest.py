@@ -36,6 +36,7 @@ from ashare_strategy import AShareMultiFactorStrategy             # noqa: E402
 from compare_signals import count_st_buys, yearly_returns         # noqa: E402
 from download_common import filter_boards, parse_boards           # noqa: E402
 from st_filter import filter_st_next_day, require_st_periods      # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine            # noqa: E402
 
 PERIODS: dict[str, tuple[str, str]] = {
     "valid": ("2021-01-01", "2022-12-31"),
@@ -88,7 +89,9 @@ class Market:
         return engine
 
     def run(self, signal: pl.DataFrame, setting: dict, periods: pl.DataFrame) -> dict:
-        engine: BacktestingEngine = self.new_engine()
+        engine = AShareBacktestingEngine(self.lab, st_periods=periods)
+        engine.set_parameters(vt_symbols=self.vt_symbols, interval=Interval.DAILY, start=self.start,
+                              end=self.end, capital=self.capital, annual_days=242)
         engine.add_strategy(AShareMultiFactorStrategy, setting, signal)
         engine.history_data, engine.dts = self.history_data, self.dts      # 只读，共用
 

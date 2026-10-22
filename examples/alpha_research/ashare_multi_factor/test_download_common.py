@@ -272,3 +272,12 @@ def test_qmt_deadline_refuses_trading_hours() -> None:
     # 周六白天、或者显式 force，都放行
     assert qmt_deadline("08:30", now=datetime(2026, 10, 17, 11, 0)) == datetime(2026, 10, 18, 8, 30)
     assert qmt_deadline("08:30", force=True, now=datetime(2026, 10, 16, 11, 0)) == datetime(2026, 10, 17, 8, 30)
+
+
+def test_is_stock_symbol_excludes_indexes() -> None:
+    from download_common import is_stock_symbol
+
+    assert is_stock_symbol("600000.SSE") and is_stock_symbol("688981.SSE")
+    assert is_stock_symbol("000001.SZSE") and is_stock_symbol("300750.SZSE") and is_stock_symbol("302132.SZSE")
+    assert not is_stock_symbol("000300.SSE") and not is_stock_symbol("000951.SSE")
+    assert not is_stock_symbol("399006.SZSE")

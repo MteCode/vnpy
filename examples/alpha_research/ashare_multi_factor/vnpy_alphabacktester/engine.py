@@ -9,6 +9,7 @@ Alpha回测引擎
 这样调策略参数和风控参数能在几秒内看到结果。
 """
 
+import gc
 import sys
 import traceback
 from datetime import datetime
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from ashare_strategy import AShareMultiFactorStrategy     # noqa: E402
 from download_common import Board, filter_boards          # noqa: E402
 from st_filter import filter_st_next_day, require_st_periods    # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine          # noqa: E402
 
 
 APP_NAME = "AlphaBacktester"
@@ -194,7 +196,6 @@ class AlphaBacktesterEngine(BaseEngine):
 
     def _do_backtesting(self, setting: dict) -> None:
         """实际的回测流程"""
-        from vnpy.alpha.strategy import BacktestingEngine
 
         # 读取已保存的信号
         signal_name: str = setting["signal_name"]
@@ -207,7 +208,8 @@ class AlphaBacktesterEngine(BaseEngine):
         # 剔除 ST 是硬性条件：信号日是 ST 的、以及成交日（下一个交易日）戴帽的都不能买。
         # 信号生产时只剔了信号日当天的 ST，次日戴帽的会在成交日买进来。没有 ST 数据直接报错
         before: int = signal.height
-        signal = filter_st_next_day(signal, require_st_periods(self.lab.lab_path))
+        periods = require_st_periods(self.lab.lab_path)
+        signal = filter_st_next_day(signal, periods)
         self.write_log(f"按时点剔除 ST（含成交日戴帽）：{before - signal.height} 行")
 
         sig_start: str = str(signal["datetime"].min())[:10]
@@ -254,7 +256,8 @@ class AlphaBacktesterEngine(BaseEngine):
         self.write_log(f"股票池共{len(vt_symbols)}只，开始加载历史数据")
 
         # 配置回测引擎
-        engine = BacktestingEngine(self.lab)
+        # 撮合按 A 股实盘规则：停牌不成交、开盘涨停买不到、开盘跌停卖不掉、开盘价加滑点、最低 5 元佣金
+        engine = AShareBacktestingEngine(self.lab, slippage=setting.get("slippage", 0.001), st_periods=periods)
 
         engine.set_parameters(
             vt_symbols=vt_symbols,
@@ -274,6 +277,13 @@ class AlphaBacktesterEngine(BaseEngine):
         engine.calculate_result()
 
         self.statistics = engine.calculate_statistics()
+
+        # 原始K线只在回放时用。全市场 8 年约千万根 BarData，占 10GB 上下，
+        # 留着会一直压在常驻的实盘进程里（图表和详细报告只用逐日结果和成交）
+        engine.history_data = {}
+        engine.dts = set()
+        gc.collect()
+
         self.backtesting_engine = engine
         self.last_setting = setting
 
@@ -283,6 +293,7 @@ class AlphaBacktesterEngine(BaseEngine):
             f"个股止盈{risk.take_profit_count + risk.trail_count}次，"
             f"组合回撤清仓{risk.halt_count}次"
         )
+        self.write_log("未成交（按实盘规则撤单）：" + "，".join(f"{k}{v}次" for k, v in engine.rejects.items()))
 
     # ------------------------------------------------------------------
     # 结果读取

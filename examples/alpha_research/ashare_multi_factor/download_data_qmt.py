@@ -55,6 +55,7 @@ from download_common import (
     check_adjusted_bars,
     save_contract_settings,
     build_universe_components,
+    lab_stock_symbols,
     report_result,
 )
 
@@ -347,8 +348,11 @@ def main() -> None:
         failed.append(args.index)
 
     # 6. 全市场模式下，用每只股票实际的K线起止日期界定股票池
+    #    板块只列当前上市的股票。只用它重建，已退市的会从历史月份里消失，
+    #    回测就只剩活下来的股票（幸存者偏差）。所以并上实验室里已有日线的全部个股
     if args.universe == "all":
-        components: dict[str, list[str]] = build_universe_components(lab, vt_symbols, universe_key)
+        universe: list[str] = sorted(set(vt_symbols) | set(lab_stock_symbols(lab)))
+        components: dict[str, list[str]] = build_universe_components(lab, universe, universe_key)
         if components:
             lab.save_component_data(universe_key, components)
 

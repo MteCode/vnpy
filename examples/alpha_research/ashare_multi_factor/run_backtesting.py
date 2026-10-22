@@ -53,7 +53,8 @@ from ashare_dataset import AShareMultiFactor, FACTOR_DIRECTIONS     # noqa: E402
 from download_common import Board, filter_boards, parse_boards       # noqa: E402
 from ashare_strategy import AShareMultiFactorStrategy               # noqa: E402
 from factor_signal import calculate_composite_signal                # noqa: E402
-from st_filter import apply_st_filter                               # noqa: E402
+from st_filter import apply_st_filter, load_st_periods              # noqa: E402
+from ashare_backtesting import AShareBacktestingEngine              # noqa: E402
 
 
 # 因子最长回看窗口为120个交易日，额外多加载一段历史数据用于预热
@@ -292,7 +293,8 @@ def run_backtesting(
     args: argparse.Namespace
 ) -> BacktestingEngine:
     """执行策略回测"""
-    engine = BacktestingEngine(lab)
+    # 撮合按 A 股实盘规则：停牌不成交、开盘涨停买不到、开盘跌停卖不掉、开盘价加滑点
+    engine = AShareBacktestingEngine(lab, st_periods=load_st_periods(args.lab))
 
     engine.set_parameters(
         vt_symbols=component_symbols,

@@ -78,3 +78,12 @@ def test_delisted_position_is_closed() -> None:
     m.last_day["A.SSE"] = int(b.days[2])
     sells = [t for t in run(m, SPEC, 100_000).trades if t["side"] == "卖"]
     assert sells and sells[0]["reason"] == "退市" and sells[0]["date"] == DAYS[3]
+
+
+def test_market_exit_sells_all_next_open() -> None:
+    """创业板指收在 20 日线下方当天收盘决定，次日开盘清仓"""
+    m = market(open_=[10, 11, 11, 11, 11, 11], low=[10, 11, 11, 11, 11, 11], close=[10, 11, 11, 11, 11, 11])
+    m.below = {DAYS[2]: 1}
+    sells = [t for t in run(m, {**SPEC, "mkt_exit": 1}, 100_000).trades if t["side"] == "卖"]
+    assert sells and sells[0]["reason"] == "大盘跌破20日线" and sells[0]["date"] == DAYS[3]
+    assert not [t for t in run(m, SPEC, 100_000).trades if t["side"] == "卖"], "不开大盘退出时不卖"

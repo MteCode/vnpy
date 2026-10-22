@@ -72,7 +72,7 @@ SLIPPAGE: float = 0.001
 SPEC: dict = {
     "vol_mult": 1.5, "rsi_cap": 85.0, "atr_mult": 2.0, "trail_start": 0.30, "trail_drop": 0.08,
     "nh_days": 10, "max_hold": 60, "max_pos": 5, "size": 0.20, "dd_limit": 0.15, "pause_days": 5,
-    "cooldown": 10, "rank": "vol_desc",
+    "cooldown": 10, "rank": "vol_desc", "mkt_exit": 0,
 }
 
 # 选参网格：只动方案里含糊或明显影响收益的几项，其余保持原方案
@@ -93,6 +93,8 @@ WIDE_GRID: dict[str, list] = {
     "dd_limit": [0.15, 1.0],              # 1.0 = 不用组合回撤清仓
     "trail_start": [0.20, 0.30],
     "nh_days": [10, 20, 40],
+    # 大盘退出：创业板指连续 N 天收在 20 日线下方，次日开盘清仓（0 = 不用；1 = 一跌破就清）
+    "mkt_exit": [0, 1, 3],
 }
 
 RANKERS = {
@@ -109,6 +111,8 @@ def param_name(p: dict) -> str:
         name += f"R{p['rank']}"
     if p["dd_limit"] < 1:
         name += f"DD{round(p['dd_limit'] * 100)}"
+    if p["mkt_exit"]:
+        name += f"M{p['mkt_exit']}"
     return name
 
 
@@ -158,14 +162,26 @@ def add_indicators(df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def market_ok(tushare: Path) -> dict[date, bool]:
-    """创业板指收盘是否在 20 日均线之上（当天收盘可知）"""
+def market_state(tushare: Path) -> tuple[dict[date, bool], dict[date, int]]:
+    """
+    创业板指（当天收盘可知）：是否收在 20 日均线之上；连续收在 20 日线下方的天数
+    """
     idx = (pl.read_parquet(tushare / "index_daily" / "index_daily.parquet")
            .filter(pl.col("ts_code") == CHINEXT_INDEX)
            .select(pl.col("trade_date").str.to_date("%Y%m%d").alias("date"), pl.col("close"))
            .sort("date")
            .with_columns((pl.col("close") > pl.col("close").rolling_mean(20)).fill_null(False).alias("ok")))
-    return dict(zip(idx["date"].to_list(), idx["ok"].to_list(), strict=True))
+    ok: dict[date, bool] = dict(zip(idx["date"].to_list(), idx["ok"].to_list(), strict=True))
+    below: dict[date, int] = {}
+    n: int = 0
+    for d, flag in ok.items():
+        n = 0 if flag else n + 1
+        below[d] = n
+    return ok, below
+
+
+def market_ok(tushare: Path) -> dict[date, bool]:
+    return market_state(tushare)[0]
 
 
 @dataclass
@@ -186,6 +202,7 @@ class Market:
     candidates: dict[date, list[tuple]]       # (vt_symbol, vol_ratio, rsi, atr)，按量比降序
     bars: dict[str, SymbolBars]
     last_day: dict[str, int]
+    below: dict[date, int] = field(default_factory=dict)     # 创业板指连续收在 20 日线下方的天数
 
 
 def build_market(start: date, end: date, clean: Path, tushare: Path) -> Market:
@@ -215,7 +232,8 @@ def build_market(start: date, end: date, clean: Path, tushare: Path) -> Market:
         last_day[sym] = int(part["day"][-1])
 
     days: list[date] = sorted(df.filter((pl.col("date") >= start) & (pl.col("date") <= end))["date"].unique().to_list())
-    return Market(days, market_ok(tushare), candidates, bars, last_day)
+    ok, below = market_state(tushare)
+    return Market(days, ok, candidates, bars, last_day, below)
 
 
 # ----------------------------------------------------------------------
@@ -345,7 +363,10 @@ def run(m: Market, p: dict, capital: float) -> Result:
         peak_equity = max(peak_equity, equity)
 
         # 4. 收盘后决定次日的卖出
-        if equity < peak_equity * (1 - p["dd_limit"]):
+        if p["mkt_exit"] and m.below.get(d, 0) >= p["mkt_exit"]:
+            for sym in pos:
+                pending_sell.setdefault(sym, "大盘跌破20日线")
+        elif equity < peak_equity * (1 - p["dd_limit"]):
             for sym in pos:
                 pending_sell.setdefault(sym, "组合回撤清仓")
             pause_until = k + 1 + p["pause_days"]

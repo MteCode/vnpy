@@ -116,6 +116,44 @@ class AShareBacktestingEngine(BacktestingEngine):
         return fee
 
     # ------------------------------------------------------------------
+    def new_bars(self, dt: datetime) -> None:
+        """
+        推送当天K线；撮合之前先调用策略的 on_open（若有）
+
+        实盘 09:31 用开盘后的价格做止损止盈检查并当场下单。on_open 里发的委托
+        在随后的 cross_order 中按当天开盘价撮合。on_open 只应使用开盘价：
+        当天的最高、最低、收盘此刻还未发生。其余流程与父类相同。
+        """
+        self.datetime = dt
+
+        bars: dict[str, BarData] = {}
+        for vt_symbol in self.vt_symbols:
+            last_bar: BarData | None = self.bars.get(vt_symbol)
+            if last_bar and last_bar.close_price:
+                self.pre_closes[vt_symbol] = last_bar.close_price
+
+            bar: BarData | None = self.history_data.get((dt, vt_symbol))
+            if bar:
+                self.bars[vt_symbol] = bar
+                bars[vt_symbol] = bar
+            elif vt_symbol in self.bars:
+                old: BarData = self.bars[vt_symbol]
+                self.bars[vt_symbol] = BarData(
+                    symbol=old.symbol, exchange=old.exchange, datetime=dt,
+                    open_price=old.close_price, high_price=old.close_price,
+                    low_price=old.close_price, close_price=old.close_price,
+                    gateway_name=old.gateway_name,
+                )
+
+        on_open = getattr(self.strategy, "on_open", None)
+        if on_open:
+            on_open(bars)
+
+        self.cross_order()
+        self.strategy.on_bars(bars)
+
+        self.update_daily_close(self.bars, dt)
+
     def cross_order(self) -> None:
         """按 A 股实盘规则撮合，未成交的委托当天撤单"""
         day: date = self.datetime.date()

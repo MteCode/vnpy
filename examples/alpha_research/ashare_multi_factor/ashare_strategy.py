@@ -85,6 +85,10 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # 止损/止盈卖出后次日就用腾出的现金补仓（默认等到下一个调仓日；2024-01 实测止损后
     # 空仓两天错过反弹、再在调仓日一次满仓买回）。0 为不启用
     refill_after_exit: int = 0
+    # 止损止盈的判断时点。1 = 用当天开盘价判断、当天开盘卖出，与实盘 09:31 用最新价检查一致
+    # （开盘价 09:30 即可知，不是未来函数；需配合 AShareBacktestingEngine 的开盘回调）；
+    # 0 = 用收盘价判断、次日开盘卖出（旧口径，隔夜跳空要晚一天才卖）
+    exit_at_open: int = 1
 
     # ---------------- 交易成本参数 ----------------
     open_rate: float = 0.0005           # 买入费率（佣金）
@@ -101,6 +105,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         self.stop_bars: list[int] = []                      # 触发止损的K线序号（止损扎堆判断用）
         self.pause_until: int = -1                          # 暂停开仓到第几根K线
         self.refill_at: int = -1                            # 止损止盈后在第几根K线补仓
+        self.opened: bool = False                           # 本根K线是否已经过开盘回调（引擎不支持时退回收盘口径）
         self.market_rets: list[float] = []                  # 全市场个股日收益中位数（市场宽度）
         self.buy_log: list[tuple[int, str]] = []            # (K线序号, 代码)：买入的决定，供核对用
         self.pre_closes: dict[str, float] = {}              # 个股上一交易日收盘价
@@ -193,10 +198,11 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 elif self.refill_after_exit and self.bar_count == self.refill_at:
                     self.execute_buy(bars, signal)
 
-                # 个股止损、止盈每日检查，优先级高于调仓
+                # 个股止损、止盈每日检查，优先级高于调仓（开盘口径时已在 on_open 里做过）
                 before: int = len(self.exit_symbols)
-                self.check_stop_loss(bars)
-                self.check_take_profit(bars)
+                if not (self.exit_at_open and self.opened):
+                    self.check_stop_loss(bars)
+                    self.check_take_profit(bars)
                 if self.refill_after_exit and len(self.exit_symbols) > before:
                     # 卖单次日开盘成交，再下一根K线用到账现金补仓（与调仓"先卖后买"一致）
                     self.refill_at = self.bar_count + 1
@@ -208,6 +214,8 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
             self.execute_trading(bars, price_add=self.price_add)
 
+        self.opened = False
+
         # 记录当日收盘价，用于下一交易日的涨跌停判断
         for vt_symbol, bar in bars.items():
             if bar.close_price:
@@ -216,8 +224,31 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # ------------------------------------------------------------------
     # 风控
     # ------------------------------------------------------------------
-    def check_stop_loss(self, bars: dict[str, BarData]) -> None:
-        """个股止损检查"""
+    def on_open(self, bars: dict[str, BarData]) -> None:
+        """
+        开盘回调（AShareBacktestingEngine 在当天撮合之前调用）
+
+        与实盘一致：用当天开盘价检查止损止盈，触发的当天开盘卖出。
+        这里只能用开盘价和此前的数据：此刻当天的最高、最低、收盘都还不知道。
+        此时的持仓都是前几天买的，满足 T+1。开盘跌停卖不掉的由引擎撤单，
+        卖出意图留在 exit_symbols 里，收盘后照常落实、次日开盘再卖。
+        """
+        if not self.exit_at_open:
+            return
+
+        self.opened = True
+        before: set[str] = set(self.exit_symbols)
+        self.check_stop_loss(bars, "open_price")
+        self.check_take_profit(bars, "open_price")
+
+        for vt_symbol in self.exit_symbols - before:
+            volume: float = self.get_pos(vt_symbol)
+            bar: BarData | None = bars.get(vt_symbol)
+            if volume > 0 and bar:
+                self.sell(vt_symbol, bar.open_price * (1 - self.price_add), volume)
+
+    def check_stop_loss(self, bars: dict[str, BarData], field: str = "close_price") -> None:
+        """个股止损检查（field：用开盘价还是收盘价判断）"""
         if (self.hold_days and len(self.market_rets) >= self.hold_days
                 and sum(self.market_rets[-self.hold_days:]) < self.hold_floor):
             return
@@ -227,33 +258,35 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 continue
 
             bar: BarData | None = bars.get(vt_symbol)
-            if not bar or not bar.close_price:
+            price: float = getattr(bar, field) if bar else 0.0
+            if not price:
                 continue
 
             entry_price: float = self.entry_prices.get(vt_symbol, 0)
 
-            if not self.risk.check_stop_loss(bar.close_price, entry_price):
+            if not self.risk.check_stop_loss(price, entry_price):
                 continue
 
             self.exit_symbols.add(vt_symbol)
             self.stop_bars.append(self.bar_count)
             self.write_log(
                 f"触发止损 {vt_symbol} 成本{entry_price:.2f} "
-                f"现价{bar.close_price:.2f} 浮亏{bar.close_price / entry_price - 1:.2%}"
+                f"现价{price:.2f} 浮亏{price / entry_price - 1:.2%}"
             )
 
-    def check_take_profit(self, bars: dict[str, BarData]) -> None:
+    def check_take_profit(self, bars: dict[str, BarData], field: str = "close_price") -> None:
         """个股止盈检查（固定止盈与移动止盈），卖出后 reentry_days 内不再买回"""
         for vt_symbol in self.get_pos_symbols():
             if vt_symbol in self.exit_symbols:
                 continue
 
             bar: BarData | None = bars.get(vt_symbol)
-            if not bar or not bar.close_price:
+            price: float = getattr(bar, field) if bar else 0.0
+            if not price:
                 continue
 
             entry_price: float = self.entry_prices.get(vt_symbol, 0)
-            reason: str = self.risk.check_take_profit(bar.close_price, entry_price,
+            reason: str = self.risk.check_take_profit(price, entry_price,
                                                       self.peak_prices.get(vt_symbol, 0))
             if not reason:
                 continue
@@ -264,7 +297,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             self.exit_log.append((self.bar_count, vt_symbol))
             self.write_log(
                 f"触发{reason} {vt_symbol} 成本{entry_price:.2f} 最高{self.peak_prices.get(vt_symbol, 0):.2f} "
-                f"现价{bar.close_price:.2f} 浮盈{bar.close_price / entry_price - 1:.2%}"
+                f"现价{price:.2f} 浮盈{price / entry_price - 1:.2%}"
             )
 
     def liquidate_all(self) -> None:

@@ -134,3 +134,25 @@ def test_limit_pct_rules() -> None:
     assert limit_pct("600000.SSE", date(2026, 7, 6), is_st=True) == 0.10
     assert limit_pct("300750.SZSE", date(2020, 8, 21), is_st=False) == 0.10
     assert limit_pct("300750.SZSE", date(2020, 8, 24), is_st=False) == 0.20
+
+
+def test_on_open_orders_fill_at_same_day_open() -> None:
+    """开盘回调里发的委托，当天按开盘价（含滑点）撮合；回调只看得到开盘价之前的信息"""
+    e = make_engine({"600000.SSE": bar("600000", Exchange.SSE, 9.3, 9.5, 9.5)}, {"600000.SSE": 10.0})
+    e.vt_symbols = ["600000.SSE"]
+    e.bars = {}
+    e.update_daily_close = lambda bars, dt: None
+    seen = []
+
+    def on_open(bars) -> None:
+        seen.append(("open", len(e.strategy.trades)))
+        order(e, "600000.SSE", Direction.SHORT, volume=100, price=8.82)
+
+    e.strategy.on_open = on_open
+    e.strategy.on_bars = lambda bars: seen.append(("bars", len(e.strategy.trades)))
+    e.pre_closes = {}
+    e.history_data[(DAY, "600000.SSE")] = bar("600000", Exchange.SSE, 9.3, 9.5, 9.5)
+    e.bars["600000.SSE"] = bar("600000", Exchange.SSE, 10.0, 10.0, 10.0)   # 前一日，收盘 10
+    e.new_bars(DAY)
+    assert seen == [("open", 0), ("bars", 1)], "开盘回调在撮合之前，收盘回调在撮合之后"
+    assert e.strategy.trades[0].price == pytest.approx(9.3 * 0.999)

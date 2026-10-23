@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import polars as pl
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -42,3 +43,14 @@ def test_train_end_drops_unfinished_labels(monkeypatch) -> None:
 
     # 2018-12 最后一个交易日是 12-31（周一）；往前再剔 6 个交易日，训练集止于 12-21（周五）
     assert seen == [datetime(2018, 12, 21)]
+
+
+def test_adjust_vwap_removes_ex_date_jump() -> None:
+    """10 送 10 除权：不复权成交均价从 20 跳到 10，换算后连续"""
+    df = pl.DataFrame({
+        "close": [1.0, 1.02],              # 后复权、首日归一化，除权日实际涨 2%
+        "open_interest": [20.0, 10.2],     # 不复权收盘
+        "vwap": [20.0, 10.2],              # 不复权成交均价
+    })
+    out = run_walkforward.adjust_vwap(df)["vwap"].to_list()
+    assert out[1] / out[0] - 1 == pytest.approx(0.02)

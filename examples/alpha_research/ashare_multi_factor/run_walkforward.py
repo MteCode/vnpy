@@ -71,6 +71,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exclude-boards", default="star,bse")
     parser.add_argument("--signal-name", default="walkforward")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument(
+        "--vwap", choices=["raw", "adjusted"], default="raw",
+        help="成交均价口径：raw = 不复权（原口径，除权日有假跳空）；adjusted = 按当天复权系数换成与收盘价同口径",
+    )
 
     return parser.parse_args()
 
@@ -84,6 +88,10 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace, universe: list[str]) 
         raise RuntimeError("行情数据为空")
 
     logger.info(f"行情数据共{df.height:,}行")
+
+    if args.vwap == "adjusted":
+        df = adjust_vwap(df)
+        logger.info("成交均价已按复权系数换成与收盘价同口径")
 
     dataset = AShareMultiFactor(
         df,
@@ -115,6 +123,22 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace, universe: list[str]) 
     gc.collect()
 
     return dataset
+
+
+def adjust_vwap(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    成交均价换成与 close 同口径
+
+    load_bar_df 的 vwap = 成交额 / 成交量，是不复权价；close 是后复权价再除以首日收盘。
+    open_interest 存的是当天不复权收盘价，所以当天的换算系数 = close / open_interest。
+    不换算时，除权日 vwap 相对前一日有假跳空（分红送转越多跳得越大）。
+    """
+    return df.with_columns(
+        pl.when(pl.col("open_interest") > 0)
+        .then(pl.col("vwap") * pl.col("close") / pl.col("open_interest"))
+        .otherwise(None)
+        .alias("vwap")
+    )
 
 
 def run_folds(dataset: AShareMultiFactor, args: argparse.Namespace) -> tuple[pl.DataFrame, pl.DataFrame]:

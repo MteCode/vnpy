@@ -280,6 +280,11 @@ def main() -> None:
     lab.save_signal(args.signal_name, signal)
     logger.info(f"信号已保存为 {args.signal_name}")
 
+    # 逐年因子权重（全精度）另存一份：QMT 内置版策略把当年权重写死在代码里，从这里导出
+    weight_path: Path = Path(args.lab) / "mining" / f"{args.signal_name}_weights.parquet"
+    weight_df.write_parquet(weight_path)
+    logger.info(f"因子权重已保存：{weight_path}")
+
     report_weight_drift(weight_df)
 
 

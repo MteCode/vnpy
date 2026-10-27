@@ -38,9 +38,16 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 
 import datetime as _dt
 import math
+import sys
 
-import numpy as np
-import pandas as pd
+# QMT 内置 Python 3.6 不带 numpy/pandas。用 pip 下载的 Python 3.6 版本解压在这里
+# （numpy 1.19.5、pandas 1.1.5 是支持 3.6 的最后版本）
+PYLIB_PATH = r"D:\NEW-QMT\pylibs36\site-packages"
+if PYLIB_PATH not in sys.path:
+    sys.path.insert(0, PYLIB_PATH)
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 
 # ======================================================================
 # 参数

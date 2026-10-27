@@ -85,13 +85,13 @@ def check_factors(n: int, seed: int) -> int:
     return 0 if not bad else 1
 
 
-def check_signal(top: int) -> int:
+def check_signal(top: int, name: str = "walkforward") -> int:
     """全市场：QMT 版得分排名 vs 本地信号文件（同一天、同一套权重）"""
     lab = AlphaLab(LAB)
     if not q.WEIGHTS:
         print("ashare20w_qmt.py 里还没有权重，先运行 export_qmt_weights.py")
         return 1
-    sig = lab.load_signal("walkforward")
+    sig = lab.load_signal(name)
     end = sig["datetime"].max()
     local = sig.filter(pl.col("datetime") == end).sort("signal", descending=True)
 
@@ -123,8 +123,9 @@ def main() -> int:
     p.add_argument("--n", type=int, default=300)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--top", type=int, default=20)
+    p.add_argument("--signal", default="walkforward")
     a = p.parse_args()
-    return check_factors(a.n, a.seed) if a.what == "factors" else check_signal(a.top)
+    return check_factors(a.n, a.seed) if a.what == "factors" else check_signal(a.top, a.signal)
 
 
 if __name__ == "__main__":

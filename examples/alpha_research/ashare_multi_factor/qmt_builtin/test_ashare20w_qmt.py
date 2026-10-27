@@ -8,8 +8,8 @@ QMT 内置版的纯函数：得分合成、卖出计划、调仓日、仓位
 import sys
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
+import math
+
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -18,12 +18,17 @@ import ashare20w_qmt as q   # noqa: E402
 
 
 def test_score_rank_normalized_and_weighted() -> None:
-    f = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [3.0, np.nan, 1.0]}, index=["X", "Y", "Z"])
-    s = q.score_table(f, {"a": 0.2, "b": -0.1})
+    nan = float("nan")
+    f = {"X": {"a": 1.0, "b": 3.0}, "Y": {"a": 2.0, "b": nan}, "Z": {"a": 3.0, "b": 1.0}}
+    s = dict(q.score_table(f, {"a": 0.2, "b": -0.1}))
     # a 排名归一化：X -0.5, Y 0, Z 0.5；b：X 0.5, Z -0.5, Y 缺失记 0
     assert s["X"] == pytest.approx((0.2 * -0.5 + -0.1 * 0.5) / 0.3)
     assert s["Z"] == pytest.approx((0.2 * 0.5 + -0.1 * -0.5) / 0.3)
-    assert list(s.index) == ["Z", "Y", "X"]
+    assert [c for c, _ in q.score_table(f, {"a": 0.2, "b": -0.1})] == ["Z", "Y", "X"]
+
+
+def test_ties_get_average_rank() -> None:
+    assert q._avg_rank({"A": 1.0, "B": 2.0, "C": 2.0, "D": 3.0}) == {"A": 1.0, "B": 2.5, "C": 2.5, "D": 4.0}
 
 
 def test_plan_sells_rules() -> None:
@@ -57,7 +62,7 @@ def test_position_plan_caps_at_20w() -> None:
 
 def test_stock_factors_short_history_no_crash() -> None:
     n = 30
-    x = np.linspace(10, 11, n)
-    f = q.stock_factors(x, x * 1.01, x * 0.99, x, np.full(n, 1e6), np.full(n, 1e7), np.full(n, 0.001))
-    assert np.isnan(f["ret_60"]) and np.isnan(f["mom_120_20"])
+    x = [10 + i / 29 for i in range(n)]
+    f = q.stock_factors(x, [v * 1.01 for v in x], [v * 0.99 for v in x], x, [1e6] * n, [1e7] * n, [0.001] * n)
+    assert math.isnan(f["ret_60"]) and math.isnan(f["mom_120_20"])
     assert f["ret_5"] == pytest.approx(x[-1] / x[-6] - 1)

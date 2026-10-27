@@ -32,18 +32,18 @@ from vnpy.trader.constant import Interval                                     # 
 LAB = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
 
 
-def lab_bars(lab: AlphaLab, symbols: list[str], start: str) -> dict[str, pd.DataFrame]:
+def lab_bars(lab: AlphaLab, symbols: list[str], start: str) -> dict[str, dict]:
     """实验室日线转成 QMT 版的输入格式（代码用实验室写法，不影响计算）"""
-    bars: dict[str, pd.DataFrame] = {}
+    bars: dict[str, dict] = {}
     for s in symbols:
         df = pl.read_parquet(lab.daily_path / f"{s}.parquet").filter(pl.col("datetime") >= datetime.strptime(start, "%Y-%m-%d"))
         if df.is_empty():
             continue
-        pdf = pd.DataFrame({
-            "open": df["open"].to_numpy(), "high": df["high"].to_numpy(), "low": df["low"].to_numpy(),
-            "close": df["close"].to_numpy(), "volume": df["volume"].to_numpy(), "amount": df["turnover"].to_numpy(),
-        }, index=[d.strftime("%Y%m%d") for d in df["datetime"].to_list()])
-        bars[s] = q.clean_bars(pdf)
+        bar = {"dates": [d.strftime("%Y%m%d") for d in df["datetime"].to_list()]}
+        for k, col in (("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                       ("volume", "volume"), ("amount", "turnover")):
+            bar[k] = df[col].to_list()
+        bars[s] = q.clean_bars(bar)
     return bars
 
 
@@ -66,7 +66,7 @@ def check_factors(n: int, seed: int) -> int:
 
     # QMT 版
     bars = lab_bars(lab, sample, start)
-    mine = q.compute_factor_table(bars, end.strftime("%Y%m%d"))
+    mine = pd.DataFrame.from_dict(q.compute_factor_table(bars, end.strftime("%Y%m%d")), orient="index")
 
     common = local.index.intersection(mine.index)
     print(f"抽样 {n} 只，{end:%Y-%m-%d} 两边都有 {len(common)} 只")
@@ -100,10 +100,10 @@ def check_signal(top: int) -> int:
     bars = {s: b for s, b in lab_bars(lab, symbols, start).items()}
     factors = q.compute_factor_table(bars, end.strftime("%Y%m%d"))
     # 剔除 ST：与本地一致，按 ST 区间表（QMT 里用证券简称）
-    st = filter_st(pl.DataFrame({"datetime": [end] * len(factors), "vt_symbol": list(factors.index)}),
-                   require_st_periods(LAB))["vt_symbol"].to_list()
-    factors = factors.loc[st]
-    scores = q.score_table(factors, q.WEIGHTS)
+    keep = set(filter_st(pl.DataFrame({"datetime": [end] * len(factors), "vt_symbol": list(factors)}),
+                         require_st_periods(LAB))["vt_symbol"].to_list())
+    ranked = q.score_table(dict((c, f) for c, f in factors.items() if c in keep), q.WEIGHTS)
+    scores = pd.Series(dict(ranked)).reindex([c for c, _ in ranked])
 
     joined = local.to_pandas().set_index("vt_symbol")["signal"].to_frame("local").join(scores.rename("qmt"), how="inner")
     rho = joined["local"].rank().corr(joined["qmt"].rank())

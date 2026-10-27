@@ -1,5 +1,5 @@
 # coding: utf-8
-# ruff: noqa: UP009, UP031, E741, F821, N803  （QMT 内置 Python 版本较老，刻意用 % 格式化；passorder 等由 QMT 注入）
+# ruff: noqa: UP009, UP031, E741, F821, N803, B905  （QMT 内置 Python 3.6：用 % 格式化、zip 无 strict；passorder 等由 QMT 注入）
 """
 ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 
@@ -33,21 +33,12 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
    前 20 名与本地信号一致、拟下单合理，再改为 False
 4. 每年 1 月用本地 export_qmt_weights.py 生成当年权重，替换 WEIGHTS 段
 
-兼容 QMT 内置的较老 Python（3.6）与 pandas：不使用 3.7+ 语法与新版库接口。
+只用 Python 标准库（math）：大 QMT 内置的 Python 3.6 精简过标准库（没有 urllib、logging 等），
+numpy/pandas 无法加载。不使用 3.7+ 语法。
 """
 
 import datetime as _dt
 import math
-import sys
-
-# QMT 内置 Python 3.6 不带 numpy/pandas。用 pip 下载的 Python 3.6 版本解压在这里
-# （numpy 1.19.5、pandas 1.1.5 是支持 3.6 的最后版本）
-PYLIB_PATH = r"D:\NEW-QMT\pylibs36\site-packages"
-if PYLIB_PATH not in sys.path:
-    sys.path.insert(0, PYLIB_PATH)
-
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
 
 # ======================================================================
 # 参数
@@ -75,6 +66,9 @@ SIGNAL_TIME = "0920"               # 每天开盘前算信号的时点（用到�
 BUY_WAIT_SECONDS = 120             # 卖单最长等待
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
+# get_history_data 在当前时点返回的最后一根日线是否为今天（盘中未走完的K线）。
+# 按 qmt_env_check2 的结果设为 True/False；为 None 时策略不算信号
+DATA_INCLUDES_TODAY = None
 MARKET_SECTOR = "沪深A股"
 BENCHMARK = "000300.SH"
 
@@ -88,101 +82,111 @@ WEIGHTS = {}
 
 
 # ======================================================================
-# 因子计算（纯 numpy/pandas，可在本地导入测试）
+# 因子计算（纯 Python，可在本地导入测试）
 # ======================================================================
 EPS = 1e-12
+NAN = float("nan")
+INF = float("inf")
+TAIL = 125                       # 最长回看：ret_120/mom_120_20 要 121 个收盘价
 
 
-def _tail(x, w):
-    return x[-w:] if len(x) >= w else x
+def _nan(x):
+    return x != x
 
 
-def _nanmean(x):
-    x = x[~np.isnan(x)]
-    return float(x.mean()) if len(x) else np.nan
+def _bad(x):
+    return x != x or x == INF or x == -INF
 
 
-def _nanstd(x):
-    x = x[~np.isnan(x)]
-    return float(x.std()) if len(x) else np.nan        # 总体标准差（ddof=0）
+def _valid(t):
+    return [v for v in t if not _bad(v)]
+
+
+def _mean(t):
+    return sum(t) / len(t) if t else NAN
+
+
+def _pstd(t):
+    if not t:
+        return NAN
+    m = sum(t) / len(t)
+    return math.sqrt(sum((v - m) * (v - m) for v in t) / len(t))      # 总体标准差（ddof=0）
 
 
 def ts_mean(x, w):
-    return _nanmean(_tail(x, w))
+    return _mean(_valid(x[-w:]))
 
 
 def ts_std(x, w):
-    return _nanstd(_tail(x, w))
+    return _pstd(_valid(x[-w:]))
 
 
 def ts_max(x, w):
-    t = _tail(x, w)
-    t = t[~np.isnan(t)]
-    return float(t.max()) if len(t) else np.nan
+    t = _valid(x[-w:])
+    return max(t) if t else NAN
 
 
 def ts_min(x, w):
-    t = _tail(x, w)
-    t = t[~np.isnan(t)]
-    return float(t.min()) if len(t) else np.nan
+    t = _valid(x[-w:])
+    return min(t) if t else NAN
 
 
 def ts_sum(x, w):
     """窗口内必须有 w 个有效值，否则为空（与 polars rolling_sum 默认一致）"""
     if len(x) < w:
-        return np.nan
+        return NAN
     t = x[-w:]
-    if np.isnan(t).any():
-        return np.nan
-    return float(t.sum())
+    if any(_nan(v) for v in t):
+        return NAN
+    return sum(t)
 
 
 def ts_corr(x, y, w):
-    a = _tail(x, w)
-    b = _tail(y, w)
-    ok = ~(np.isnan(a) | np.isnan(b))
-    a, b = a[ok], b[ok]
-    if len(a) < 2:
-        return np.nan
-    sa, sb = a.std(), b.std()
-    if sa == 0 or sb == 0:
-        return np.nan
-    return float(((a - a.mean()) * (b - b.mean())).mean() / (sa * sb))
+    pairs = [(a, b) for a, b in zip(x[-w:], y[-w:]) if not (_bad(a) or _bad(b))]
+    if len(pairs) < 2:
+        return NAN
+    n = float(len(pairs))
+    ma = sum(a for a, _ in pairs) / n
+    mb = sum(b for _, b in pairs) / n
+    va = sum((a - ma) ** 2 for a, _ in pairs) / n
+    vb = sum((b - mb) ** 2 for _, b in pairs) / n
+    if va <= 0 or vb <= 0:
+        return NAN
+    cov = sum((a - ma) * (b - mb) for a, b in pairs) / n
+    return cov / math.sqrt(va * vb)
 
 
 def _regression(y, w):
     """最近 w 个值对 x = 0..w-1 回归：(slope, intercept, r2)；不足 w 个有效值为空"""
     if len(y) < w:
-        return np.nan, np.nan, np.nan
+        return NAN, NAN, NAN
     t = y[-w:]
-    if np.isnan(t).any():
-        return np.nan, np.nan, np.nan
+    if any(_nan(v) for v in t):
+        return NAN, NAN, NAN
     n = float(w)
-    x = np.arange(w, dtype=float)
     sum_x = n * (n - 1) / 2
     sum_x2 = (n - 1) * n * (2 * n - 1) / 6
-    sum_y = t.sum()
-    sum_xy = (x * t).sum()
+    sum_y = sum(t)
+    sum_xy = sum(i * v for i, v in enumerate(t))
     slope = (n * sum_xy - sum_x * sum_y) / (n * sum_x2 - sum_x * sum_x)
     mean_x = (n - 1) / 2
     mean_y = sum_y / n
     intercept = mean_y - slope * mean_x
     var_x = sum_x2 / n - mean_x * mean_x
-    var_y = t.var()
+    var_y = sum((v - mean_y) ** 2 for v in t) / n
     cov = sum_xy / n - mean_x * mean_y
-    r2 = cov * cov / (var_x * var_y) if var_y > 0 else np.nan
+    r2 = cov * cov / (var_x * var_y) if var_y > 0 else NAN
     return slope, intercept, r2
 
 
-def _shift1(x):
-    out = np.empty_like(x)
-    out[0] = np.nan
-    out[1:] = x[:-1]
-    return out
+def _div(a, b):
+    if _nan(a) or _nan(b) or b == 0:
+        return NAN
+    return a / b
 
 
 def _ret(c, w):
-    return c[-1] / c[-1 - w] - 1 if len(c) > w else np.nan
+    return c[-1] / c[-1 - w] - 1 if len(c) > w else NAN
 
 
 def stock_factors(o, h, l, c, v, a, mkt):
@@ -190,34 +194,38 @@ def stock_factors(o, h, l, c, v, a, mkt):
     一只股票最后一个交易日的 43 个因子值
 
     o/h/l/c：等比后复权价；v：成交量；a：成交额（元）；mkt：同一批交易日的全市场等权日收益。
-    均为按交易日先后排列、已去掉停牌日的 numpy 数组。定义与 ashare_dataset.py 一一对应。
+    均为按交易日先后排列、已去掉停牌日的列表。定义与 ashare_dataset.py 一一对应。
     """
+    o, h, l, c, v, a, mkt = o[-TAIL:], h[-TAIL:], l[-TAIL:], c[-TAIL:], v[-TAIL:], a[-TAIL:], mkt[-TAIL:]
+    n = len(c)
+    cp = [NAN] + c[:-1]
+    r1 = [_div(c[i], cp[i]) - 1 for i in range(n)]
+    abs_r1 = [abs(x) for x in r1]
     f = {}
-    cp = _shift1(c)
-    r1 = c / cp - 1
-    abs_r1 = np.abs(r1)
 
     for w in (1, 5, 10, 20, 60, 120):
         f["ret_%d" % w] = _ret(c, w)
-    f["mom_120_20"] = c[-21] / c[-121] - 1 if len(c) > 120 else np.nan
+    f["mom_120_20"] = c[-21] / c[-121] - 1 if n > 120 else NAN
     f["sharpe_mom_20"] = _ret(c, 20) / (ts_std(r1, 20) + EPS)
 
     for w in (5, 20, 60):
         f["vol_%d" % w] = ts_std(r1, w)
-    f["amp_20"] = ts_mean((h - l) / cp, 20)
+    f["amp_20"] = ts_mean([_div(h[i] - l[i], cp[i]) for i in range(n)], 20)
     f["max_ret_20"] = ts_max(r1, 20)
     f["min_ret_20"] = ts_min(r1, 20)
-    f["updown_vol_20"] = ts_sum(np.fmax(r1, 0.0), 20) / (ts_sum(abs_r1, 20) + EPS)
+    pos_r1 = [0.0 if _nan(x) else max(x, 0.0) for x in r1]           # 与 ts_greater(x, 0) 一致：缺失记 0
+    f["updown_vol_20"] = ts_sum(pos_r1, 20) / (ts_sum(abs_r1, 20) + EPS)
 
     f["ln_amount_20"] = math.log(ts_mean(a, 20) + 1)
     f["amount_ratio_5"] = ts_mean(a, 5) / (ts_mean(a, 20) + EPS)
     f["volume_ratio"] = v[-1] / (ts_mean(v, 20) + EPS)
-    f["illiq_20"] = ts_mean(abs_r1 / (a + 1), 20) * 1e8
+    f["illiq_20"] = ts_mean([abs_r1[i] / (a[i] + 1) for i in range(n)], 20) * 1e8
     f["vstd_20"] = ts_std(v, 20) / (ts_mean(v, 20) + EPS)
 
     f["corr_pv_20"] = ts_corr(c, v, 20)
-    f["corr_rv_20"] = ts_corr(r1, v / _shift1(v), 20)
-    rv = abs_r1 * v
+    vp = [NAN] + v[:-1]
+    f["corr_rv_20"] = ts_corr(r1, [_div(v[i], vp[i]) for i in range(n)], 20)
+    rv = [abs_r1[i] * v[i] for i in range(n)]
     f["wvma_20"] = ts_std(rv, 20) / (ts_mean(rv, 20) + EPS)
 
     for w in (5, 20, 60):
@@ -228,92 +236,98 @@ def stock_factors(o, h, l, c, v, a, mkt):
     f["slope_20"] = slope / c[-1]
     f["rsqr_20"] = r2
     f["resi_20"] = (c[-1] - (slope * 19 + intercept)) / c[-1]
-    d = c - cp
-    f["rsi_14"] = ts_sum(np.fmax(d, 0.0), 14) / (ts_sum(np.abs(d), 14) + EPS)
+    d = [c[i] - cp[i] for i in range(n)]
+    pos_d = [0.0 if _nan(x) else max(x, 0.0) for x in d]
+    f["rsi_14"] = ts_sum(pos_d, 14) / (ts_sum([abs(x) for x in d], 14) + EPS)
     # 平盘日复权价末位可能有浮点误差（如 26.134228967887164 -> ...168），会被算成上涨。
-    # 本地版在归一化后的价格上比较，误差有时被抹掉、有时不会，两边约 1% 的股票在这一项上差一天；
-    # 直接比较与本地版最接近（加容差反而差得更多），该因子权重很小，对排名影响可忽略
-    up = np.where(np.isnan(cp), np.nan, (c > cp) * 1.0)
-    f["up_ratio_20"] = ts_mean(up, 20)
+    # 本地版在归一化后的价格上比较，约 1% 的股票在这一项上与本地差一天；权重很小，对排名影响可忽略
+    f["up_ratio_20"] = ts_mean([NAN if _nan(cp[i]) else (1.0 if c[i] > cp[i] else 0.0) for i in range(n)], 20)
 
     f["kmid"] = (c[-1] - o[-1]) / (o[-1] + EPS)
     f["klen"] = (h[-1] - l[-1]) / (o[-1] + EPS)
     f["kup"] = (h[-1] - max(o[-1], c[-1])) / (h[-1] - l[-1] + EPS)
     f["klow"] = (min(o[-1], c[-1]) - l[-1]) / (h[-1] - l[-1] + EPS)
-    f["gap_20"] = ts_mean(o / cp - 1, 20)
-    f["intraday_20"] = ts_mean(c / (o + EPS) - 1, 20)
-    vwap = a / v
-    cv = r1 - (vwap / _shift1(vwap) - 1)
+    f["gap_20"] = ts_mean([_div(o[i], cp[i]) - 1 for i in range(n)], 20)
+    f["intraday_20"] = ts_mean([c[i] / (o[i] + EPS) - 1 for i in range(n)], 20)
+    vwap = [_div(a[i], v[i]) for i in range(n)]
+    vwp = [NAN] + vwap[:-1]
+    cv = [r1[i] - (_div(vwap[i], vwp[i]) - 1) for i in range(n)]
     f["cvwap"] = cv[-1]
     f["cvwap_20"] = ts_mean(cv, 20)
 
     sm = ts_std(mkt, 60)
     f["beta_60"] = ts_corr(r1, mkt, 60) * ts_std(r1, 60) * sm / (sm * sm + EPS)
     f["corr_mkt_60"] = ts_corr(r1, mkt, 60)
-    f["ivol_60"] = ts_std(r1 - mkt, 60)
+    f["ivol_60"] = ts_std([r1[i] - mkt[i] for i in range(n)], 60)
 
-    for k, val in f.items():
-        if val is None or (isinstance(val, float) and math.isinf(val)):
-            f[k] = np.nan
+    for k in f:
+        if _bad(f[k]):
+            f[k] = NAN
     return f
 
 
-def clean_bars(df):
-    """去掉停牌日（成交量或收盘价为 0）、按日期排序"""
-    df = df[(df["close"] > 0) & (df["volume"] > 0)]
-    return df.sort_index()
+def clean_bars(bar):
+    """去掉停牌日（成交量或收盘价为 0）。bar：{"dates", "open", "high", "low", "close", "volume", "amount"} 各为列表"""
+    keep = [i for i in range(len(bar["dates"])) if bar["close"][i] > 0 and bar["volume"][i] > 0]
+    return dict((k, [bar[k][i] for i in keep]) for k in bar)
 
 
 def market_returns(bars):
     """全市场等权日收益：每个交易日对当天有K线的股票的日收益取平均（含 ST，与本地一致）"""
-    rets = []
-    for df in bars.values():
-        c = df["close"].values.astype(float)
-        if len(c) < 2:
-            continue
-        rets.append(pd.Series(c[1:] / c[:-1] - 1, index=df.index[1:]))
-    if not rets:
-        return pd.Series(dtype=float)
-    return pd.concat(rets, axis=1).mean(axis=1)
+    total, count = {}, {}
+    for bar in bars.values():
+        c, dates = bar["close"], bar["dates"]
+        for i in range(1, len(c)):
+            total[dates[i]] = total.get(dates[i], 0.0) + c[i] / c[i - 1] - 1
+            count[dates[i]] = count.get(dates[i], 0) + 1
+    return dict((d, total[d] / count[d]) for d in total)
 
 
 def compute_factor_table(bars, signal_day):
-    """
-    signal_day 当天有K线的全部股票的因子表（行：代码，列：因子）
-
-    bars：{代码: DataFrame(index=日期字符串 YYYYMMDD, 列 open/high/low/close/volume/amount)}，
-          已经过 clean_bars，且只含 signal_day 及以前的数据。
-    """
+    """signal_day 当天有K线的全部股票的因子：{代码: {因子: 值}}。bars 已经过 clean_bars，只含 signal_day 及以前"""
     mkt = market_returns(bars)
-    rows = {}
-    for code, df in bars.items():
-        if len(df) < 2 or df.index[-1] != signal_day:
+    out = {}
+    for code, bar in bars.items():
+        if len(bar["dates"]) < 2 or bar["dates"][-1] != signal_day:
             continue
-        m = mkt.reindex(df.index).values.astype(float)
-        rows[code] = stock_factors(
-            df["open"].values.astype(float), df["high"].values.astype(float),
-            df["low"].values.astype(float), df["close"].values.astype(float),
-            df["volume"].values.astype(float), df["amount"].values.astype(float), m,
-        )
-    return pd.DataFrame.from_dict(rows, orient="index")
+        m = [mkt.get(d, NAN) for d in bar["dates"]]
+        out[code] = stock_factors(bar["open"], bar["high"], bar["low"], bar["close"],
+                                  bar["volume"], bar["amount"], m)
+    return out
+
+
+def _avg_rank(values):
+    """平均名次（1 起，与 pandas/polars rank(method="average") 一致）：{键: 名次}"""
+    items = sorted(values.items(), key=lambda kv: kv[1])
+    ranks = {}
+    i = 0
+    while i < len(items):
+        j = i
+        while j + 1 < len(items) and items[j + 1][1] == items[i][1]:
+            j += 1
+        avg = (i + j) / 2.0 + 1
+        for k in range(i, j + 1):
+            ranks[items[k][0]] = avg
+        i = j + 1
+    return ranks
 
 
 def score_table(factors, weights):
     """
     截面排序归一化到 [-0.5, 0.5]（缺失记 0），按权重合成：Σ w·r / Σ|w|
 
-    factors 应已剔除 ST。返回按得分从高到低排序的 Series。
+    factors：{代码: {因子: 值}}，应已剔除 ST。返回按得分从高到低排列的 [(代码, 得分)]。
     """
-    names = [n for n in weights if n in factors.columns]
-    total = sum(abs(weights[n]) for n in weights)
-    score = pd.Series(0.0, index=factors.index)
-    for n in names:
-        col = factors[n].replace([np.inf, -np.inf], np.nan)
-        cnt = col.notna().sum()
-        if cnt > 1:
-            r = (col.rank(method="average") - 1) / (cnt - 1) - 0.5
-            score += r.fillna(0.0) * weights[n]
-    return (score / total).sort_values(ascending=False)
+    total = sum(abs(w) for w in weights.values())
+    score = dict.fromkeys(factors, 0.0)
+    for name, w in weights.items():
+        vals = dict((code, f[name]) for code, f in factors.items() if name in f and not _nan(f[name]))
+        cnt = len(vals)
+        if cnt <= 1:
+            continue
+        for code, r in _avg_rank(vals).items():
+            score[code] += ((r - 1) / (cnt - 1) - 0.5) * w
+    return sorted(((c, s / total) for c, s in score.items()), key=lambda x: -x[1])
 
 
 def is_st_name(name):
@@ -458,43 +472,81 @@ def trading_days(ContextInfo, count=400):
     return [str(d)[:8] for d in days]
 
 
+def load_daily_bars(ContextInfo, codes, today):
+    """
+    全市场日线（等比后复权）：{代码: {"dates", "open", ..., "amount"}}，只含今天以前、已去掉停牌日
+
+    get_history_data 不依赖 pandas，但不返回日期：skip_paused=False 时每只股票按完整交易日历返回，
+    与日历末尾对齐即可得到日期。返回的最后一根是否为今天（盘中未走完的K线）由 DATA_INCLUDES_TODAY 指定，
+    按 qmt_env_check2 的结果设置；设错会让所有日期错位一天，所以每次都打印浦发银行最近 3 天供核对。
+    """
+    days = trading_days(ContextInfo, HISTORY_DAYS + 40)
+    days = [d for d in days if d <= today] if DATA_INCLUDES_TODAY else [d for d in days if d < today]
+    ContextInfo.set_universe(codes)
+    raw = {}
+    for field in ("open", "high", "low", "close", "volume", "amount"):
+        raw[field] = ContextInfo.get_history_data(HISTORY_DAYS, "1d", field, 4, False)
+
+    bars = {}
+    for code in codes:
+        close = raw["close"].get(code)
+        if not close:
+            continue
+        n = len(close)
+        if n > len(days):
+            continue
+        bar = {"dates": days[-n:]}
+        ok = True
+        for field in ("open", "high", "low", "close", "volume", "amount"):
+            values = raw[field].get(code)
+            if not values or len(values) != n:
+                ok = False
+                break
+            bar[field] = [float(x) for x in values]
+        if not ok:
+            continue
+        keep = [i for i, d in enumerate(bar["dates"]) if d < today]
+        bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
+        bar = clean_bars(bar)
+        if bar["dates"]:
+            bars[code] = bar
+
+    sample = bars.get("600000.SH")
+    if sample:
+        print("[%s] 核对日期对齐：浦发银行 %s" % (STRATEGY_NAME, list(zip(sample["dates"][-3:], sample["close"][-3:]))))
+    return bars
+
+
 def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
         return
+    if DATA_INCLUDES_TODAY is None:
+        print("[%s] 先按 qmt_env_check2 的结果设置 DATA_INCLUDES_TODAY" % STRATEGY_NAME)
+        return
     codes = [c for c in ContextInfo.get_stock_list_in_sector(MARKET_SECTOR) if not is_excluded_board(c)]
-    bars = {}
-    for i in range(0, len(codes), 500):
-        part = codes[i:i + 500]
-        data = ContextInfo.get_market_data_ex(
-            ["open", "high", "low", "close", "volume", "amount"], part, period="1d",
-            count=HISTORY_DAYS + 5, dividend_type="back_ratio", fill_data=False,
-        )
-        for code, df in data.items():
-            if df is None or len(df) == 0:
-                continue
-            df.index = [str(x)[:8] for x in df.index]
-            df = clean_bars(df[df.index < today])           # 只用今天以前的数据
-            if len(df):
-                bars[code] = df.tail(HISTORY_DAYS)
+    if not codes:
+        print("[%s] 股票池为空，请在「数据管理」补充板块数据" % STRATEGY_NAME)
+        return
+    bars = load_daily_bars(ContextInfo, codes, today)
     if not bars:
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
         return
 
-    signal_day = max(df.index[-1] for df in bars.values())
+    signal_day = max(bar["dates"][-1] for bar in bars.values())
     days = [d for d in trading_days(ContextInfo) if d < today]
     g.stale = not days or signal_day != days[-1]
     if g.stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
     factors = compute_factor_table(bars, signal_day)
-    names = dict((c, ContextInfo.get_stock_name(c)) for c in factors.index)
-    factors = factors[[not is_st_name(names[c]) for c in factors.index]]
+    names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
+    factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
     scores = score_table(factors, WEIGHTS)
-    g.ranks = dict((c, i) for i, c in enumerate(scores.index))
+    g.ranks = dict((c, i) for i, (c, _) in enumerate(scores))
     g.signal_day = signal_day
     print("[%s] 信号日 %s，%d 只（权重年份 %s）。前 20：" % (STRATEGY_NAME, signal_day, len(scores), WEIGHTS_YEAR))
-    for i, (c, s) in enumerate(scores.head(20).items()):
+    for i, (c, s) in enumerate(scores[:20]):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))
 
 

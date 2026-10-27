@@ -3,17 +3,22 @@
 选股和交易全部在大 QMT 的内置 Python 里完成，运行时不读写文件、不连网络，
 符合券商"交易信号完全在 QMT 系统内部产生、不与外部环境交互"的要求。
 
+**只用 Python 标准库**：国金 NEW-QMT 内置 Python 3.6.8，标准库被精简（没有 urllib、http、email、xml、
+logging、unittest 等），numpy/pandas 无法加载。补回被删的模块等于绕开券商的限制，所以因子全部用
+`math` 实现；全市场约 4600 只，本地 Python 3.11 计算 2 秒。取数用不依赖 pandas 的 `get_history_data`。
+
 | 文件 | 作用 |
 |---|---|
 | `ashare20w_qmt.py` | 策略本体（UTF-8，仓库里维护这一份） |
 | `ashare20w_qmt_gbk.py` | 同内容的 GBK 编码副本，粘贴/导入 QMT 用（由导出脚本生成） |
 | `export_qmt_weights.py` | 把当年因子权重写进策略文件，并生成 GBK 副本 |
+| `qmt_env_check2_gbk.py` | 在 QMT 里检测取数接口（股票池、交易日历、日线是否含当天） |
 | `verify_qmt_port.py` | 本地核对：因子逐个比对、全市场排名与本地信号比对 |
 | `test_ashare20w_qmt.py` | 交易规则的单元测试 |
 
 ## 与本地版的一致性（2026-10-27 核对）
 
-- 因子：抽样 2 × 300 只，43 个因子中 41 个与本地 vnpy 表达式结果一致（相对误差 < 1e-7）；
+- 因子（纯 Python 版）：抽样 2 × 300 只，43 个因子中 41 个与本地 vnpy 表达式结果一致（相对误差 < 1e-7）；
   `sharpe_mom_20` 个别股票 1e-5 量级的数值误差；`up_ratio_20` 约 1% 的股票差一天
   （平盘日复权价末位浮点误差，本地版在归一化价格上比较），该因子权重很小。
 - 信号：得分 = 剔除 ST 后的截面排序归一化 × 当年 IC 权重，与 `factor_signal.compose_signal_on_df` 相同。
@@ -32,10 +37,12 @@
    ```
    python qmt_builtin/export_qmt_weights.py
    ```
-2. **QMT 数据**：「数据管理」→ 补充数据 → 沪深 A 股、沪深300，日线。每个交易日收盘后补一次
+2. **QMT 数据**：「数据管理」→ 补充数据 → 板块数据；沪深 A 股、沪深300 日线（一年以上）。每个交易日收盘后补一次
    （或在设置里开启自动补充）。策略发现最新日线不是上一个交易日时，只做 ST、止损、止盈，不调仓，并在日志里报警。
 3. **新建策略**：模型研究 → 新建 Python 策略，内容用 `ashare20w_qmt_gbk.py`。
-   主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号。
+   主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号；按 `qmt_env_check2` 的结果设置
+   `DATA_INCLUDES_TODAY`（09:20 取到的最后一根日线是否为今天）。每天日志会打印浦发银行最近 3 天的日期和收盘价，
+   与行情软件核对，确认日期没有错位。
 4. **空跑**（`DRY_RUN = True`，默认）：运行模式选「模拟」，连续跑几个交易日：
    - 09:20 日志打印信号日和前 20 名，与本地 `verify_qmt_port.py signal` 或本地信号核对
    - 09:31 打印拟卖出、拟买入，带"【空跑未下单】"
@@ -48,7 +55,7 @@
 
 | 用到的接口 | 用途 |
 |---|---|
-| `ContextInfo.get_market_data_ex(..., dividend_type="back_ratio", fill_data=False)` | 等比后复权日线 |
+| `ContextInfo.set_universe` + `get_history_data(N, "1d", 字段, 4, False)` | 等比后复权日线（不依赖 pandas；4 = 等比后复权，False = 停牌日也返回、按日历对齐） |
 | `ContextInfo.get_stock_list_in_sector("沪深A股")` | 股票池 |
 | `ContextInfo.get_stock_name`、`get_instrumentdetail`（`UpStopPrice`/`DownStopPrice`） | ST 判断、涨跌停价 |
 | `ContextInfo.get_full_tick`（`lastPrice`/`volume`） | 最新价、当天是否有成交 |

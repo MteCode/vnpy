@@ -5,11 +5,13 @@
 
 先在「数据管理」补充：板块数据、沪深A股日线（一年以上）、指数日线。
 新建 Python 策略，Python 版本选 3.12，粘贴本文件，主图 000300.SH、周期 1 日，点运行，把日志全部复制回来。
-只打印，不下单。
+只打印，不下单。查询交易接口要先把 ACCOUNT 改成资金账号（不改则跳过这部分）。
 """
 
 import sys
 import time
+
+ACCOUNT = "填你的资金账号"
 
 
 def show(name, fn):
@@ -19,6 +21,35 @@ def show(name, fn):
         print("%-40s %s" % (name, text[:400]))
     except Exception as e:
         print("%-40s 出错：%s: %s" % (name, type(e).__name__, e))
+
+
+def fields(obj, names):
+    return dict((n, getattr(obj, n, "<没有>")) for n in names)
+
+
+def check_trade(ContextInfo):
+    """只查询，不下单：策略要用的持仓、资金、委托字段，以及历史成交接口是否存在"""
+    print("=== 交易查询（只读） ===")
+    ContextInfo.set_account(ACCOUNT)
+    acc = get_trade_detail_data(ACCOUNT, "stock", "account")
+    show("资金 字段", lambda: fields(acc[0], ("m_dBalance", "m_dAvailable", "m_dStockValue")) if acc else "无")
+    pos = get_trade_detail_data(ACCOUNT, "stock", "position")
+    show("持仓 只数", lambda: len(pos))
+    show("持仓 字段（第一只）",
+         lambda: fields(pos[0], ("m_strInstrumentID", "m_strExchangeID", "m_strInstrumentName", "m_nVolume",
+                                 "m_nCanUseVolume", "m_dOpenPrice", "m_dMarketValue", "m_dLastPrice")) if pos else "无持仓")
+    show("持仓 代码", lambda: ["%s.%s" % (p.m_strInstrumentID, p.m_strExchangeID) for p in pos])
+    orders = get_trade_detail_data(ACCOUNT, "stock", "order")
+    show("今日委托 条数", lambda: len(orders))
+    show("委托 字段（第一条）",
+         lambda: fields(orders[0], ("m_strInstrumentID", "m_nOrderStatus", "m_strRemark")) if orders else "无委托")
+    show("get_history_trade_detail_data 是否存在", lambda: callable(get_history_trade_detail_data))
+    show("历史成交（近 10 天，前 3 条）",
+         lambda: [fields(d, ("m_strInstrumentID", "m_strTradeDate", "m_nDirection", "m_nVolume", "m_dPrice",
+                             "m_strRemark", "m_strStrategyName"))
+                  for d in get_history_trade_detail_data(ACCOUNT, "stock", "deal",
+                                                         time.strftime("%Y%m%d", time.localtime(time.time() - 10 * 86400)),
+                                                         time.strftime("%Y%m%d"))[:3]])
 
 
 def init(ContextInfo):
@@ -60,6 +91,10 @@ def init(ContextInfo):
              ["open", "high", "low", "close", "volume", "amount"], codes_all, period="1d", count=261,
              dividend_type="back_ratio", fill_data=False, subscribe=False).values() if len(df))))
     print("全市场取数耗时 %.1f 秒" % (time.time() - t0))
+    if ACCOUNT.isdigit():
+        check_trade(ContextInfo)
+    else:
+        print("=== 交易查询：未填 ACCOUNT，跳过 ===")
     print("=== 检测结束 ===")
 
 

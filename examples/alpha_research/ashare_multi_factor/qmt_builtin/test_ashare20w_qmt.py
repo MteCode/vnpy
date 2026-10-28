@@ -100,3 +100,9 @@ def test_load_daily_bars_volume_lots_to_shares() -> None:
             return {"A": pd.DataFrame({f: [5.0] for f in fields}, index=["20261027"])}
 
     assert q.load_daily_bars(Ctx(), ["A"], "20261028")["A"]["volume"] == [500.0], "QMT 成交量是手，换成股"
+
+
+def test_strategy_stock_only_main_board_and_chinext() -> None:
+    assert [c for c in ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ", "688981.SH", "510300.SH",
+                        "159915.SZ", "113050.SH", "128136.SZ", "830799.BJ", "000300.SH"]
+            if q.is_strategy_stock(c)] == ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ"]

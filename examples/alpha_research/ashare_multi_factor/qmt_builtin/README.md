@@ -30,7 +30,9 @@
 
 - 调仓日按交易日历推算：`REBALANCE_ANCHOR` 起每 5 个交易日一次。持仓出现 ST 时当天会卖出、补仓，但不改变调仓节奏
 - 止盈后的 10 日禁买名单、跌停没卖掉的待卖名单只在内存里，重启 QMT 策略会清空
-- 账户里的全部股票持仓都视为本策略持仓：这个资金账号只能跑这一个策略
+- QMT 的持仓查询不区分策略：账户里的主板、创业板个股都视为本策略持仓（ETF、可转债、科创板等不碰）。
+  同一账户可以同时跑交易其他品种的策略，但不能再跑买主板/创业板个股的策略，也不要手动买这类股票
+- 策略资金 = 上述持仓市值 + 可用现金，不超过 20 万
 
 ## 部署步骤
 
@@ -60,7 +62,7 @@
 | `ContextInfo.get_stock_name`、`get_instrumentdetail`（`UpStopPrice`/`DownStopPrice`） | ST 判断、涨跌停价 |
 | `ContextInfo.get_full_tick`（`lastPrice`/`volume`） | 最新价、当天是否有成交 |
 | `ContextInfo.get_trading_dates` | 交易日历（调仓节奏） |
-| `get_trade_detail_data(账号, "stock", "position"/"account"/"order")` | 持仓（`m_dOpenPrice` 作为成本价）、资金、委托 |
+| `get_trade_detail_data(账号, "stock", "position"/"account"/"order")` | 持仓（`m_dOpenPrice` 作为成本价、`m_dMarketValue` 市值）、资金、委托；`qmt_env_check2` 填 ACCOUNT 后可只读检测这些字段 |
 | `passorder(23/24, 1101, 账号, 代码, 11, 价格, 数量, 策略名, 2, 策略名, ContextInfo)` | 限价买卖，备注为策略名 |
 
 ## 防止重复下单

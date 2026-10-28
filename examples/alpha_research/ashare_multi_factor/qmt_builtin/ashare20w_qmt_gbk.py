@@ -23,7 +23,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 --------------------------------
 - 调仓日按交易日历推算：从 REBALANCE_ANCHOR 起每 REBALANCE_DAYS 个交易日一次
 - "止盈后不买回"名单、"已触发待卖"名单只存在内存里，重启 QMT 策略会清空
-- 本账户的全部股票持仓都视为本策略持仓（账户只跑这一个策略）
+- 账户里的主板、创业板个股都视为本策略持仓（QMT 持仓不区分策略）；ETF、可转债、科创板等持仓不碰
 
 使用
 ----
@@ -385,6 +385,11 @@ def is_excluded_board(code):
     return code.startswith(("688", "689")) or code.endswith(".BJ")
 
 
+def is_strategy_stock(code):
+    """本策略管理的品种：沪市主板 60xxxx、深市主板 00xxxx、创业板 30xxxx。ETF、可转债、科创板等持仓不碰"""
+    return (code.endswith(".SH") and code.startswith("60")) or (code.endswith(".SZ") and code.startswith(("00", "30")))
+
+
 # ======================================================================
 # 交易规则（纯函数，可在本地测试）
 # ======================================================================
@@ -599,22 +604,29 @@ def compute_signal(ContextInfo, today):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))
 
 
-def get_holdings(ContextInfo):
-    """{代码: (总数量, 可卖数量, 成本价)}"""
-    out = {}
+def own_positions():
+    """账户持仓中属于本策略管理品种的（主板、创业板个股）"""
+    out = []
     for p in get_trade_detail_data(ACCOUNT, "stock", "position"):
-        if p.m_nVolume <= 0:
-            continue
         code = "%s.%s" % (p.m_strInstrumentID, p.m_strExchangeID)
-        out[code] = (p.m_nVolume, p.m_nCanUseVolume, p.m_dOpenPrice)
+        if p.m_nVolume > 0 and is_strategy_stock(code):
+            out.append((code, p))
     return out
 
 
+def get_holdings(ContextInfo):
+    """{代码: (总数量, 可卖数量, 成本价)}"""
+    return dict((code, (p.m_nVolume, p.m_nCanUseVolume, p.m_dOpenPrice)) for code, p in own_positions())
+
+
 def get_capital():
+    """(策略资金, 可用现金)。策略资金 = 本策略管理品种的持仓市值 + 可用现金，不超过 MAX_CAPITAL"""
     acc = get_trade_detail_data(ACCOUNT, "stock", "account")
     if not acc:
         return 0.0, 0.0
-    return min(acc[0].m_dBalance, MAX_CAPITAL), acc[0].m_dAvailable
+    available = acc[0].m_dAvailable
+    value = sum(p.m_dMarketValue for _, p in own_positions())
+    return min(value + available, MAX_CAPITAL), available
 
 
 def ticks(ContextInfo, codes):

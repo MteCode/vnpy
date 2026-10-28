@@ -90,3 +90,13 @@ def test_load_daily_bars_error_returns_empty() -> None:
             raise RuntimeError("数据未下载")
 
     assert q.load_daily_bars(Ctx(), ["A"], "20261028") == {}
+
+
+def test_load_daily_bars_volume_lots_to_shares() -> None:
+    import pandas as pd
+
+    class Ctx:
+        def get_market_data_ex(self, fields, codes, **kwargs):
+            return {"A": pd.DataFrame({f: [5.0] for f in fields}, index=["20261027"])}
+
+    assert q.load_daily_bars(Ctx(), ["A"], "20261028")["A"]["volume"] == [500.0], "QMT 成交量是手，换成股"

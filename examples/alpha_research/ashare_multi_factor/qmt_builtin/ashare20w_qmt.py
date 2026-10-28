@@ -67,6 +67,7 @@ SIGNAL_TIME = "0920"               # 每天开盘前算信号的时点（用到�
 BUY_WAIT_SECONDS = 120             # 卖单最长等待
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
+MIN_COVERAGE = 0.9                 # 有日线的股票不到股票池的这个比例（如深市没下载）：不调仓
 MARKET_SECTOR = "沪深A股"
 BENCHMARK = "000300.SH"
 
@@ -479,7 +480,7 @@ def handlebar(ContextInfo):
         g.signal_tried = hhmm
         compute_signal(ContextInfo, today)
 
-    if g.phase == "idle" and hhmm >= CHECK_TIME and g.ranks:
+    if g.phase == "idle" and hhmm >= CHECK_TIME:
         if hhmm >= CHECK_DEADLINE:
             g.phase = "bought"
             print("[%s] %s 之后才启动，今天不再检查（防止重复调仓）" % (STRATEGY_NAME, CHECK_DEADLINE))
@@ -541,6 +542,7 @@ def load_daily_bars(ContextInfo, codes, today):
         bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
         for field in fields:
             bar[field] = [float(x) for x in df[field].tolist()]
+        bar["volume"] = [x * 100 for x in bar["volume"]]   # QMT 成交量单位是手，实验室是股
         keep = [i for i, d in enumerate(bar["dates"]) if d < today]
         bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
         bar = clean_bars(bar)
@@ -571,6 +573,12 @@ def compute_signal(ContextInfo, today):
     if g.stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
+    if len(bars) < len(codes) * MIN_COVERAGE:
+        g.stale = True
+        print("[%s] 警告：股票池 %d 只，只有 %d 只取到日线（沪市 %d、深市 %d）。请在「数据管理」补充沪深A股日线；"
+              "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, len(codes), len(bars),
+                                         sum(1 for c in bars if c.endswith(".SH")),
+                                         sum(1 for c in bars if c.endswith(".SZ"))))
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
@@ -624,6 +632,9 @@ def order(ContextInfo, code, side, volume, price, reason):
 def daily_check(ContextInfo, today):
     """09:31：ST、止损、止盈每天查；调仓日加上淘汰卖出，卖单成交后再买"""
     g.phase = "checked"
+    if not g.ranks:
+        g.stale = True
+        print("[%s] 警告：到 %s 还没算出信号，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, CHECK_TIME))
     g.rebalance_today = is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
     holdings = get_holdings(ContextInfo)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)

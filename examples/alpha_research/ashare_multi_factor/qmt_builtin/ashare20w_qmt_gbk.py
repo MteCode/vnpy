@@ -67,6 +67,7 @@ SIGNAL_TIME = "0920"               # √øÃÏø™≈Ã«∞À„–≈∫≈µƒ ±µ„£®”√µΩ«∞“ªΩª“◊»’ ’≈Ã£
 BUY_WAIT_SECONDS = 120             # ¬Ùµ•◊Ó≥§µ»¥˝
 CASH_SETTLE_SECONDS = 15           # ¬Ùµ•≥…Ωª∫Ûµ»◊ ΩÀ¢–¬
 HISTORY_DAYS = 260                 # »°∂‡…Ÿ∏ˆΩª“◊»’µƒ»’œﬂ£®◊Ó≥§¥∞ø⁄ 120 »’ + ”‡¡ø£©
+MIN_COVERAGE = 0.9                 # ”–»’œﬂµƒπ…∆±≤ªµΩπ…∆±≥ÿµƒ’‚∏ˆ±»¿˝£®»Á…Ó –√ªœ¬‘ÿ£©£∫≤ªµ˜≤÷
 MARKET_SECTOR = "ª¶…ÓAπ…"
 BENCHMARK = "000300.SH"
 
@@ -479,7 +480,7 @@ def handlebar(ContextInfo):
         g.signal_tried = hhmm
         compute_signal(ContextInfo, today)
 
-    if g.phase == "idle" and hhmm >= CHECK_TIME and g.ranks:
+    if g.phase == "idle" and hhmm >= CHECK_TIME:
         if hhmm >= CHECK_DEADLINE:
             g.phase = "bought"
             print("[%s] %s ÷Æ∫Û≤≈∆Ù∂Ø£¨ΩÒÃÏ≤ª‘ŸºÏ≤È£®∑¿÷π÷ÿ∏¥µ˜≤÷£©" % (STRATEGY_NAME, CHECK_DEADLINE))
@@ -541,6 +542,7 @@ def load_daily_bars(ContextInfo, codes, today):
         bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
         for field in fields:
             bar[field] = [float(x) for x in df[field].tolist()]
+        bar["volume"] = [x * 100 for x in bar["volume"]]   # QMT ≥…Ωª¡øµ•Œª « ÷£¨ µ—È “ «π…
         keep = [i for i, d in enumerate(bar["dates"]) if d < today]
         bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
         bar = clean_bars(bar)
@@ -571,6 +573,12 @@ def compute_signal(ContextInfo, today):
     if g.stale:
         print("[%s] æØ∏Ê£∫◊Ó–¬»’œﬂ « %s£¨≤ª «…œ“ª∏ˆΩª“◊»’ %s°£«Î‘⁄°∏ ˝æ›π‹¿Ì°π≤π≥‰»’œﬂ£ª"
               "ΩÒÃÏ÷ª◊ˆ ST°¢÷πÀ°¢÷π”ØºÏ≤È£¨≤ªµ˜≤÷" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
+    if len(bars) < len(codes) * MIN_COVERAGE:
+        g.stale = True
+        print("[%s] æØ∏Ê£∫π…∆±≥ÿ %d ÷ª£¨÷ª”– %d ÷ª»°µΩ»’œﬂ£®ª¶ – %d°¢…Ó – %d£©°£«Î‘⁄°∏ ˝æ›π‹¿Ì°π≤π≥‰ª¶…ÓAπ…»’œﬂ£ª"
+              "ΩÒÃÏ÷ª◊ˆ ST°¢÷πÀ°¢÷π”ØºÏ≤È£¨≤ªµ˜≤÷" % (STRATEGY_NAME, len(codes), len(bars),
+                                         sum(1 for c in bars if c.endswith(".SH")),
+                                         sum(1 for c in bars if c.endswith(".SZ"))))
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
@@ -624,6 +632,9 @@ def order(ContextInfo, code, side, volume, price, reason):
 def daily_check(ContextInfo, today):
     """09:31£∫ST°¢÷πÀ°¢÷π”Ø√øÃÏ≤È£ªµ˜≤÷»’º”…œÃ‘Ã≠¬Ù≥ˆ£¨¬Ùµ•≥…Ωª∫Û‘Ÿ¬Ú"""
     g.phase = "checked"
+    if not g.ranks:
+        g.stale = True
+        print("[%s] æØ∏Ê£∫µΩ %s ªπ√ªÀ„≥ˆ–≈∫≈£¨ΩÒÃÏ÷ª◊ˆ ST°¢÷πÀ°¢÷π”ØºÏ≤È£¨≤ªµ˜≤÷" % (STRATEGY_NAME, CHECK_TIME))
     g.rebalance_today = is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
     holdings = get_holdings(ContextInfo)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)

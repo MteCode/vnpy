@@ -78,3 +78,27 @@ def test_infer_includes_today() -> None:
     assert q.infer_includes_today([([10.0, 10.2], 10.0), ([5.1, 5.1], 5.1)]) is None
     assert q.infer_includes_today([([10.0, 10.2], 10.0), ([21.0, 20.5], 21.0), ([9.8, 10.0], 10.0)]) is None
     assert q.infer_includes_today([([], 10.0), ([10.0], 10.0)]) is None
+
+
+def test_load_daily_bars_ex_drops_today_and_suspended() -> None:
+    import pandas as pd
+
+    class Ctx:
+        def get_market_data_ex(self, fields, codes, **kwargs):
+            idx = ["20261023", "20261026", "20261027", "20261028"]
+            df = pd.DataFrame({f: [1.0, 2.0, 3.0, 4.0] for f in fields}, index=idx)
+            df.loc["20261026", "volume"] = 0          # 停牌日
+            return {"A": df, "B": df.iloc[:0]}
+
+    bars = q.load_daily_bars_ex(Ctx(), ["A", "B"], "20261028")
+    assert list(bars) == ["A"]
+    assert bars["A"]["dates"] == ["20261023", "20261027"], "去掉今天的K线和停牌日"
+    assert bars["A"]["close"] == [1.0, 3.0]
+
+
+def test_load_daily_bars_ex_unavailable_returns_none() -> None:
+    class Ctx:
+        def get_market_data_ex(self, *args, **kwargs):
+            raise ImportError("No module named 'pandas'")
+
+    assert q.load_daily_bars_ex(Ctx(), ["A"], "20261028") is None

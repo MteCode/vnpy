@@ -546,6 +546,33 @@ def trading_days(ContextInfo, count=400):
     return [str(d)[:8] for d in days]
 
 
+def load_daily_bars_ex(ContextInfo, codes, today):
+    """
+    用 get_market_data_ex 取全市场日线（等比后复权、不填充停牌日，与本地实验室数据口径相同），带日期。
+    需要 pandas（QMT 的 Python 3.12 环境），取不到返回 None，改用 get_history_data
+    """
+    fields = ["open", "high", "low", "close", "volume", "amount"]
+    try:
+        data = ContextInfo.get_market_data_ex(fields, codes, period="1d", count=HISTORY_DAYS + 1,
+                                              dividend_type="back_ratio", fill_data=False, subscribe=False)
+    except Exception as e:
+        print("[%s] get_market_data_ex 不可用（%s: %s），改用 get_history_data" % (STRATEGY_NAME, type(e).__name__, e))
+        return None
+    bars = {}
+    for code, df in data.items():
+        if df is None or not len(df):
+            continue
+        bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
+        for field in fields:
+            bar[field] = [float(x) for x in df[field].tolist()]
+        keep = [i for i, d in enumerate(bar["dates"]) if d < today]
+        bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
+        bar = clean_bars(bar)
+        if bar["dates"]:
+            bars[code] = bar
+    return bars or None
+
+
 def detect_includes_today(ContextInfo):
     """get_history_data 现在返回的最后一根日线是否为今天；参数写了 True/False 就用参数"""
     if DATA_INCLUDES_TODAY is not None:
@@ -569,7 +596,7 @@ def load_daily_bars(ContextInfo, codes, today, includes_today):
 
     get_history_data 不依赖 pandas，但不返回日期：skip_paused=False 时每只股票按完整交易日历返回，
     与日历末尾对齐即可得到日期。最后一根是否为今天（盘中未走完的K线）由 detect_includes_today 判断；
-    判断错会让所有日期错位一天，所以每次都打印浦发银行最近 3 天供核对。
+    判断错会让所有日期错位一天，所以 compute_signal 每次都打印浦发银行最近 3 天供核对。
     """
     days = trading_days(ContextInfo, HISTORY_DAYS + 40)
     days = [d for d in days if d <= today] if includes_today else [d for d in days if d < today]
@@ -601,10 +628,6 @@ def load_daily_bars(ContextInfo, codes, today, includes_today):
         bar = clean_bars(bar)
         if bar["dates"]:
             bars[code] = bar
-
-    sample = bars.get("600000.SH")
-    if sample:
-        print("[%s] 核对日期对齐：浦发银行 %s" % (STRATEGY_NAME, list(zip(sample["dates"][-3:], sample["close"][-3:]))))
     return bars
 
 
@@ -616,14 +639,19 @@ def compute_signal(ContextInfo, today):
     if not codes:
         print("[%s] 股票池为空，请在「数据管理」补充板块数据" % STRATEGY_NAME)
         return
-    includes_today = detect_includes_today(ContextInfo)
-    if includes_today is None:
-        if not g.align_warned:
-            g.align_warned = True
-            print("[%s] 判断不出日线是否含今天，暂不算信号（会继续重试）。"
-                  "确认 QMT 的行为后可把 DATA_INCLUDES_TODAY 写成 True/False" % STRATEGY_NAME)
-        return
-    bars = load_daily_bars(ContextInfo, codes, today, includes_today)
+    bars = load_daily_bars_ex(ContextInfo, codes, today)
+    if bars is None:
+        includes_today = detect_includes_today(ContextInfo)
+        if includes_today is None:
+            if not g.align_warned:
+                g.align_warned = True
+                print("[%s] 判断不出日线是否含今天，暂不算信号（会继续重试）。"
+                      "确认 QMT 的行为后可把 DATA_INCLUDES_TODAY 写成 True/False" % STRATEGY_NAME)
+            return
+        bars = load_daily_bars(ContextInfo, codes, today, includes_today)
+    sample = bars.get("600000.SH")
+    if sample:
+        print("[%s] 核对日期：浦发银行 %s" % (STRATEGY_NAME, list(zip(sample["dates"][-3:], sample["close"][-3:]))))
     if not bars:
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
         return

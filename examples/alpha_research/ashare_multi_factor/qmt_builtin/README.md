@@ -3,9 +3,13 @@
 选股和交易全部在大 QMT 的内置 Python 里完成，运行时不读写文件、不连网络，
 符合券商"交易信号完全在 QMT 系统内部产生、不与外部环境交互"的要求。
 
-**只用 Python 标准库**：国金 NEW-QMT 内置 Python 3.6.8，标准库被精简（没有 urllib、http、email、xml、
-logging、unittest 等），numpy/pandas 无法加载。补回被删的模块等于绕开券商的限制，所以因子全部用
-`math` 实现；全市场约 4600 只，本地 Python 3.11 计算 2 秒。取数用不依赖 pandas 的 `get_history_data`。
+**因子只用 Python 标准库**（`math`），QMT 的两个 Python 环境都能跑：
+- Python 3.12（QMT 官方更新包，2026-10-27 起提供，自带 numpy/pandas）：取数用 `get_market_data_ex`，
+  等比后复权、不填充停牌日，与本地实验室口径相同，带日期。
+- Python 3.6.8（旧环境，标准库被精简，numpy/pandas 无法加载）：`get_market_data_ex` 不可用时自动改用
+  `get_history_data`，日期靠交易日历对齐（见部署步骤 3）。补回被删的模块等于绕开券商的限制，不这样做。
+
+全市场约 4600 只，本地 Python 3.11 计算因子 2 秒。
 
 | 文件 | 作用 |
 |---|---|
@@ -42,7 +46,7 @@ logging、unittest 等），numpy/pandas 无法加载。补回被删的模块等
    （或在设置里开启自动补充）。策略发现最新日线不是上一个交易日时，只做 ST、止损、止盈，不调仓，并在日志里报警。
 3. **新建策略**：模型研究 → 新建 Python 策略，内容用 `ashare20w_qmt_gbk.py`。
    主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号。
-   `get_history_data` 不返回日期，最后一根日线是不是今天（盘中未走完的K线）由策略每天自动判断：
+   在 QMT 的 Python 设置里选 3.12。只有退回 3.6 时才用 `get_history_data`，它不返回日期，最后一根日线是不是今天（盘中未走完的K线）由策略每天自动判断：
    取 12 只大盘股的不复权收盘价与行情里的昨收比对，至少 3 只能判断且全部一致才算信号，否则每 5 分钟重试。
    日志会打印判断结果和浦发银行最近 3 天的日期、收盘价，与行情软件核对，确认日期没有错位。
    确认过 QMT 的行为后，也可以把 `DATA_INCLUDES_TODAY` 直接写成 True/False。

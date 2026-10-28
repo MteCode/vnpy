@@ -1,12 +1,13 @@
 # coding: utf-8
-# ruff: noqa: UP009, UP031, F821  （QMT 内置 Python 3.6，不用第三方库）
+# ruff: noqa: UP009, UP031, F821  （兼容 QMT 内置 Python 3.6 与 3.12）
 """
-大 QMT 环境检测（第二轮）：不依赖 numpy/pandas 的取数接口
+大 QMT 环境检测（第二轮）：取数接口。Python 3.6 只能用 get_history_data；3.12 带 pandas，可用 get_market_data_ex（带日期）
 
 先在「数据管理」补充：板块数据、沪深A股日线（一年以上）、指数日线。
 新建 Python 策略，粘贴本文件，主图 000300.SH、周期 1 日，点运行，把日志全部复制回来。只打印，不下单。
 """
 
+import sys
 import time
 
 
@@ -21,6 +22,9 @@ def show(name, fn):
 
 def init(ContextInfo):
     print("=== 时间 ===", time.strftime("%Y-%m-%d %H:%M:%S"))
+    print("=== Python ===", sys.version)
+    show("import numpy", lambda: __import__("numpy").__version__)
+    show("import pandas", lambda: __import__("pandas").__version__)
 
     print("=== 股票池 ===")
     for sector in ("沪深A股", "上证A股", "深证A股"):
@@ -56,6 +60,22 @@ def init(ContextInfo):
          lambda: ContextInfo.get_market_data(["close"], stock_code=["600000.SH"], period="1d", count=3,
                                              dividend_type="back_ratio"))
     show("download_history_data 是否存在", lambda: callable(download_history_data))
+
+    print("=== get_market_data_ex（需要 pandas，带日期） ===")
+    show("get_market_data_ex 最近 3 根",
+         lambda: dict((k, (list(df.index), df["close"].tolist(), df["volume"].tolist()))
+                      for k, df in ContextInfo.get_market_data_ex(
+                          ["open", "close", "volume"], ["600000.SH", "000001.SZ"], period="1d", count=3,
+                          dividend_type="back_ratio", fill_data=False, subscribe=False).items()))
+    show("get_market_data_ex 列名", lambda: list(ContextInfo.get_market_data_ex(
+        [], ["600000.SH"], period="1d", count=1, dividend_type="back_ratio", subscribe=False)["600000.SH"].columns))
+    codes_all = ContextInfo.get_stock_list_in_sector("沪深A股")
+    t0 = time.time()
+    show("get_market_data_ex 全市场 260 根",
+         lambda: (len(codes_all), sum(1 for df in ContextInfo.get_market_data_ex(
+             ["open", "high", "low", "close", "volume", "amount"], codes_all, period="1d", count=261,
+             dividend_type="back_ratio", fill_data=False, subscribe=False).values() if len(df))))
+    print("全市场取数耗时 %.1f 秒" % (time.time() - t0))
     print("=== 检测结束 ===")
 
 

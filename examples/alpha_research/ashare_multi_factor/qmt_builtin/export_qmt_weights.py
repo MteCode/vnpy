@@ -15,9 +15,10 @@ from pathlib import Path
 
 import polars as pl
 
+from make_qmt_copies import make_copies
+
 HERE = Path(__file__).parent
 STRATEGY = HERE / "ashare20w_qmt.py"
-GBK_COPY = HERE / "ashare20w_qmt_gbk.py"
 
 
 def render(year: int, weights: dict[str, float]) -> str:
@@ -54,11 +55,9 @@ def main() -> int:
         return 1
     STRATEGY.write_text(new, encoding="utf-8")
 
-    # QMT 策略编辑器按 GBK 读文件
-    gbk = new.replace("# coding: utf-8", "# coding: gbk", 1)
-    GBK_COPY.write_bytes(gbk.encode("gbk"))
+    make_copies(STRATEGY.name)
     print(f"已写入 {year} 年 {len(weights)} 个因子权重：{STRATEGY}")
-    print(f"QMT 用的 GBK 副本：{GBK_COPY}")
+    print("QMT 用的副本：ashare20w_qmt_gbk.py（导入用）、ashare20w_qmt_paste.py（复制粘贴用）")
     return 0
 
 

@@ -47,6 +47,9 @@ import sys
 ACCOUNT = "填你的资金账号"
 STRATEGY_NAME = "ashare20w"
 DRY_RUN = True                     # True：只打印拟下单，不真的下单
+# 核对用：填一个交易日（如 "20261023"），启动时用该日及以前的日线算一次信号并打印前 20，与本地信号对比。
+# 只打印，不影响交易；核对完改回 ""
+VERIFY_SIGNAL_DAY = ""
 
 MAX_CAPITAL = 200000.0             # 策略资金上限（硬约束 20 万）
 TOP_K = 10                         # 持仓数
@@ -464,6 +467,12 @@ def init(ContextInfo):
     if not WEIGHTS:
         print("[%s] 没有因子权重：先用本地 export_qmt_weights.py 生成 WEIGHTS 段" % STRATEGY_NAME)
     print("[%s] 启动：资金上限 %.0f，%s" % (STRATEGY_NAME, MAX_CAPITAL, "只打印不下单" if DRY_RUN else "实盘下单"))
+    if VERIFY_SIGNAL_DAY:
+        days = trading_days(ContextInfo)
+        later = [d for d in days if d > VERIFY_SIGNAL_DAY]
+        print("[%s] 核对：用 %s 及以前的日线算信号" % (STRATEGY_NAME, VERIFY_SIGNAL_DAY))
+        compute_signal(ContextInfo, later[0] if later else "99999999")
+        g.ranks = {}                  # 核对结果不用于交易
 
 
 def handlebar(ContextInfo):

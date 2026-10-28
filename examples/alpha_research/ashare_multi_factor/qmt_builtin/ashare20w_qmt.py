@@ -67,8 +67,11 @@ BUY_WAIT_SECONDS = 120             # 卖单最长等待
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
 # get_history_data 在当前时点返回的最后一根日线是否为今天（盘中未走完的K线）。
-# 按 qmt_env_check2 的结果设为 True/False；为 None 时策略不算信号
+# None：每天用几只大盘股的不复权收盘价与行情里的昨收比对，自动判断；判断不出来就不算信号。
+# 确认过 QMT 的行为后也可以直接写 True/False
 DATA_INCLUDES_TODAY = None
+ALIGN_SAMPLES = ["600000.SH", "600036.SH", "601318.SH", "600519.SH", "601398.SH", "600900.SH",
+                 "600030.SH", "000001.SZ", "000333.SZ", "000858.SZ", "000651.SZ", "002594.SZ"]
 MARKET_SECTOR = "沪深A股"
 BENCHMARK = "000300.SH"
 
@@ -437,6 +440,25 @@ def round_price(p):
     return float(int(p * 100 + 0.5)) / 100
 
 
+def infer_includes_today(samples):
+    """
+    samples：[(不复权收盘价列表, 昨收)]。最后一根等于昨收、倒数第二根不等 → 最后一根是昨天（不含今天）；
+    倒数第二根等于昨收、最后一根不等 → 含今天。两根都等于或都不等的股票不计票（停牌、平盘、开盘前今天的K线
+    还停在昨收）。至少 3 只能判断且全部一致才返回 True/False，否则返回 None
+    """
+    votes = []
+    for closes, pre_close in samples:
+        if len(closes) < 2 or not pre_close:
+            continue
+        last = abs(closes[-1] - pre_close) < 0.005
+        prev = abs(closes[-2] - pre_close) < 0.005
+        if last != prev:
+            votes.append(prev)
+    if len(votes) < 3 or len(set(votes)) != 1:
+        return None
+    return votes[0]
+
+
 # ======================================================================
 # QMT 运行时（以下函数只在 QMT 里调用）
 # ======================================================================
@@ -459,6 +481,8 @@ def init(ContextInfo):
     g.pending_exit = {}           # {代码: 原因}，跌停/停牌没卖掉的，次日继续
     g.planned_sells = set()       # 空跑时当作已卖出，用来算补仓数量
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
+    g.signal_tried = ""           # 上次尝试算信号的时分：失败时每 5 分钟重试一次
+    g.align_warned = False
     if not WEIGHTS:
         print("[%s] 没有因子权重：先用本地 export_qmt_weights.py 生成 WEIGHTS 段" % STRATEGY_NAME)
     print("[%s] 启动：资金上限 %.0f，%s" % (STRATEGY_NAME, MAX_CAPITAL, "只打印不下单" if DRY_RUN else "实盘下单"))
@@ -474,7 +498,8 @@ def handlebar(ContextInfo):
     if today != g.day:
         new_day(ContextInfo, today)
 
-    if not g.ranks and hhmm >= SIGNAL_TIME:
+    if not g.ranks and hhmm >= SIGNAL_TIME and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5):
+        g.signal_tried = hhmm
         compute_signal(ContextInfo, today)
 
     if g.phase == "idle" and hhmm >= CHECK_TIME and g.ranks:
@@ -498,7 +523,14 @@ def new_day(ContextInfo, today):
     g.phase = "idle"
     g.sell_sent_at = None
     g.planned_sells = set()
+    g.signal_tried = ""
+    g.align_warned = False
     print("[%s] 新交易日 %s" % (STRATEGY_NAME, today))
+
+
+def minutes_between(a, b):
+    """两个 HHMM 之间的分钟数"""
+    return (int(b[:2]) * 60 + int(b[2:])) - (int(a[:2]) * 60 + int(a[2:]))
 
 
 def ordered_today():
@@ -514,16 +546,33 @@ def trading_days(ContextInfo, count=400):
     return [str(d)[:8] for d in days]
 
 
-def load_daily_bars(ContextInfo, codes, today):
+def detect_includes_today(ContextInfo):
+    """get_history_data 现在返回的最后一根日线是否为今天；参数写了 True/False 就用参数"""
+    if DATA_INCLUDES_TODAY is not None:
+        return DATA_INCLUDES_TODAY
+    ContextInfo.set_universe(ALIGN_SAMPLES)
+    closes = ContextInfo.get_history_data(3, "1d", "close", 0, False)
+    full = ContextInfo.get_full_tick(ALIGN_SAMPLES)
+    samples = []
+    for code in ALIGN_SAMPLES:
+        pre_close = float((full.get(code) or {}).get("lastClose") or 0)
+        samples.append(([float(x) for x in closes.get(code) or []], pre_close))
+    result = infer_includes_today(samples)
+    print("[%s] 日线是否含今天：%s（样本 %s）" % (STRATEGY_NAME, {True: "含", False: "不含", None: "判断不出"}[result],
+                                          [(s[0][-2:], s[1]) for s in samples[:3]]))
+    return result
+
+
+def load_daily_bars(ContextInfo, codes, today, includes_today):
     """
     全市场日线（等比后复权）：{代码: {"dates", "open", ..., "amount"}}，只含今天以前、已去掉停牌日
 
     get_history_data 不依赖 pandas，但不返回日期：skip_paused=False 时每只股票按完整交易日历返回，
-    与日历末尾对齐即可得到日期。返回的最后一根是否为今天（盘中未走完的K线）由 DATA_INCLUDES_TODAY 指定，
-    按 qmt_env_check2 的结果设置；设错会让所有日期错位一天，所以每次都打印浦发银行最近 3 天供核对。
+    与日历末尾对齐即可得到日期。最后一根是否为今天（盘中未走完的K线）由 detect_includes_today 判断；
+    判断错会让所有日期错位一天，所以每次都打印浦发银行最近 3 天供核对。
     """
     days = trading_days(ContextInfo, HISTORY_DAYS + 40)
-    days = [d for d in days if d <= today] if DATA_INCLUDES_TODAY else [d for d in days if d < today]
+    days = [d for d in days if d <= today] if includes_today else [d for d in days if d < today]
     ContextInfo.set_universe(codes)
     raw = {}
     for field in ("open", "high", "low", "close", "volume", "amount"):
@@ -563,14 +612,18 @@ def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
         return
-    if DATA_INCLUDES_TODAY is None:
-        print("[%s] 先按 qmt_env_check2 的结果设置 DATA_INCLUDES_TODAY" % STRATEGY_NAME)
-        return
     codes = [c for c in ContextInfo.get_stock_list_in_sector(MARKET_SECTOR) if not is_excluded_board(c)]
     if not codes:
         print("[%s] 股票池为空，请在「数据管理」补充板块数据" % STRATEGY_NAME)
         return
-    bars = load_daily_bars(ContextInfo, codes, today)
+    includes_today = detect_includes_today(ContextInfo)
+    if includes_today is None:
+        if not g.align_warned:
+            g.align_warned = True
+            print("[%s] 判断不出日线是否含今天，暂不算信号（会继续重试）。"
+                  "确认 QMT 的行为后可把 DATA_INCLUDES_TODAY 写成 True/False" % STRATEGY_NAME)
+        return
+    bars = load_daily_bars(ContextInfo, codes, today, includes_today)
     if not bars:
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
         return

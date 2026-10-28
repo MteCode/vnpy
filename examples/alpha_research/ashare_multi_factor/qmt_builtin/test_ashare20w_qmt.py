@@ -66,3 +66,15 @@ def test_stock_factors_short_history_no_crash() -> None:
     f = q.stock_factors(x, [v * 1.01 for v in x], [v * 0.99 for v in x], x, [1e6] * n, [1e7] * n, [0.001] * n)
     assert math.isnan(f["ret_60"]) and math.isnan(f["mom_120_20"])
     assert f["ret_5"] == pytest.approx(x[-1] / x[-6] - 1)
+
+
+def test_infer_includes_today() -> None:
+    # 不含今天：最后一根 = 昨收
+    assert q.infer_includes_today([([9.8, 10.0], 10.0), ([20.0, 21.0], 21.0), ([5.0, 5.1], 5.1)]) is False
+    # 含今天：倒数第二根 = 昨收；今天的K线停在昨收（开盘前）或已有集合竞价价的都不计票/计票
+    samples = [([10.0, 10.2], 10.0), ([21.0, 20.5], 21.0), ([5.1, 5.1], 5.1), ([7.0, 7.3], 7.0)]
+    assert q.infer_includes_today(samples) is True
+    # 能判断的不足 3 只、或者互相矛盾：判断不出
+    assert q.infer_includes_today([([10.0, 10.2], 10.0), ([5.1, 5.1], 5.1)]) is None
+    assert q.infer_includes_today([([10.0, 10.2], 10.0), ([21.0, 20.5], 21.0), ([9.8, 10.0], 10.0)]) is None
+    assert q.infer_includes_today([([], 10.0), ([10.0], 10.0)]) is None

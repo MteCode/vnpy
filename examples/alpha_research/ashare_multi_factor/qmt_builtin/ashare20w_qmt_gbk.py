@@ -29,7 +29,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 ----
 1. QMT「数据管理」里补充沪深 A 股、沪深300 的日线数据（之后每天收盘后补一次）
 2. 新建 Python 策略，粘贴本文件；主图选 000300.SH、周期 1 分钟；运行模式选「模拟」
-3. 改 ACCOUNT 为资金账号；DRY_RUN = True 时只打印、不下单。先空跑几天，核对打印的
+3. 在 QMT 运行界面选择资金账号（ACCOUNT 留空即用界面选的）；DRY_RUN = True 时只打印、不下单。先空跑几天，核对打印的
    前 20 名与本地信号一致、拟下单合理，再改为 False
 4. 每年 1 月用本地 export_qmt_weights.py 生成当年权重，替换 WEIGHTS 段
 
@@ -44,7 +44,7 @@ import sys
 # ======================================================================
 # 参数
 # ======================================================================
-ACCOUNT = "填你的资金账号"
+ACCOUNT = ""                       # 留空：用 QMT 运行界面里选的资金账号（QMT 注入的全局变量 account）
 STRATEGY_NAME = "ashare20w"
 DRY_RUN = True                     # True：只打印拟下单，不真的下单
 # 核对用：填一个交易日（如 "20261023"），启动时用该日及以前的日线算一次信号并打印前 20，与本地信号对比。
@@ -455,6 +455,13 @@ g = G()
 
 
 def init(ContextInfo):
+    global ACCOUNT
+    ACCOUNT = ACCOUNT or str(globals().get("account") or "")
+    g.disabled = not ACCOUNT
+    if g.disabled:
+        print("[%s] 没有资金账号：在运行界面选择账号，或在 ACCOUNT 里填写。策略不运行" % STRATEGY_NAME)
+        return
+    print("[%s] 资金账号 ****%s" % (STRATEGY_NAME, ACCOUNT[-4:]))
     ContextInfo.set_account(ACCOUNT)
     g.day = ""
     g.ranks = {}
@@ -481,7 +488,7 @@ def init(ContextInfo):
 
 
 def handlebar(ContextInfo):
-    if not ContextInfo.is_last_bar():
+    if g.disabled or not ContextInfo.is_last_bar():
         return
     now = _dt.datetime.now()
     today = now.strftime("%Y%m%d")

@@ -5,13 +5,13 @@
 
 先在「数据管理」补充：板块数据、沪深A股日线（一年以上）、指数日线。
 新建 Python 策略，Python 版本选 3.12，粘贴本文件，主图 000300.SH、周期 1 日，点运行，把日志全部复制回来。
-只打印，不下单。查询交易接口要先把 ACCOUNT 改成资金账号（不改则跳过这部分）。
+只打印，不下单。交易查询用运行界面里选的资金账号（也可在 ACCOUNT 里填写），没有账号则跳过。
 """
 
 import sys
 import time
 
-ACCOUNT = "填你的资金账号"
+ACCOUNT = ""   # 留空：用 QMT 运行界面里选的资金账号
 
 
 def show(name, fn):
@@ -91,10 +91,13 @@ def init(ContextInfo):
              ["open", "high", "low", "close", "volume", "amount"], codes_all, period="1d", count=261,
              dividend_type="back_ratio", fill_data=False, subscribe=False).values() if len(df))))
     print("全市场取数耗时 %.1f 秒" % (time.time() - t0))
-    if ACCOUNT.isdigit():
+    global ACCOUNT
+    ACCOUNT = ACCOUNT or str(globals().get("account") or "")
+    print("=== 运行界面选的账号 ===", "****" + ACCOUNT[-4:] if ACCOUNT else "没有")
+    if ACCOUNT:
         check_trade(ContextInfo)
     else:
-        print("=== 交易查询：未填 ACCOUNT，跳过 ===")
+        print("=== 交易查询：没有资金账号，跳过 ===")
     print("=== 检测结束 ===")
 
 

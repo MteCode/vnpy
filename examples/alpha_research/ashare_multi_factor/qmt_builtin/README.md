@@ -43,7 +43,7 @@
 2. **QMT 数据**：「数据管理」→ 补充数据 → 板块数据；沪深 A 股、沪深300 日线（一年以上）。每个交易日收盘后补一次
    （或在设置里开启自动补充）。策略发现最新日线不是上一个交易日时，只做 ST、止损、止盈，不调仓，并在日志里报警。
 3. **新建策略**：模型研究 → 新建 Python 策略，内容用 `ashare20w_qmt_gbk.py`。
-   Python 版本选 3.12，主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号。
+   Python 版本选 3.12，主图 000300.SH，周期 1 分钟。在运行界面选择资金账号（`ACCOUNT` 留空即用界面选的）。
    日志会打印浦发银行最近 3 天的日期和收盘价，与行情软件核对。取数失败时每 5 分钟重试。
 4. **空跑**（`DRY_RUN = True`，默认）：运行模式选「模拟」，连续跑几个交易日：
    - 09:20 日志打印信号日和前 20 名，与本地 `verify_qmt_port.py signal` 或本地信号核对
@@ -62,7 +62,7 @@
 | `ContextInfo.get_stock_name`、`get_instrumentdetail`（`UpStopPrice`/`DownStopPrice`） | ST 判断、涨跌停价 |
 | `ContextInfo.get_full_tick`（`lastPrice`/`volume`） | 最新价、当天是否有成交 |
 | `ContextInfo.get_trading_dates` | 交易日历（调仓节奏） |
-| `get_trade_detail_data(账号, "stock", "position"/"account"/"order")` | 持仓（`m_dOpenPrice` 作为成本价、`m_dMarketValue` 市值）、资金、委托；`qmt_env_check2` 填 ACCOUNT 后可只读检测这些字段 |
+| `get_trade_detail_data(账号, "stock", "position"/"account"/"order")` | 持仓（`m_dOpenPrice` 作为成本价、`m_dMarketValue` 市值）、资金、委托；`qmt_env_check2` 用运行界面选的账号只读检测这些字段 |
 | `passorder(23/24, 1101, 账号, 代码, 11, 价格, 数量, 策略名, 2, 策略名, ContextInfo)` | 限价买卖，备注为策略名 |
 
 ## 防止重复下单

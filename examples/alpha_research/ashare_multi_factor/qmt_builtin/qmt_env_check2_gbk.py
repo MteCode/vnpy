@@ -1,10 +1,11 @@
 # coding: gbk
-# ruff: noqa: UP009, UP031, F821  （兼容 QMT 内置 Python 3.6 与 3.12）
+# ruff: noqa: UP009, UP031, F821  （timetag_to_datetime 等由 QMT 注入）
 """
-大 QMT 环境检测（第二轮）：取数接口。Python 3.6 只能用 get_history_data；3.12 带 pandas，可用 get_market_data_ex（带日期）
+大 QMT 环境检测：策略要用到的取数接口（QMT 官方 Python 3.12）
 
 先在「数据管理」补充：板块数据、沪深A股日线（一年以上）、指数日线。
-新建 Python 策略，粘贴本文件，主图 000300.SH、周期 1 日，点运行，把日志全部复制回来。只打印，不下单。
+新建 Python 策略，Python 版本选 3.12，粘贴本文件，主图 000300.SH、周期 1 日，点运行，把日志全部复制回来。
+只打印，不下单。
 """
 
 import sys
@@ -23,7 +24,8 @@ def show(name, fn):
 def init(ContextInfo):
     print("=== 时间 ===", time.strftime("%Y-%m-%d %H:%M:%S"))
     print("=== Python ===", sys.version)
-    show("import numpy", lambda: __import__("numpy").__version__)
+    if sys.version_info < (3, 12):
+        print("!!! 不是 Python 3.12：在 QMT 的 Python 设置里切到 3.12 再运行")
     show("import pandas", lambda: __import__("pandas").__version__)
 
     print("=== 股票池 ===")
@@ -32,46 +34,28 @@ def init(ContextInfo):
 
     print("=== 交易日历 ===")
     show("get_trading_dates('SH', '', '', 5)", lambda: ContextInfo.get_trading_dates("SH", "", "", 5, "1d"))
-    show("get_trading_dates('000300.SH', '', '', 5)", lambda: ContextInfo.get_trading_dates("000300.SH", "", "", 5, "1d"))
-    show("get_trading_dates('600000.SH', 20261001..)",
-         lambda: ContextInfo.get_trading_dates("600000.SH", "20261001", "", -1, "1d"))
 
-    print("=== 日线（不依赖 pandas） ===")
-    codes = ["600000.SH", "000001.SZ", "000300.SH"]
-    show("set_universe", lambda: ContextInfo.set_universe(codes))
-    for field in ("close", "open", "volume", "amount"):
-        show("get_history_data(5, 1d, %s, 等比后复权)" % field,
-             lambda f=field: ContextInfo.get_history_data(5, "1d", f, 4))
-    show("get_history_data(5, close, 不复权)", lambda: ContextInfo.get_history_data(5, "1d", "close", 0))
-    show("get_history_data(5, close, skip_paused=False)",
-         lambda: ContextInfo.get_history_data(5, "1d", "close", 4, False))
-    show("get_history_data(260, close) 长度",
-         lambda: dict((k, len(v)) for k, v in ContextInfo.get_history_data(260, "1d", "close", 4).items()))
-
-    print("=== 当前K线时间（判断取到的最后一根是不是今天） ===")
-    show("barpos", lambda: ContextInfo.barpos)
+    print("=== 名称、涨跌停价、最新行情 ===")
+    show("get_stock_name 600000.SH", lambda: ContextInfo.get_stock_name("600000.SH"))
+    show("get_instrumentdetail 600000.SH",
+         lambda: dict((k, v) for k, v in (ContextInfo.get_instrumentdetail("600000.SH") or {}).items()
+                      if k in ("InstrumentName", "UpStopPrice", "DownStopPrice")))
+    show("get_full_tick 600000.SH",
+         lambda: dict((k, v) for k, v in ContextInfo.get_full_tick(["600000.SH"])["600000.SH"].items()
+                      if k in ("timetag", "lastPrice", "lastClose", "volume")))
     show("bar timetag", lambda: timetag_to_datetime(ContextInfo.get_bar_timetag(ContextInfo.barpos), "%Y%m%d %H%M%S"))
-    show("get_full_tick 000300.SH",
-         lambda: dict((k, v) for k, v in ContextInfo.get_full_tick(["000300.SH"])["000300.SH"].items()
-                      if k in ("timetag", "lastPrice", "lastClose")))
 
-    print("=== 其他取数接口 ===")
-    show("get_market_data(close, count=3)",
-         lambda: ContextInfo.get_market_data(["close"], stock_code=["600000.SH"], period="1d", count=3,
-                                             dividend_type="back_ratio"))
-    show("download_history_data 是否存在", lambda: callable(download_history_data))
-
-    print("=== get_market_data_ex（需要 pandas，带日期） ===")
-    show("get_market_data_ex 最近 3 根",
+    print("=== 日线 get_market_data_ex（等比后复权，带日期） ===")
+    show("最近 3 根（日期, 收盘, 成交量）",
          lambda: dict((k, (list(df.index), df["close"].tolist(), df["volume"].tolist()))
                       for k, df in ContextInfo.get_market_data_ex(
                           ["open", "close", "volume"], ["600000.SH", "000001.SZ"], period="1d", count=3,
                           dividend_type="back_ratio", fill_data=False, subscribe=False).items()))
-    show("get_market_data_ex 列名", lambda: list(ContextInfo.get_market_data_ex(
+    show("列名", lambda: list(ContextInfo.get_market_data_ex(
         [], ["600000.SH"], period="1d", count=1, dividend_type="back_ratio", subscribe=False)["600000.SH"].columns))
     codes_all = ContextInfo.get_stock_list_in_sector("沪深A股")
     t0 = time.time()
-    show("get_market_data_ex 全市场 260 根",
+    show("全市场 261 根（股票数, 有数据的）",
          lambda: (len(codes_all), sum(1 for df in ContextInfo.get_market_data_ex(
              ["open", "high", "low", "close", "volume", "amount"], codes_all, period="1d", count=261,
              dividend_type="back_ratio", fill_data=False, subscribe=False).values() if len(df))))

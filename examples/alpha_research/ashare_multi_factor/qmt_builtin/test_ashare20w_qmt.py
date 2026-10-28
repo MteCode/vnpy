@@ -68,19 +68,7 @@ def test_stock_factors_short_history_no_crash() -> None:
     assert f["ret_5"] == pytest.approx(x[-1] / x[-6] - 1)
 
 
-def test_infer_includes_today() -> None:
-    # 不含今天：最后一根 = 昨收
-    assert q.infer_includes_today([([9.8, 10.0], 10.0), ([20.0, 21.0], 21.0), ([5.0, 5.1], 5.1)]) is False
-    # 含今天：倒数第二根 = 昨收；今天的K线停在昨收（开盘前）或已有集合竞价价的都不计票/计票
-    samples = [([10.0, 10.2], 10.0), ([21.0, 20.5], 21.0), ([5.1, 5.1], 5.1), ([7.0, 7.3], 7.0)]
-    assert q.infer_includes_today(samples) is True
-    # 能判断的不足 3 只、或者互相矛盾：判断不出
-    assert q.infer_includes_today([([10.0, 10.2], 10.0), ([5.1, 5.1], 5.1)]) is None
-    assert q.infer_includes_today([([10.0, 10.2], 10.0), ([21.0, 20.5], 21.0), ([9.8, 10.0], 10.0)]) is None
-    assert q.infer_includes_today([([], 10.0), ([10.0], 10.0)]) is None
-
-
-def test_load_daily_bars_ex_drops_today_and_suspended() -> None:
+def test_load_daily_bars_drops_today_and_suspended() -> None:
     import pandas as pd
 
     class Ctx:
@@ -90,15 +78,15 @@ def test_load_daily_bars_ex_drops_today_and_suspended() -> None:
             df.loc["20261026", "volume"] = 0          # 停牌日
             return {"A": df, "B": df.iloc[:0]}
 
-    bars = q.load_daily_bars_ex(Ctx(), ["A", "B"], "20261028")
+    bars = q.load_daily_bars(Ctx(), ["A", "B"], "20261028")
     assert list(bars) == ["A"]
     assert bars["A"]["dates"] == ["20261023", "20261027"], "去掉今天的K线和停牌日"
     assert bars["A"]["close"] == [1.0, 3.0]
 
 
-def test_load_daily_bars_ex_unavailable_returns_none() -> None:
+def test_load_daily_bars_error_returns_empty() -> None:
     class Ctx:
         def get_market_data_ex(self, *args, **kwargs):
-            raise ImportError("No module named 'pandas'")
+            raise RuntimeError("数据未下载")
 
-    assert q.load_daily_bars_ex(Ctx(), ["A"], "20261028") is None
+    assert q.load_daily_bars(Ctx(), ["A"], "20261028") == {}

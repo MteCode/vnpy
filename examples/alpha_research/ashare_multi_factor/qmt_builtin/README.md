@@ -3,20 +3,16 @@
 选股和交易全部在大 QMT 的内置 Python 里完成，运行时不读写文件、不连网络，
 符合券商"交易信号完全在 QMT 系统内部产生、不与外部环境交互"的要求。
 
-**因子只用 Python 标准库**（`math`），QMT 的两个 Python 环境都能跑：
-- Python 3.12（QMT 官方更新包，2026-10-27 起提供，自带 numpy/pandas）：取数用 `get_market_data_ex`，
-  等比后复权、不填充停牌日，与本地实验室口径相同，带日期。
-- Python 3.6.8（旧环境，标准库被精简，numpy/pandas 无法加载）：`get_market_data_ex` 不可用时自动改用
-  `get_history_data`，日期靠交易日历对齐（见部署步骤 3）。补回被删的模块等于绕开券商的限制，不这样做。
-
-全市场约 4600 只，本地 Python 3.11 计算因子 2 秒。
+**运行环境：QMT 官方 Python 3.12**（QMT 更新包，2026-10-27 起提供，自带 numpy/pandas），不支持 3.6。
+取数用 `get_market_data_ex`：等比后复权、不填充停牌日，与本地实验室口径相同，带日期。
+因子只用标准库 `math` 实现（已与本地 vnpy 表达式逐个核对），全市场约 4600 只，本地计算 2 秒。
 
 | 文件 | 作用 |
 |---|---|
 | `ashare20w_qmt.py` | 策略本体（UTF-8，仓库里维护这一份） |
 | `ashare20w_qmt_gbk.py` | 同内容的 GBK 编码副本，粘贴/导入 QMT 用（由导出脚本生成） |
 | `export_qmt_weights.py` | 把当年因子权重写进策略文件，并生成 GBK 副本 |
-| `qmt_env_check2_gbk.py` | 在 QMT 里检测取数接口（股票池、交易日历、日线是否含当天） |
+| `qmt_env_check2_gbk.py` | 在 QMT 里检测取数接口（Python 版本、股票池、交易日历、日线、全市场取数耗时） |
 | `verify_qmt_port.py` | 本地核对：因子逐个比对、全市场排名与本地信号比对 |
 | `test_ashare20w_qmt.py` | 交易规则的单元测试 |
 
@@ -45,11 +41,8 @@
 2. **QMT 数据**：「数据管理」→ 补充数据 → 板块数据；沪深 A 股、沪深300 日线（一年以上）。每个交易日收盘后补一次
    （或在设置里开启自动补充）。策略发现最新日线不是上一个交易日时，只做 ST、止损、止盈，不调仓，并在日志里报警。
 3. **新建策略**：模型研究 → 新建 Python 策略，内容用 `ashare20w_qmt_gbk.py`。
-   主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号。
-   在 QMT 的 Python 设置里选 3.12。只有退回 3.6 时才用 `get_history_data`，它不返回日期，最后一根日线是不是今天（盘中未走完的K线）由策略每天自动判断：
-   取 12 只大盘股的不复权收盘价与行情里的昨收比对，至少 3 只能判断且全部一致才算信号，否则每 5 分钟重试。
-   日志会打印判断结果和浦发银行最近 3 天的日期、收盘价，与行情软件核对，确认日期没有错位。
-   确认过 QMT 的行为后，也可以把 `DATA_INCLUDES_TODAY` 直接写成 True/False。
+   Python 版本选 3.12，主图 000300.SH，周期 1 分钟。修改 `ACCOUNT` 为资金账号。
+   日志会打印浦发银行最近 3 天的日期和收盘价，与行情软件核对。取数失败时每 5 分钟重试。
 4. **空跑**（`DRY_RUN = True`，默认）：运行模式选「模拟」，连续跑几个交易日：
    - 09:20 日志打印信号日和前 20 名，与本地 `verify_qmt_port.py signal` 或本地信号核对
    - 09:31 打印拟卖出、拟买入，带"【空跑未下单】"
@@ -62,7 +55,7 @@
 
 | 用到的接口 | 用途 |
 |---|---|
-| `ContextInfo.set_universe` + `get_history_data(N, "1d", 字段, 4, False)` | 等比后复权日线（不依赖 pandas；4 = 等比后复权，False = 停牌日也返回、按日历对齐） |
+| `ContextInfo.get_market_data_ex(字段, 代码, period="1d", count=N, dividend_type="back_ratio", fill_data=False, subscribe=False)` | 全市场等比后复权日线，带日期 |
 | `ContextInfo.get_stock_list_in_sector("沪深A股")` | 股票池 |
 | `ContextInfo.get_stock_name`、`get_instrumentdetail`（`UpStopPrice`/`DownStopPrice`） | ST 判断、涨跌停价 |
 | `ContextInfo.get_full_tick`（`lastPrice`/`volume`） | 最新价、当天是否有成交 |

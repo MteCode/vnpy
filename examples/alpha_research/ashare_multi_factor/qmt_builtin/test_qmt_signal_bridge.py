@@ -88,3 +88,18 @@ def test_signal_message(tmp_path: Path) -> None:
     assert msg["type"] == "signal" and msg["signal_day"] == "20261029"
     assert msg["scores"] == [["000001.SZ", 0.3], ["600000.SH", 0.05], ["300001.SZ", -0.1]]
     assert b.signal_message(tmp_path, "nothing") is None
+
+
+def test_bars_push_message_accepted_by_bridge() -> None:
+    """QMT 侧 qmt_bars_push.build_bars_message 生成的消息，桥能原样读进来（两边格式一致）"""
+    import qmt_bars_push as push
+
+    bars = {"600000.SH": {"dates": ["20261029"], "open": [11.0], "high": [11.5], "low": [10.5], "close": [11.2],
+                          "volume": [2000.0], "amount": [2.0e6]}}
+    index = {"000300.SH": {"dates": ["20261029"], "open": [4000.0], "high": [4010.0], "low": [3990.0],
+                           "close": [4005.0], "volume": [1.0e7], "amount": [1.0e10]}}
+    msg = push.build_bars_message("20261029", ["20261029"], {"600000.SH": "浦发银行"}, bars,
+                                  {"600000.SH": {"20261029": 9.9}}, index)
+    out = b.message_to_bars(msg)
+    assert out["600000.SSE"][0].volume == 200000 and out["600000.SSE"][0].open_interest == 9.9
+    assert out["000300.SSE"][0].close_price == 4005.0

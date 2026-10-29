@@ -80,6 +80,7 @@
 | `shm_channel.py` | Windows 命名共享内存通道（单写者最新值信箱，seqlock + crc32） |
 | `qmt_shm_probe_paste.py` / `_gbk.py` | 在 QMT 里探测 mmap、run_time 能否用，只打印 |
 | `qmt_signal_bridge.py` | 外部端：收 QMT 送来的日线、更新实验室、重算信号、送回（QMT 侧的发送代码已从策略移除，桥现在收不到数据） |
-| `qmt_vnpy_agent.py` | 未完成、未提交：vnpy 经共享内存通过 QMT 收行情下单的 QMT 中转 |
+| `qmt_bars_push.py` | QMT 侧：收盘后把全市场日线送给 `qmt_signal_bridge.py`（BARS 代码段，由 make_qmt_copies.py 嵌入 QMT 侧文件） |
+| `qmt_vnpy_agent.py` | 未完成：vnpy 经共享内存通过 QMT 收行情、下单的 QMT 中转（已嵌入 SHM、BARS 段；vnpy 侧网关 QmtShmGateway 还没写） |
 
-要不要继续做、或删掉，由使用者决定。
+保留备用，后续接 vnpy ⇄ QMT 时继续。

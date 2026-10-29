@@ -572,6 +572,17 @@ def load_daily_bars(ContextInfo, codes, today):
     return bars
 
 
+def coverage_shortfall(codes, bars, signal_day):
+    """沪、深分别统计信号日有日线的股票，不到股票池 MIN_COVERAGE 的返回 [(交易所, 股票池只数, 有日线只数)]"""
+    out = []
+    for ex in (".SH", ".SZ"):
+        n = sum(1 for c in codes if c.endswith(ex))
+        k = sum(1 for c, bar in bars.items() if c.endswith(ex) and bar["dates"][-1] == signal_day)
+        if n and k < n * MIN_COVERAGE:
+            out.append((ex[1:], n, k))
+    return out
+
+
 def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
@@ -594,12 +605,12 @@ def compute_signal(ContextInfo, today):
     if g.stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
-    if len(bars) < len(codes) * MIN_COVERAGE:
+    short = coverage_shortfall(codes, bars, signal_day)
+    if short:
         g.stale = True
-        print("[%s] 警告：股票池 %d 只，只有 %d 只取到日线（沪市 %d、深市 %d）。请在「数据管理」补充沪深A股日线；"
-              "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, len(codes), len(bars),
-                                         sum(1 for c in bars if c.endswith(".SH")),
-                                         sum(1 for c in bars if c.endswith(".SZ"))))
+        print("[%s] 警告：%s 日线不全（%s）。请在「数据管理」补充沪深A股日线；今天只做 ST、止损、止盈检查，不调仓"
+              % (STRATEGY_NAME, signal_day, "，".join("%s 股票池 %d 只、有 %s 日线的 %d 只" % (ex, n, signal_day, k)
+                                                     for ex, n, k in short)))
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))

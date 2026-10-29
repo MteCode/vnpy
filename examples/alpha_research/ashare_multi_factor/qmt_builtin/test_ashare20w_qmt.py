@@ -50,6 +50,18 @@ def test_plan_sells_rules() -> None:
     assert set(s) == {"ST", "STOP", "TP"}, "非调仓日只查 ST、止损、止盈"
 
 
+def test_coverage_shortfall_per_exchange_on_signal_day() -> None:
+    codes = [f"600{i:03d}.SH" for i in range(10)] + [f"000{i:03d}.SZ" for i in range(10)]
+    bars = {c: {"dates": ["20261027", "20261028"]} for c in codes}
+    assert q.coverage_shortfall(codes, bars, "20261028") == []
+    # 沪市只下载到 10-27：深市有 10-28，信号日取到 10-28，沪市必须报不全
+    for c in codes[:5]:
+        bars[c] = {"dates": ["20261026", "20261027"]}
+    assert q.coverage_shortfall(codes, bars, "20261028") == [("SH", 10, 5)]
+    del bars[codes[5]]
+    assert q.coverage_shortfall(codes, bars, "20261028") == [("SH", 10, 4)]
+
+
 def test_rebalance_day_every_5_trading_days() -> None:
     days = ["20261022", "20261023", "20261026", "20261027", "20261028", "20261029", "20261030"]
     flags = [q.is_rebalance_day(days, d, anchor="20261022") for d in days]

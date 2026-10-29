@@ -128,3 +128,11 @@ def test_injected_account(monkeypatch: pytest.MonkeyPatch) -> None:
     assert q.injected_account() == "62220000", "注入在 builtins 里也能取到"
     monkeypatch.setattr(q, "account", "62221111", raising=False)
     assert q.injected_account() == "62221111", "注入在模块全局里优先"
+
+
+def test_fill_account_only_first_empty_account() -> None:
+    from make_qmt_copies import fill_account
+
+    src = 'X = 1\nACCOUNT = ""   # 注释\ny = \'ACCOUNT = ""\'\n'
+    assert fill_account(src, "12345678") == 'X = 1\nACCOUNT = "12345678"   # 注释\ny = \'ACCOUNT = ""\'\n'
+    assert fill_account(src, "") == src

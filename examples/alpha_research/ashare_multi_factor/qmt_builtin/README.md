@@ -11,7 +11,7 @@
 | `ashare20w_qmt.py` | 策略本体（UTF-8，仓库里维护这一份） |
 | `ashare20w_qmt_paste.py` | **复制粘贴进 QMT 编辑器用**：UTF-8 编码，任何编辑器打开都不乱码，首行声明 gbk（QMT 编辑器按 GBK 保存） |
 | `ashare20w_qmt_gbk.py` | GBK 编码副本，用 QMT「导入」功能时用。用 UTF-8 编辑器打开会显示乱码，属正常，**不要从乱码里复制** |
-| `make_qmt_copies.py` | 由 UTF-8 源文件生成上面两种副本（改了策略后运行；导出权重时会自动运行） |
+| `make_qmt_copies.py` | 由 UTF-8 源文件生成上面两种副本（改了策略后运行；导出权重时会自动运行）。副本的 `ACCOUNT` 自动填本机 `~/.vntrader/qmt_link_setting.json` 的 account_id；副本含账号，不进 git，clone 后先运行一次 |
 | `export_qmt_weights.py` | 把当年因子权重写进策略文件，并生成 GBK 副本 |
 | `qmt_env_check2_paste.py` / `_gbk.py` | 在 QMT 里检测接口（Python 版本、股票池、交易日历、日线、全市场取数耗时、只读的持仓/资金/委托字段） |
 | `verify_qmt_port.py` | 本地核对：因子逐个比对、全市场排名与本地信号比对 |

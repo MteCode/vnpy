@@ -5,6 +5,9 @@
 - <名>_paste.py：UTF-8 编码（在任何编辑器里打开都不乱码），首行声明 gbk，打开后全选复制、粘贴进 QMT 策略编辑器。
   QMT 编辑器按 GBK 保存，首行声明与之一致。不要用「导入」导入这个文件
 
+副本里的 ACCOUNT = "" 自动填上本机 ~/.vntrader/qmt_link_setting.json 的 account_id（源文件里不填）。
+副本含资金账号，不进 git（见 .gitignore），每台机器自己生成。
+
 QMT 内置策略不能 import 本地模块，几个文件共用的代码段用标记圈起来，以 BLOCKS 里的源文件为准原样同步：
   SHM-BEGIN/SHM-END    共享内存通道，源 shm_channel.py
   BARS-BEGIN/BARS-END  收盘日线送给外部进程，源 qmt_bars_push.py
@@ -14,12 +17,14 @@ QMT 内置策略不能 import 本地模块，几个文件共用的代码段用�
     python qmt_builtin/make_qmt_copies.py
 """
 
+import json
 import re
 from pathlib import Path
 
 HERE = Path(__file__).parent
 SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py"]
 PASTE_NOTE = "# 【复制粘贴用】打开本文件全选复制，粘贴进 QMT 策略编辑器；不要用 QMT「导入」导入本文件\n"
+ACCOUNT_SETTING = Path.home() / ".vntrader" / "qmt_link_setting.json"
 BLOCKS = {"SHM": "shm_channel.py", "BARS": "qmt_bars_push.py"}
 
 
@@ -38,6 +43,20 @@ def sync_blocks(name: str, text: str) -> str:
     return text
 
 
+def local_account() -> str:
+    """本机资金账号（qmt_link_setting.json 的 account_id），没有返回空"""
+    if not ACCOUNT_SETTING.exists():
+        return ""
+    return str(json.loads(ACCOUNT_SETTING.read_text(encoding="utf-8")).get("account_id", "") or "")
+
+
+def fill_account(text: str, account: str) -> str:
+    """源文件里第一处 ACCOUNT = "" 换成本机账号"""
+    if not account:
+        return text
+    return re.sub(r'^ACCOUNT = ""', f'ACCOUNT = "{account}"', text, count=1, flags=re.M)
+
+
 def make_copies(name: str) -> None:
     src = HERE / name
     text = src.read_text(encoding="utf-8")
@@ -46,7 +65,7 @@ def make_copies(name: str) -> None:
     if synced != text:
         src.write_text(synced, encoding="utf-8")
         text = synced
-    gbk_text = text.replace("# coding: utf-8", "# coding: gbk", 1)
+    gbk_text = fill_account(text, local_account()).replace("# coding: utf-8", "# coding: gbk", 1)
     (HERE / f"{src.stem}_gbk.py").write_bytes(gbk_text.encode("gbk"))
     first, rest = gbk_text.split("\n", 1)
     (HERE / f"{src.stem}_paste.py").write_text(first + "\n" + PASTE_NOTE + rest, encoding="utf-8")
@@ -56,6 +75,8 @@ def main() -> None:
     for name in SOURCES:
         make_copies(name)
         print(f"已生成 {name} 的 _gbk.py（导入用）与 _paste.py（复制粘贴用）")
+    account = local_account()
+    print(f"副本里的资金账号：****{account[-4:]}" if account else f"没有 {ACCOUNT_SETTING}，副本里 ACCOUNT 留空")
 
 
 if __name__ == "__main__":

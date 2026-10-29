@@ -75,5 +75,5 @@ def test_cross_process() -> None:
 
 def test_qmt_probe_embeds_same_channel_code() -> None:
     block = block_pattern("SHM").search((HERE / "shm_channel.py").read_text(encoding="utf-8")).group(0)
-    for name in ("qmt_shm_probe.py", "qmt_shm_probe_paste.py"):
+    for name in ("qmt_shm_probe.py",):
         assert block in (HERE / name).read_text(encoding="utf-8"), f"{name} 的 SHM 段与 shm_channel.py 不一致"

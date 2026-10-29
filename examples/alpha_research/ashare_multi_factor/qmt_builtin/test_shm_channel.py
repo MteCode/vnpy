@@ -16,7 +16,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
 import shm_channel as s   # noqa: E402
-from make_qmt_copies import SHM_BLOCK   # noqa: E402
+from make_qmt_copies import block_pattern   # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="命名共享内存（tagname）只在 Windows 上可用")
 
@@ -74,6 +74,6 @@ def test_cross_process() -> None:
 
 
 def test_qmt_probe_embeds_same_channel_code() -> None:
-    block = SHM_BLOCK.search((HERE / "shm_channel.py").read_text(encoding="utf-8")).group(0)
+    block = block_pattern("SHM").search((HERE / "shm_channel.py").read_text(encoding="utf-8")).group(0)
     for name in ("qmt_shm_probe.py", "qmt_shm_probe_paste.py"):
         assert block in (HERE / name).read_text(encoding="utf-8"), f"{name} 的 SHM 段与 shm_channel.py 不一致"

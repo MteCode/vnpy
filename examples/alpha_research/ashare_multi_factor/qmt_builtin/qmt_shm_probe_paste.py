@@ -25,9 +25,13 @@ for _name in ("mmap", "json", "struct", "zlib", "ctypes", "_winapi", "multiproce
 
 # SHM-BEGIN
 import json
-import mmap
 import struct
 import zlib
+
+try:
+    import mmap
+except Exception:                    # QMT 的导入钩子可能不放行；不影响引用本段的策略加载，打开通道时才报错
+    mmap = None
 
 SHM_MAGIC = b"AS20"
 SHM_VERSION = 1
@@ -37,6 +41,10 @@ SHM_Q2X = "Local\\ashare20w_q2x"     # 探测用：QMT -> 外部
 SHM_X2Q = "Local\\ashare20w_x2q"     # 探测用：外部 -> QMT
 SHM_BARS = "Local\\ashare20w_bars"   # QMT 写：收盘后的全市场日线、交易日历、证券简称
 SHM_SIGNAL = "Local\\ashare20w_signal"   # 外部写：全市场信号得分
+SHM_SMALL = 4 * 1024 * 1024          # 下面三个通道的大小（两边必须一致）
+SHM_CONTRACTS = "Local\\ashare20w_contracts"   # QMT 中转写：合约（名称、最小价位、涨跌停价）
+SHM_STATE = "Local\\ashare20w_state"   # QMT 中转写：每秒一份资金、持仓、委托、成交、行情、命令回执
+SHM_CMD = "Local\\ashare20w_cmd"       # vnpy 写：订阅列表和待执行的下单、撤单命令
 
 
 class ShmChannel:
@@ -45,6 +53,8 @@ class ShmChannel:
     def __init__(self, name, size=SHM_SIZE):
         self.name = name
         self.size = size
+        if mmap is None:
+            raise RuntimeError("mmap 模块不可用")
         self.mm = mmap.mmap(-1, size, tagname=name)
         self.last_seq = 0
 

@@ -47,9 +47,13 @@ import time
 # 共享内存通道：由 make_qmt_copies.py 从 shm_channel.py 同步，勿手改
 # SHM-BEGIN
 import json
-import mmap
 import struct
 import zlib
+
+try:
+    import mmap
+except Exception:                    # QMT 的导入钩子可能不放行；不影响引用本段的策略加载，打开通道时才报错
+    mmap = None
 
 SHM_MAGIC = b"AS20"
 SHM_VERSION = 1
@@ -59,6 +63,10 @@ SHM_Q2X = "Local\\ashare20w_q2x"     # 探测用：QMT -> 外部
 SHM_X2Q = "Local\\ashare20w_x2q"     # 探测用：外部 -> QMT
 SHM_BARS = "Local\\ashare20w_bars"   # QMT 写：收盘后的全市场日线、交易日历、证券简称
 SHM_SIGNAL = "Local\\ashare20w_signal"   # 外部写：全市场信号得分
+SHM_SMALL = 4 * 1024 * 1024          # 下面三个通道的大小（两边必须一致）
+SHM_CONTRACTS = "Local\\ashare20w_contracts"   # QMT 中转写：合约（名称、最小价位、涨跌停价）
+SHM_STATE = "Local\\ashare20w_state"   # QMT 中转写：每秒一份资金、持仓、委托、成交、行情、命令回执
+SHM_CMD = "Local\\ashare20w_cmd"       # vnpy 写：订阅列表和待执行的下单、撤单命令
 
 
 class ShmChannel:
@@ -67,6 +75,8 @@ class ShmChannel:
     def __init__(self, name, size=SHM_SIZE):
         self.name = name
         self.size = size
+        if mmap is None:
+            raise RuntimeError("mmap 模块不可用")
         self.mm = mmap.mmap(-1, size, tagname=name)
         self.last_seq = 0
 
@@ -148,7 +158,7 @@ BENCHMARK = "000300.SH"
 # 外部信号（共享内存，见 shm_channel.py、qmt_signal_bridge.py）：
 # 收盘后把当天全市场日线送给外部进程，外部更新实验室、重算信号后送回；09:20 优先用外部信号，
 # 与本策略自己算的交叉核对，排名相关系数低于 MIN_SIGNAL_CORR 当天不调仓；没有外部信号或不合格时用自己算的
-EXTERNAL_SIGNAL = True
+EXTERNAL_SIGNAL = False            # True：启用（需先跑通 qmt_shm_probe、本地运行 qmt_signal_bridge.py）
 BARS_PUSH_TIME = "1540"            # 收盘后送日线的时点（外部要 15:30 后才收）
 BARS_PUSH_DAYS = 10                # 送最近多少个交易日（外部漏收几天也能补上）
 MIN_SIGNAL_CORR = 0.95             # 外部信号与本策略信号的排名相关系数下限
@@ -528,9 +538,6 @@ def round_price(p):
 # ======================================================================
 # 外部信号（纯函数，可在本地测试）
 # ======================================================================
-BAR_FIELDS = ["open", "high", "low", "close", "volume", "amount"]
-
-
 def spearman(order_a, order_b):
     """两个按得分从高到低排列的代码列表，在共同代码上的排名相关系数：(rho, 共同只数)"""
     common = set(order_a) & set(order_b)
@@ -569,30 +576,6 @@ def check_external_signal(msg, prev_day, own_scores, own_stale):
     if _nan(rho) or rho < MIN_SIGNAL_CORR:
         return None, note + "。相关系数低于 %.2f，两边数据可能有一边不对，今天不调仓" % MIN_SIGNAL_CORR, True
     return scores, note, False
-
-
-def build_bars_message(day, calendar, names, bars, raw_close, index_bars):
-    """
-    送给外部进程的收盘日线
-
-    bars：{代码: {"dates": [...], "open": [...], ...}}（等比后复权，成交量单位手）；raw_close：{代码: {日期: 不复权收盘价}}
-    每只股票一行一天：[日期, 开, 高, 低, 收, 量, 额, 不复权收盘]
-    """
-    def rows(bar, raw):
-        out = []
-        for i, d in enumerate(bar["dates"]):
-            out.append([d] + [bar[f][i] for f in BAR_FIELDS] + [raw.get(d)])
-        return out
-    return {
-        "type": "bars",
-        "day": day,
-        "fields": ["date"] + BAR_FIELDS + ["raw_close"],
-        "volume_unit": "lot",
-        "calendar": calendar,
-        "names": names,
-        "bars": dict((c, rows(b, raw_close.get(c, {}))) for c, b in bars.items()),
-        "index": dict((c, rows(b, {})) for c, b in index_bars.items()),
-    }
 
 
 # ======================================================================
@@ -732,48 +715,38 @@ def ordered_today():
     return False
 
 
+# 收盘日线送给外部进程：由 make_qmt_copies.py 同步到 qmt_vnpy_agent.py，两边共用
+# BARS-BEGIN
+BAR_FIELDS = ["open", "high", "low", "close", "volume", "amount"]
+
+
 def trading_days(ContextInfo, count=400):
     days = ContextInfo.get_trading_dates("SH", "", "", count, "1d")
     return [str(d)[:8] for d in days]
 
 
-def load_daily_bars(ContextInfo, codes, today):
+def build_bars_message(day, calendar, names, bars, raw_close, index_bars):
     """
-    全市场日线：{代码: {"dates", "open", ..., "amount"}}，只含今天以前、已去掉停牌日。
-    get_market_data_ex 等比后复权、不填充停牌日，与本地实验室数据口径相同；出错返回空（5 分钟后重试）
+    送给外部进程的收盘日线
+
+    bars：{代码: {"dates": [...], "open": [...], ...}}（等比后复权，成交量单位手）；raw_close：{代码: {日期: 不复权收盘价}}
+    每只股票一行一天：[日期, 开, 高, 低, 收, 量, 额, 不复权收盘]
     """
-    fields = ["open", "high", "low", "close", "volume", "amount"]
-    try:
-        data = ContextInfo.get_market_data_ex(fields, codes, period="1d", count=HISTORY_DAYS + 1,
-                                              dividend_type="back_ratio", fill_data=False, subscribe=False)
-    except Exception as e:
-        print("[%s] get_market_data_ex 出错（%s: %s）" % (STRATEGY_NAME, type(e).__name__, e))
-        return {}
-    bars = {}
-    for code, df in data.items():
-        if df is None or not len(df):
-            continue
-        bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
-        for field in fields:
-            bar[field] = [float(x) for x in df[field].tolist()]
-        bar["volume"] = [x * 100 for x in bar["volume"]]   # QMT 成交量单位是手，实验室是股
-        keep = [i for i, d in enumerate(bar["dates"]) if d < today]
-        bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
-        bar = clean_bars(bar)
-        if bar["dates"]:
-            bars[code] = bar
-    return bars
-
-
-def coverage_shortfall(codes, bars, signal_day):
-    """沪、深分别统计信号日有日线的股票，不到股票池 MIN_COVERAGE 的返回 [(交易所, 股票池只数, 有日线只数)]"""
-    out = []
-    for ex in (".SH", ".SZ"):
-        n = sum(1 for c in codes if c.endswith(ex))
-        k = sum(1 for c, bar in bars.items() if c.endswith(ex) and bar["dates"][-1] == signal_day)
-        if n and k < n * MIN_COVERAGE:
-            out.append((ex[1:], n, k))
-    return out
+    def rows(bar, raw):
+        out = []
+        for i, d in enumerate(bar["dates"]):
+            out.append([d] + [bar[f][i] for f in BAR_FIELDS] + [raw.get(d)])
+        return out
+    return {
+        "type": "bars",
+        "day": day,
+        "fields": ["date"] + BAR_FIELDS + ["raw_close"],
+        "volume_unit": "lot",
+        "calendar": calendar,
+        "names": names,
+        "bars": dict((c, rows(b, raw_close.get(c, {}))) for c, b in bars.items()),
+        "index": dict((c, rows(b, {})) for c, b in index_bars.items()),
+    }
 
 
 def fetch_lists(ContextInfo, fields, codes, count, dividend_type):
@@ -823,6 +796,46 @@ def push_bars(ContextInfo, today):
     g.pushed_day = today
     print("[%s] 已把 %s 收盘日线送给外部：%d 只（当天有日线 %d 只），第 %d 条，用时 %.1f 秒"
           % (STRATEGY_NAME, today, len(bars), len(fresh), seq, time.time() - t0))
+# BARS-END
+
+
+def load_daily_bars(ContextInfo, codes, today):
+    """
+    全市场日线：{代码: {"dates", "open", ..., "amount"}}，只含今天以前、已去掉停牌日。
+    get_market_data_ex 等比后复权、不填充停牌日，与本地实验室数据口径相同；出错返回空（5 分钟后重试）
+    """
+    fields = ["open", "high", "low", "close", "volume", "amount"]
+    try:
+        data = ContextInfo.get_market_data_ex(fields, codes, period="1d", count=HISTORY_DAYS + 1,
+                                              dividend_type="back_ratio", fill_data=False, subscribe=False)
+    except Exception as e:
+        print("[%s] get_market_data_ex 出错（%s: %s）" % (STRATEGY_NAME, type(e).__name__, e))
+        return {}
+    bars = {}
+    for code, df in data.items():
+        if df is None or not len(df):
+            continue
+        bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
+        for field in fields:
+            bar[field] = [float(x) for x in df[field].tolist()]
+        bar["volume"] = [x * 100 for x in bar["volume"]]   # QMT 成交量单位是手，实验室是股
+        keep = [i for i, d in enumerate(bar["dates"]) if d < today]
+        bar = dict((k, [v[i] for i in keep]) for k, v in bar.items())
+        bar = clean_bars(bar)
+        if bar["dates"]:
+            bars[code] = bar
+    return bars
+
+
+def coverage_shortfall(codes, bars, signal_day):
+    """沪、深分别统计信号日有日线的股票，不到股票池 MIN_COVERAGE 的返回 [(交易所, 股票池只数, 有日线只数)]"""
+    out = []
+    for ex in (".SH", ".SZ"):
+        n = sum(1 for c in codes if c.endswith(ex))
+        k = sum(1 for c, bar in bars.items() if c.endswith(ex) and bar["dates"][-1] == signal_day)
+        if n and k < n * MIN_COVERAGE:
+            out.append((ex[1:], n, k))
+    return out
 
 
 def use_external_signal(ContextInfo, prev_day, scores, names):
@@ -848,6 +861,26 @@ def use_external_signal(ContextInfo, prev_day, scores, names):
     return [(c, s) for c, s in ext if not is_st_name(names[c])], "外部"
 
 
+def fill_missing_bars(ContextInfo, codes, bars, day, today):
+    """上一交易日的日线不全（「数据管理」没补）：用 QMT 的 download_history_data 补缺的股票再重取"""
+    if "download_history_data" not in globals():
+        return bars
+    missing = [c for c in codes if c not in bars or bars[c]["dates"][-1] != day]
+    print("[%s] %s 日线缺 %d 只，自动补充下载……" % (STRATEGY_NAME, day, len(missing)))
+    t0 = time.time()
+    failed = 0
+    for code in missing:
+        try:
+            download_history_data(code, "1d", day, day)
+        except Exception:
+            failed += 1
+    reloaded = load_daily_bars(ContextInfo, codes, today)
+    print("[%s] 补充下载用时 %.0f 秒（出错 %d 只），现在有 %s 日线的 %d 只" % (
+        STRATEGY_NAME, time.time() - t0, failed, day,
+        sum(1 for b in reloaded.values() if b["dates"][-1] == day)))
+    return reloaded or bars
+
+
 def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
@@ -864,8 +897,11 @@ def compute_signal(ContextInfo, today):
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
         return
 
-    signal_day = max(bar["dates"][-1] for bar in bars.values())
     days = [d for d in trading_days(ContextInfo) if d < today]
+    if days and coverage_shortfall(codes, bars, days[-1]):
+        bars = fill_missing_bars(ContextInfo, codes, bars, days[-1], today)
+
+    signal_day = max(bar["dates"][-1] for bar in bars.values())
     g.stale = not days or signal_day != days[-1]
     if g.stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"

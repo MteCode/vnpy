@@ -31,9 +31,11 @@ import zlib
 SHM_MAGIC = b"AS20"
 SHM_VERSION = 1
 SHM_HEADER = struct.Struct("<4sHHQIId")
-SHM_SIZE = 4 * 1024 * 1024           # 每个通道 4MB
-SHM_Q2X = "Local\\ashare20w_q2x"     # QMT -> 外部
-SHM_X2Q = "Local\\ashare20w_x2q"     # 外部 -> QMT
+SHM_SIZE = 32 * 1024 * 1024          # 每个通道 32MB（全市场 10 天日线约 5MB）
+SHM_Q2X = "Local\\ashare20w_q2x"     # 探测用：QMT -> 外部
+SHM_X2Q = "Local\\ashare20w_x2q"     # 探测用：外部 -> QMT
+SHM_BARS = "Local\\ashare20w_bars"   # QMT 写：收盘后的全市场日线、交易日历、证券简称
+SHM_SIGNAL = "Local\\ashare20w_signal"   # 外部写：全市场信号得分
 
 
 class ShmChannel:

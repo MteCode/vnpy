@@ -142,6 +142,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--skip-download", action="store_true", help="跳过行情更新")
     parser.add_argument("--exclude-boards", default="star,bse", help="排除的板块")
+    parser.add_argument(
+        "--calendar-json", default="",
+        help="交易日历 JSON（YYYYMMDD 列表），代替 miniQMT 查询。由 qmt_builtin/qmt_signal_bridge.py "
+             "从 QMT 内置策略经共享内存送来的数据生成"
+    )
+    parser.add_argument(
+        "--skip-concepts", action="store_true",
+        help="跳过概念板块快照（它要连 miniQMT；miniQMT 停用后由共享内存桥接调用时跳过）"
+    )
+    parser.add_argument(
+        "--qmt-names-json", default="",
+        help="证券简称 JSON（{QMT代码: 简称}），转给 download_st_data.py 做 ST 交叉核对"
+    )
 
     return parser.parse_args()
 
@@ -210,6 +223,12 @@ def load_calendar(span_days: int = CALENDAR_SPAN_DAYS) -> list[str]:
     except Exception as e:                             # noqa: BLE001
         log(f"查询交易日历失败：{e}")
         return []
+
+
+def load_calendar_json(path: str) -> list[str]:
+    """QMT 内置策略送出的交易日历（YYYYMMDD）转成与 load_calendar 相同的 YYYY-MM-DD 升序列表"""
+    days: list = json.loads(Path(path).read_text(encoding="utf-8"))
+    return sorted({f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in map(str, days)})
 
 
 def resolve_target_date(calendar: list[str], now: datetime, force: bool = False) -> str:
@@ -465,7 +484,7 @@ def main() -> int:
     live: Path = lab / "signal" / f"{args.signal_name}.parquet"
 
     # 1. 确定目标交易日
-    calendar: list[str] = load_calendar()
+    calendar: list[str] = load_calendar_json(args.calendar_json) if args.calendar_json else load_calendar()
 
     if not calendar:
         status.update(ok=False, error="查不到交易日历，miniQMT 可能没启动")
@@ -513,19 +532,23 @@ def main() -> int:
         status["st_sec"] = run_step("ST名单刷新", [
             sys.executable, "download_st_data.py",
             "--lab", str(lab),
+            *(["--names-json", args.qmt_names_json] if args.qmt_names_json else []),
         ])
 
         # 概念板块成分快照，给情绪龙头研究攒时点数据（QMT 只有当天名单）。
         # 不是信号生产的必要条件，失败只记一笔，不影响后面
-        try:
-            status["concept_sec"] = run_step("概念快照", [
-                sys.executable, "snapshot_concepts.py",
-                "--lab", str(lab),
-                "--date", target.replace("-", ""),
-            ])
-        except RuntimeError as e:
-            status["concept_error"] = str(e)
-            log(f"概念快照失败，不影响信号生产：{e}")
+        if args.skip_concepts:
+            log("跳过概念快照（--skip-concepts）")
+        else:
+            try:
+                status["concept_sec"] = run_step("概念快照", [
+                    sys.executable, "snapshot_concepts.py",
+                    "--lab", str(lab),
+                    "--date", target.replace("-", ""),
+                ])
+            except RuntimeError as e:
+                status["concept_error"] = str(e)
+                log(f"概念快照失败，不影响信号生产：{e}")
 
         # 5. 重算信号到暂存名。失败就改单进程再试一次：多进程要把整份数据复制给
         # 每个子进程，机器上开的程序一多就 MemoryError（2026-10-19 实测，已提交

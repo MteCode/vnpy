@@ -3,8 +3,9 @@
 """
 ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 
-选股和交易全部在 QMT 内部完成，运行时不读写任何文件、不连接任何网络，
-符合券商"信号完全在 QMT 系统内部产生、不与外部环境交互"的要求。
+运行时不读写任何文件、不连接任何网络。下单只在 QMT 内部完成。
+信号：优先用本机外部进程（qmt_signal_bridge.py）经 Windows 共享内存送来的信号（券商 2026-10-29 书面同意），
+与本策略自己算的交叉核对；外部信号没有或不合格时用自己算的。收盘后本策略把当天全市场日线经共享内存送给外部进程。
 
 与本地版（run_walkforward.py 生成信号 + live_strategy.py 交易）的对应关系
 ------------------------------------------------------------------
@@ -32,6 +33,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 3. 在 QMT 运行界面选择资金账号（ACCOUNT 留空即用界面选的）；DRY_RUN = True 时只打印、不下单。先空跑几天，核对打印的
    前 20 名与本地信号一致、拟下单合理，再改为 False
 4. 每年 1 月用本地 export_qmt_weights.py 生成当年权重，替换 WEIGHTS 段
+5. 外部信号：本地前台运行 python qmt_builtin/qmt_signal_bridge.py（一直开着）。不用外部信号时 EXTERNAL_SIGNAL = False
 
 运行环境：QMT 官方 Python 3.12（自带 pandas，get_market_data_ex 需要它）。不支持 Python 3.6。
 因子计算只用标准库 math，与本地 vnpy 表达式逐个核对过。
@@ -40,6 +42,75 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 import datetime as _dt
 import math
 import sys
+import time
+
+# 共享内存通道：由 make_qmt_copies.py 从 shm_channel.py 同步，勿手改
+# SHM-BEGIN
+import json
+import mmap
+import struct
+import zlib
+
+SHM_MAGIC = b"AS20"
+SHM_VERSION = 1
+SHM_HEADER = struct.Struct("<4sHHQIId")
+SHM_SIZE = 32 * 1024 * 1024          # 每个通道 32MB（全市场 10 天日线约 5MB）
+SHM_Q2X = "Local\\ashare20w_q2x"     # 探测用：QMT -> 外部
+SHM_X2Q = "Local\\ashare20w_x2q"     # 探测用：外部 -> QMT
+SHM_BARS = "Local\\ashare20w_bars"   # QMT 写：收盘后的全市场日线、交易日历、证券简称
+SHM_SIGNAL = "Local\\ashare20w_signal"   # 外部写：全市场信号得分
+
+
+class ShmChannel:
+    """命名共享内存通道：write() 只能由一个进程调用；read() 返回 (序号, 写入时间, 内容) 或 None"""
+
+    def __init__(self, name, size=SHM_SIZE):
+        self.name = name
+        self.size = size
+        self.mm = mmap.mmap(-1, size, tagname=name)
+        self.last_seq = 0
+
+    def close(self):
+        self.mm.close()
+
+    def _seq(self):
+        return SHM_HEADER.unpack_from(self.mm, 0)[3]
+
+    def write(self, obj):
+        payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if SHM_HEADER.size + len(payload) > self.size:
+            raise ValueError("消息 %d 字节，超过通道容量 %d" % (len(payload), self.size - SHM_HEADER.size))
+        seq = self._seq()
+        seq += 1 if seq % 2 == 0 else 0          # 上一个写者中途退出留下的奇数，直接接着用
+        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq, 0, 0, 0.0)
+        self.mm[SHM_HEADER.size:SHM_HEADER.size + len(payload)] = payload
+        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq + 1, len(payload),
+                             zlib.crc32(payload), time.time())
+        return (seq + 1) // 2
+
+    def read(self, retries=5):
+        for _ in range(retries):
+            magic, version, _, seq1, length, crc, ts = SHM_HEADER.unpack_from(self.mm, 0)
+            if magic != SHM_MAGIC or seq1 == 0:
+                return None                          # 还没人写过
+            if seq1 % 2 or version != SHM_VERSION or length > self.size - SHM_HEADER.size:
+                time.sleep(0.001)
+                continue
+            payload = bytes(self.mm[SHM_HEADER.size:SHM_HEADER.size + length])
+            if self._seq() != seq1 or zlib.crc32(payload) != crc:
+                time.sleep(0.001)
+                continue
+            return seq1 // 2, ts, json.loads(payload.decode("utf-8"))
+        return None
+
+    def read_new(self):
+        """有比上次更新的消息才返回，否则 None"""
+        msg = self.read()
+        if msg is None or msg[0] == self.last_seq:
+            return None
+        self.last_seq = msg[0]
+        return msg
+# SHM-END
 
 # ======================================================================
 # 参数
@@ -73,6 +144,16 @@ HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗�
 MIN_COVERAGE = 0.9                 # 有日线的股票不到股票池的这个比例（如深市没下载）：不调仓
 MARKET_SECTOR = "沪深A股"
 BENCHMARK = "000300.SH"
+
+# 外部信号（共享内存，见 shm_channel.py、qmt_signal_bridge.py）：
+# 收盘后把当天全市场日线送给外部进程，外部更新实验室、重算信号后送回；09:20 优先用外部信号，
+# 与本策略自己算的交叉核对，排名相关系数低于 MIN_SIGNAL_CORR 当天不调仓；没有外部信号或不合格时用自己算的
+EXTERNAL_SIGNAL = True
+BARS_PUSH_TIME = "1540"            # 收盘后送日线的时点（外部要 15:30 后才收）
+BARS_PUSH_DAYS = 10                # 送最近多少个交易日（外部漏收几天也能补上）
+MIN_SIGNAL_CORR = 0.95             # 外部信号与本策略信号的排名相关系数下限
+MIN_EXTERNAL_COUNT = 3000          # 外部信号股票数下限
+TIMER = "60nSecond"                # 定时器：收盘后、开盘前没有 K 线推送，靠它触发
 
 # ======================================================================
 # 当年因子权重（训练期 RankIC）。由本地 export_qmt_weights.py 生成，勿手改
@@ -445,6 +526,76 @@ def round_price(p):
 
 
 # ======================================================================
+# 外部信号（纯函数，可在本地测试）
+# ======================================================================
+BAR_FIELDS = ["open", "high", "low", "close", "volume", "amount"]
+
+
+def spearman(order_a, order_b):
+    """两个按得分从高到低排列的代码列表，在共同代码上的排名相关系数：(rho, 共同只数)"""
+    common = set(order_a) & set(order_b)
+    n = len(common)
+    if n < 3:
+        return NAN, n
+    ra = dict((c, i) for i, c in enumerate(c for c in order_a if c in common))
+    rb = dict((c, i) for i, c in enumerate(c for c in order_b if c in common))
+    d2 = sum((ra[c] - rb[c]) ** 2 for c in common)
+    return 1 - 6.0 * d2 / (n * (n * n - 1)), n
+
+
+def check_external_signal(msg, prev_day, own_scores, own_stale):
+    """
+    外部信号是否可用：(得分列表或 None, 说明, 是否当天不调仓)
+
+    msg：外部写入的内容（{"type": "signal", "signal_day", "scores": [[代码, 得分], ...]}）或 None；
+    own_scores：本策略自己算的 [(代码, 得分)]；own_stale：本策略的日线是否不全（不全就没法交叉核对）
+    """
+    if not msg:
+        return None, "没有外部信号（外部进程没运行或还没算完）", False
+    if msg.get("type") != "signal":
+        return None, "外部信号格式不对：%s" % msg.get("type"), False
+    day = str(msg.get("signal_day", ""))
+    if day != prev_day:
+        return None, "外部信号日 %s 不是上一个交易日 %s" % (day, prev_day), False
+    scores = [(str(c), float(s)) for c, s in msg.get("scores") or [] if not is_excluded_board(str(c))]
+    if len(scores) < MIN_EXTERNAL_COUNT:
+        return None, "外部信号只有 %d 只，少于 %d" % (len(scores), MIN_EXTERNAL_COUNT), False
+    if own_stale or not own_scores:
+        return scores, "外部信号 %s，%d 只（本策略日线不全，无法交叉核对）" % (day, len(scores)), False
+    rho, n = spearman([c for c, _ in scores], [c for c, _ in own_scores])
+    top = len(set(c for c, _ in scores[:TOP_K]) & set(c for c, _ in own_scores[:TOP_K]))
+    note = "外部信号 %s，%d 只；与本策略信号共同 %d 只，排名相关 %.4f，前 %d 重合 %d 只" % (
+        day, len(scores), n, rho, TOP_K, top)
+    if _nan(rho) or rho < MIN_SIGNAL_CORR:
+        return None, note + "。相关系数低于 %.2f，两边数据可能有一边不对，今天不调仓" % MIN_SIGNAL_CORR, True
+    return scores, note, False
+
+
+def build_bars_message(day, calendar, names, bars, raw_close, index_bars):
+    """
+    送给外部进程的收盘日线
+
+    bars：{代码: {"dates": [...], "open": [...], ...}}（等比后复权，成交量单位手）；raw_close：{代码: {日期: 不复权收盘价}}
+    每只股票一行一天：[日期, 开, 高, 低, 收, 量, 额, 不复权收盘]
+    """
+    def rows(bar, raw):
+        out = []
+        for i, d in enumerate(bar["dates"]):
+            out.append([d] + [bar[f][i] for f in BAR_FIELDS] + [raw.get(d)])
+        return out
+    return {
+        "type": "bars",
+        "day": day,
+        "fields": ["date"] + BAR_FIELDS + ["raw_close"],
+        "volume_unit": "lot",
+        "calendar": calendar,
+        "names": names,
+        "bars": dict((c, rows(b, raw_close.get(c, {}))) for c, b in bars.items()),
+        "index": dict((c, rows(b, {})) for c, b in index_bars.items()),
+    }
+
+
+# ======================================================================
 # QMT 运行时（以下函数只在 QMT 里调用）
 # ======================================================================
 class G:
@@ -474,6 +625,12 @@ def init(ContextInfo):
     g.planned_sells = set()       # 空跑时当作已卖出，用来算补仓数量
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
     g.signal_tried = ""           # 上次尝试算信号的时分：失败时每 5 分钟重试一次
+    g.trading_day = False
+    g.pushed_day = ""             # 已把哪天的收盘日线送给外部
+    g.push_tried = ""
+    g.bars_ch = g.signal_ch = None
+    if EXTERNAL_SIGNAL:
+        open_channels(ContextInfo)
     if sys.version_info < (3, 12):
         print("[%s] 当前是 Python %s，本策略需要 QMT 的 Python 3.12 环境" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
@@ -487,15 +644,49 @@ def init(ContextInfo):
         g.ranks = {}                  # 核对结果不用于交易
 
 
+def open_channels(ContextInfo):
+    """打开共享内存通道并注册定时器；失败只打印，策略照常用自己算的信号"""
+    try:
+        g.bars_ch = ShmChannel(SHM_BARS)
+        g.signal_ch = ShmChannel(SHM_SIGNAL)
+        print("[%s] 共享内存已打开：%s（送日线）、%s（收信号）" % (STRATEGY_NAME, SHM_BARS, SHM_SIGNAL))
+    except Exception as e:
+        g.bars_ch = g.signal_ch = None
+        print("[%s] 共享内存打不开（%s: %s），只用本策略自己算的信号" % (STRATEGY_NAME, type(e).__name__, e))
+        return
+    try:
+        ContextInfo.run_time("on_timer", TIMER, "2019-01-01 00:00:00", "SH")
+        print("[%s] 定时器 %s 已注册" % (STRATEGY_NAME, TIMER))
+    except Exception as e:
+        print("[%s] 定时器注册失败（%s: %s）：收盘后送不了日线，开盘前要等第一根 K 线才算信号"
+              % (STRATEGY_NAME, type(e).__name__, e))
+
+
 def handlebar(ContextInfo):
     if g.disabled or not ContextInfo.is_last_bar():
         return
+    tick(ContextInfo)
+
+
+def on_timer(ContextInfo):
+    if not g.disabled:
+        tick(ContextInfo)
+
+
+def tick(ContextInfo):
     now = _dt.datetime.now()
     today = now.strftime("%Y%m%d")
     hhmm = now.strftime("%H%M")
 
     if today != g.day:
         new_day(ContextInfo, today)
+    if not g.trading_day:
+        return
+
+    if (g.bars_ch is not None and hhmm >= BARS_PUSH_TIME and g.pushed_day != today
+            and (not g.push_tried or minutes_between(g.push_tried, hhmm) >= 5)):
+        g.push_tried = hhmm
+        push_bars(ContextInfo, today)
 
     if not g.ranks and hhmm >= SIGNAL_TIME and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5):
         g.signal_tried = hhmm
@@ -523,7 +714,9 @@ def new_day(ContextInfo, today):
     g.sell_sent_at = None
     g.planned_sells = set()
     g.signal_tried = ""
-    print("[%s] 新交易日 %s" % (STRATEGY_NAME, today))
+    g.push_tried = ""
+    g.trading_day = today in trading_days(ContextInfo, 30)
+    print("[%s] 新的一天 %s%s" % (STRATEGY_NAME, today, "" if g.trading_day else "（非交易日，不做任何事）"))
 
 
 def minutes_between(a, b):
@@ -583,6 +776,78 @@ def coverage_shortfall(codes, bars, signal_day):
     return out
 
 
+def fetch_lists(ContextInfo, fields, codes, count, dividend_type):
+    """get_market_data_ex 转成 {代码: {"dates": [...], 字段: [...]}}（含今天、含停牌日的原样数据）"""
+    data = ContextInfo.get_market_data_ex(fields, codes, period="1d", count=count, dividend_type=dividend_type,
+                                          fill_data=False, subscribe=False)
+    out = {}
+    for code, df in data.items():
+        if df is None or not len(df):
+            continue
+        bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
+        for field in fields:
+            bar[field] = [float(x) for x in df[field].tolist()]
+        out[code] = bar
+    return out
+
+
+def push_bars(ContextInfo, today):
+    """收盘后把最近 BARS_PUSH_DAYS 天的全市场日线、交易日历、证券简称送给外部进程；当天日线不全就 5 分钟后再试"""
+    t0 = time.time()
+    codes = ContextInfo.get_stock_list_in_sector(MARKET_SECTOR)
+    try:
+        bars = fetch_lists(ContextInfo, BAR_FIELDS, codes, BARS_PUSH_DAYS, "back_ratio")
+        fresh = [c for c in codes if c in bars and bars[c]["dates"][-1] == today]
+        missing = [c for c in codes if c not in fresh]
+        if len(fresh) < len(codes) * MIN_COVERAGE and "download_history_data" in globals():
+            print("[%s] %s 日线只有 %d/%d 只，补充下载缺的 %d 只……" % (STRATEGY_NAME, today, len(fresh), len(codes),
+                                                                 len(missing)))
+            for code in missing:
+                download_history_data(code, "1d", today, today)
+            bars = fetch_lists(ContextInfo, BAR_FIELDS, codes, BARS_PUSH_DAYS, "back_ratio")
+            fresh = [c for c in codes if c in bars and bars[c]["dates"][-1] == today]
+        if len(fresh) < len(codes) * MIN_COVERAGE:
+            print("[%s] %s 日线只有 %d/%d 只，没有送出；请在「数据管理」补充今天的沪深A股日线，5 分钟后再试"
+                  % (STRATEGY_NAME, today, len(fresh), len(codes)))
+            return
+        raw = fetch_lists(ContextInfo, ["close"], list(bars), BARS_PUSH_DAYS, "none")
+        raw_close = dict((c, dict(zip(b["dates"], b["close"]))) for c, b in raw.items())
+        index_bars = fetch_lists(ContextInfo, BAR_FIELDS, [BENCHMARK], BARS_PUSH_DAYS, "none")
+        names = dict((c, ContextInfo.get_stock_name(c)) for c in codes)
+        calendar = trading_days(ContextInfo, 300)
+        msg = build_bars_message(today, calendar, names, bars, raw_close, index_bars)
+        seq = g.bars_ch.write(msg)
+    except Exception as e:
+        print("[%s] 送日线出错（%s: %s），5 分钟后再试" % (STRATEGY_NAME, type(e).__name__, e))
+        return
+    g.pushed_day = today
+    print("[%s] 已把 %s 收盘日线送给外部：%d 只（当天有日线 %d 只），第 %d 条，用时 %.1f 秒"
+          % (STRATEGY_NAME, today, len(bars), len(fresh), seq, time.time() - t0))
+
+
+def use_external_signal(ContextInfo, prev_day, scores, names):
+    """有合格的外部信号就换成外部的（再剔除 ST），返回 (得分列表, 来源)；相关性太低时置 g.stale"""
+    if g.signal_ch is None:
+        return scores, "本策略"
+    try:
+        msg = g.signal_ch.read()
+    except Exception as e:
+        print("[%s] 读外部信号出错（%s: %s），用本策略自己算的" % (STRATEGY_NAME, type(e).__name__, e))
+        return scores, "本策略"
+    ext, note, block = check_external_signal(msg[2] if msg else None, prev_day, scores, g.stale)
+    print("[%s] %s" % (STRATEGY_NAME, note))
+    if block:
+        g.stale = True
+        return scores, "本策略"
+    if ext is None:
+        return scores, "本策略"
+    for c, _ in ext:
+        if c not in names:
+            names[c] = ContextInfo.get_stock_name(c)
+    g.stale = False
+    return [(c, s) for c, s in ext if not is_st_name(names[c])], "外部"
+
+
 def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
@@ -604,20 +869,22 @@ def compute_signal(ContextInfo, today):
     g.stale = not days or signal_day != days[-1]
     if g.stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"
-              "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
+              "没有合格的外部信号时，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
     short = coverage_shortfall(codes, bars, signal_day)
     if short:
         g.stale = True
-        print("[%s] 警告：%s 日线不全（%s）。请在「数据管理」补充沪深A股日线；今天只做 ST、止损、止盈检查，不调仓"
+        print("[%s] 警告：%s 日线不全（%s）。请在「数据管理」补充沪深A股日线；没有合格的外部信号时，今天只做 ST、止损、止盈检查，不调仓"
               % (STRATEGY_NAME, signal_day, "，".join("%s 股票池 %d 只、有 %s 日线的 %d 只" % (ex, n, signal_day, k)
                                                      for ex, n, k in short)))
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
     scores = score_table(factors, WEIGHTS)
+    scores, source = use_external_signal(ContextInfo, days[-1] if days else "", scores, names)
     g.ranks = dict((c, i) for i, (c, _) in enumerate(scores))
-    g.signal_day = signal_day
-    print("[%s] 信号日 %s，%d 只（权重年份 %s）。前 20：" % (STRATEGY_NAME, signal_day, len(scores), WEIGHTS_YEAR))
+    g.signal_day = days[-1] if source == "外部" else signal_day
+    print("[%s] 信号来源：%s。信号日 %s，%d 只（本策略权重年份 %s）。前 20：" % (STRATEGY_NAME, source, g.signal_day, len(scores),
+                                                                    WEIGHTS_YEAR))
     for i, (c, s) in enumerate(scores[:20]):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))
 

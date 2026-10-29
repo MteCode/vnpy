@@ -3,9 +3,7 @@
 """
 ashare20w ¶àÒò×Ó²ßÂÔ ¡ª¡ª ´ó QMT ÄÚÖÃ Python °æ
 
-ÔËĞĞÊ±²»¶ÁĞ´ÈÎºÎÎÄ¼ş¡¢²»Á¬½ÓÈÎºÎÍøÂç¡£ÏÂµ¥Ö»ÔÚ QMT ÄÚ²¿Íê³É¡£
-ĞÅºÅ£ºÓÅÏÈÓÃ±¾»úÍâ²¿½ø³Ì£¨qmt_signal_bridge.py£©¾­ Windows ¹²ÏíÄÚ´æËÍÀ´µÄĞÅºÅ£¨È¯ÉÌ 2026-10-29 ÊéÃæÍ¬Òâ£©£¬
-Óë±¾²ßÂÔ×Ô¼ºËãµÄ½»²æºË¶Ô£»Íâ²¿ĞÅºÅÃ»ÓĞ»ò²»ºÏ¸ñÊ±ÓÃ×Ô¼ºËãµÄ¡£ÊÕÅÌºó±¾²ßÂÔ°Ñµ±ÌìÈ«ÊĞ³¡ÈÕÏß¾­¹²ÏíÄÚ´æËÍ¸øÍâ²¿½ø³Ì¡£
+Ñ¡¹ÉºÍ½»Ò×È«²¿ÔÚ QMT ÄÚ²¿Íê³É£¬ÔËĞĞÊ±²»¶ÁĞ´ÈÎºÎÎÄ¼ş¡¢²»Á¬½ÓÈÎºÎÍøÂç£¬Ò²²»ÓëÈÎºÎÍâ²¿½ø³ÌÍ¨ĞÅ¡£
 
 Óë±¾µØ°æ£¨run_walkforward.py Éú³ÉĞÅºÅ + live_strategy.py ½»Ò×£©µÄ¶ÔÓ¦¹ØÏµ
 ------------------------------------------------------------------
@@ -33,7 +31,6 @@ ashare20w ¶àÒò×Ó²ßÂÔ ¡ª¡ª ´ó QMT ÄÚÖÃ Python °æ
 3. ÔÚ QMT ÔËĞĞ½çÃæÑ¡Ôñ×Ê½ğÕËºÅ£¨ACCOUNT Áô¿Õ¼´ÓÃ½çÃæÑ¡µÄ£©£»DRY_RUN = True Ê±Ö»´òÓ¡¡¢²»ÏÂµ¥¡£ÏÈ¿ÕÅÜ¼¸Ìì£¬ºË¶Ô´òÓ¡µÄ
    Ç° 20 ÃûÓë±¾µØĞÅºÅÒ»ÖÂ¡¢ÄâÏÂµ¥ºÏÀí£¬ÔÙ¸ÄÎª False
 4. Ã¿Äê 1 ÔÂÓÃ±¾µØ export_qmt_weights.py Éú³Éµ±ÄêÈ¨ÖØ£¬Ìæ»» WEIGHTS ¶Î
-5. Íâ²¿ĞÅºÅ£º±¾µØÇ°Ì¨ÔËĞĞ python qmt_builtin/qmt_signal_bridge.py£¨Ò»Ö±¿ª×Å£©¡£²»ÓÃÍâ²¿ĞÅºÅÊ± EXTERNAL_SIGNAL = False
 
 ÔËĞĞ»·¾³£ºQMT ¹Ù·½ Python 3.12£¨×Ô´ø pandas£¬get_market_data_ex ĞèÒªËü£©¡£²»Ö§³Ö Python 3.6¡£
 Òò×Ó¼ÆËãÖ»ÓÃ±ê×¼¿â math£¬Óë±¾µØ vnpy ±í´ïÊ½Öğ¸öºË¶Ô¹ı¡£
@@ -43,84 +40,6 @@ import datetime as _dt
 import math
 import sys
 import time
-
-# ¹²ÏíÄÚ´æÍ¨µÀ£ºÓÉ make_qmt_copies.py ´Ó shm_channel.py Í¬²½£¬ÎğÊÖ¸Ä
-# SHM-BEGIN
-import json
-import struct
-import zlib
-
-try:
-    import mmap
-except Exception:                    # QMT µÄµ¼Èë¹³×Ó¿ÉÄÜ²»·ÅĞĞ£»²»Ó°ÏìÒıÓÃ±¾¶ÎµÄ²ßÂÔ¼ÓÔØ£¬´ò¿ªÍ¨µÀÊ±²Å±¨´í
-    mmap = None
-
-SHM_MAGIC = b"AS20"
-SHM_VERSION = 1
-SHM_HEADER = struct.Struct("<4sHHQIId")
-SHM_SIZE = 32 * 1024 * 1024          # Ã¿¸öÍ¨µÀ 32MB£¨È«ÊĞ³¡ 10 ÌìÈÕÏßÔ¼ 5MB£©
-SHM_Q2X = "Local\\ashare20w_q2x"     # Ì½²âÓÃ£ºQMT -> Íâ²¿
-SHM_X2Q = "Local\\ashare20w_x2q"     # Ì½²âÓÃ£ºÍâ²¿ -> QMT
-SHM_BARS = "Local\\ashare20w_bars"   # QMT Ğ´£ºÊÕÅÌºóµÄÈ«ÊĞ³¡ÈÕÏß¡¢½»Ò×ÈÕÀú¡¢Ö¤È¯¼ò³Æ
-SHM_SIGNAL = "Local\\ashare20w_signal"   # Íâ²¿Ğ´£ºÈ«ÊĞ³¡ĞÅºÅµÃ·Ö
-SHM_SMALL = 4 * 1024 * 1024          # ÏÂÃæÈı¸öÍ¨µÀµÄ´óĞ¡£¨Á½±ß±ØĞëÒ»ÖÂ£©
-SHM_CONTRACTS = "Local\\ashare20w_contracts"   # QMT ÖĞ×ªĞ´£ººÏÔ¼£¨Ãû³Æ¡¢×îĞ¡¼ÛÎ»¡¢ÕÇµøÍ£¼Û£©
-SHM_STATE = "Local\\ashare20w_state"   # QMT ÖĞ×ªĞ´£ºÃ¿ÃëÒ»·İ×Ê½ğ¡¢³Ö²Ö¡¢Î¯ÍĞ¡¢³É½»¡¢ĞĞÇé¡¢ÃüÁî»ØÖ´
-SHM_CMD = "Local\\ashare20w_cmd"       # vnpy Ğ´£º¶©ÔÄÁĞ±íºÍ´ıÖ´ĞĞµÄÏÂµ¥¡¢³·µ¥ÃüÁî
-
-
-class ShmChannel:
-    """ÃüÃû¹²ÏíÄÚ´æÍ¨µÀ£ºwrite() Ö»ÄÜÓÉÒ»¸ö½ø³Ìµ÷ÓÃ£»read() ·µ»Ø (ĞòºÅ, Ğ´ÈëÊ±¼ä, ÄÚÈİ) »ò None"""
-
-    def __init__(self, name, size=SHM_SIZE):
-        self.name = name
-        self.size = size
-        if mmap is None:
-            raise RuntimeError("mmap Ä£¿é²»¿ÉÓÃ")
-        self.mm = mmap.mmap(-1, size, tagname=name)
-        self.last_seq = 0
-
-    def close(self):
-        self.mm.close()
-
-    def _seq(self):
-        return SHM_HEADER.unpack_from(self.mm, 0)[3]
-
-    def write(self, obj):
-        payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if SHM_HEADER.size + len(payload) > self.size:
-            raise ValueError("ÏûÏ¢ %d ×Ö½Ú£¬³¬¹ıÍ¨µÀÈİÁ¿ %d" % (len(payload), self.size - SHM_HEADER.size))
-        seq = self._seq()
-        seq += 1 if seq % 2 == 0 else 0          # ÉÏÒ»¸öĞ´ÕßÖĞÍ¾ÍË³öÁôÏÂµÄÆæÊı£¬Ö±½Ó½Ó×ÅÓÃ
-        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq, 0, 0, 0.0)
-        self.mm[SHM_HEADER.size:SHM_HEADER.size + len(payload)] = payload
-        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq + 1, len(payload),
-                             zlib.crc32(payload), time.time())
-        return (seq + 1) // 2
-
-    def read(self, retries=5):
-        for _ in range(retries):
-            magic, version, _, seq1, length, crc, ts = SHM_HEADER.unpack_from(self.mm, 0)
-            if magic != SHM_MAGIC or seq1 == 0:
-                return None                          # »¹Ã»ÈËĞ´¹ı
-            if seq1 % 2 or version != SHM_VERSION or length > self.size - SHM_HEADER.size:
-                time.sleep(0.001)
-                continue
-            payload = bytes(self.mm[SHM_HEADER.size:SHM_HEADER.size + length])
-            if self._seq() != seq1 or zlib.crc32(payload) != crc:
-                time.sleep(0.001)
-                continue
-            return seq1 // 2, ts, json.loads(payload.decode("utf-8"))
-        return None
-
-    def read_new(self):
-        """ÓĞ±ÈÉÏ´Î¸üĞÂµÄÏûÏ¢²Å·µ»Ø£¬·ñÔò None"""
-        msg = self.read()
-        if msg is None or msg[0] == self.last_seq:
-            return None
-        self.last_seq = msg[0]
-        return msg
-# SHM-END
 
 # ======================================================================
 # ²ÎÊı
@@ -154,16 +73,6 @@ HISTORY_DAYS = 260                 # È¡¶àÉÙ¸ö½»Ò×ÈÕµÄÈÕÏß£¨×î³¤´°¿Ú 120 ÈÕ + ÓàÁ
 MIN_COVERAGE = 0.9                 # ÓĞÈÕÏßµÄ¹ÉÆ±²»µ½¹ÉÆ±³ØµÄÕâ¸ö±ÈÀı£¨ÈçÉîÊĞÃ»ÏÂÔØ£©£º²»µ÷²Ö
 MARKET_SECTOR = "»¦ÉîA¹É"
 BENCHMARK = "000300.SH"
-
-# Íâ²¿ĞÅºÅ£¨¹²ÏíÄÚ´æ£¬¼û shm_channel.py¡¢qmt_signal_bridge.py£©£º
-# ÊÕÅÌºó°Ñµ±ÌìÈ«ÊĞ³¡ÈÕÏßËÍ¸øÍâ²¿½ø³Ì£¬Íâ²¿¸üĞÂÊµÑéÊÒ¡¢ÖØËãĞÅºÅºóËÍ»Ø£»09:20 ÓÅÏÈÓÃÍâ²¿ĞÅºÅ£¬
-# Óë±¾²ßÂÔ×Ô¼ºËãµÄ½»²æºË¶Ô£¬ÅÅÃûÏà¹ØÏµÊıµÍÓÚ MIN_SIGNAL_CORR µ±Ìì²»µ÷²Ö£»Ã»ÓĞÍâ²¿ĞÅºÅ»ò²»ºÏ¸ñÊ±ÓÃ×Ô¼ºËãµÄ
-EXTERNAL_SIGNAL = False            # True£ºÆôÓÃ£¨ĞèÏÈÅÜÍ¨ qmt_shm_probe¡¢±¾µØÔËĞĞ qmt_signal_bridge.py£©
-BARS_PUSH_TIME = "1540"            # ÊÕÅÌºóËÍÈÕÏßµÄÊ±µã£¨Íâ²¿Òª 15:30 ºó²ÅÊÕ£©
-BARS_PUSH_DAYS = 10                # ËÍ×î½ü¶àÉÙ¸ö½»Ò×ÈÕ£¨Íâ²¿Â©ÊÕ¼¸ÌìÒ²ÄÜ²¹ÉÏ£©
-MIN_SIGNAL_CORR = 0.95             # Íâ²¿ĞÅºÅÓë±¾²ßÂÔĞÅºÅµÄÅÅÃûÏà¹ØÏµÊıÏÂÏŞ
-MIN_EXTERNAL_COUNT = 3000          # Íâ²¿ĞÅºÅ¹ÉÆ±ÊıÏÂÏŞ
-TIMER = "60nSecond"                # ¶¨Ê±Æ÷£ºÊÕÅÌºó¡¢¿ªÅÌÇ°Ã»ÓĞ K ÏßÍÆËÍ£¬¿¿Ëü´¥·¢
 
 # ======================================================================
 # µ±ÄêÒò×ÓÈ¨ÖØ£¨ÑµÁ·ÆÚ RankIC£©¡£ÓÉ±¾µØ export_qmt_weights.py Éú³É£¬ÎğÊÖ¸Ä
@@ -536,49 +445,6 @@ def round_price(p):
 
 
 # ======================================================================
-# Íâ²¿ĞÅºÅ£¨´¿º¯Êı£¬¿ÉÔÚ±¾µØ²âÊÔ£©
-# ======================================================================
-def spearman(order_a, order_b):
-    """Á½¸ö°´µÃ·Ö´Ó¸ßµ½µÍÅÅÁĞµÄ´úÂëÁĞ±í£¬ÔÚ¹²Í¬´úÂëÉÏµÄÅÅÃûÏà¹ØÏµÊı£º(rho, ¹²Í¬Ö»Êı)"""
-    common = set(order_a) & set(order_b)
-    n = len(common)
-    if n < 3:
-        return NAN, n
-    ra = dict((c, i) for i, c in enumerate(c for c in order_a if c in common))
-    rb = dict((c, i) for i, c in enumerate(c for c in order_b if c in common))
-    d2 = sum((ra[c] - rb[c]) ** 2 for c in common)
-    return 1 - 6.0 * d2 / (n * (n * n - 1)), n
-
-
-def check_external_signal(msg, prev_day, own_scores, own_stale):
-    """
-    Íâ²¿ĞÅºÅÊÇ·ñ¿ÉÓÃ£º(µÃ·ÖÁĞ±í»ò None, ËµÃ÷, ÊÇ·ñµ±Ìì²»µ÷²Ö)
-
-    msg£ºÍâ²¿Ğ´ÈëµÄÄÚÈİ£¨{"type": "signal", "signal_day", "scores": [[´úÂë, µÃ·Ö], ...]}£©»ò None£»
-    own_scores£º±¾²ßÂÔ×Ô¼ºËãµÄ [(´úÂë, µÃ·Ö)]£»own_stale£º±¾²ßÂÔµÄÈÕÏßÊÇ·ñ²»È«£¨²»È«¾ÍÃ»·¨½»²æºË¶Ô£©
-    """
-    if not msg:
-        return None, "Ã»ÓĞÍâ²¿ĞÅºÅ£¨Íâ²¿½ø³ÌÃ»ÔËĞĞ»ò»¹Ã»ËãÍê£©", False
-    if msg.get("type") != "signal":
-        return None, "Íâ²¿ĞÅºÅ¸ñÊ½²»¶Ô£º%s" % msg.get("type"), False
-    day = str(msg.get("signal_day", ""))
-    if day != prev_day:
-        return None, "Íâ²¿ĞÅºÅÈÕ %s ²»ÊÇÉÏÒ»¸ö½»Ò×ÈÕ %s" % (day, prev_day), False
-    scores = [(str(c), float(s)) for c, s in msg.get("scores") or [] if not is_excluded_board(str(c))]
-    if len(scores) < MIN_EXTERNAL_COUNT:
-        return None, "Íâ²¿ĞÅºÅÖ»ÓĞ %d Ö»£¬ÉÙÓÚ %d" % (len(scores), MIN_EXTERNAL_COUNT), False
-    if own_stale or not own_scores:
-        return scores, "Íâ²¿ĞÅºÅ %s£¬%d Ö»£¨±¾²ßÂÔÈÕÏß²»È«£¬ÎŞ·¨½»²æºË¶Ô£©" % (day, len(scores)), False
-    rho, n = spearman([c for c, _ in scores], [c for c, _ in own_scores])
-    top = len(set(c for c, _ in scores[:TOP_K]) & set(c for c, _ in own_scores[:TOP_K]))
-    note = "Íâ²¿ĞÅºÅ %s£¬%d Ö»£»Óë±¾²ßÂÔĞÅºÅ¹²Í¬ %d Ö»£¬ÅÅÃûÏà¹Ø %.4f£¬Ç° %d ÖØºÏ %d Ö»" % (
-        day, len(scores), n, rho, TOP_K, top)
-    if _nan(rho) or rho < MIN_SIGNAL_CORR:
-        return None, note + "¡£Ïà¹ØÏµÊıµÍÓÚ %.2f£¬Á½±ßÊı¾İ¿ÉÄÜÓĞÒ»±ß²»¶Ô£¬½ñÌì²»µ÷²Ö" % MIN_SIGNAL_CORR, True
-    return scores, note, False
-
-
-# ======================================================================
 # QMT ÔËĞĞÊ±£¨ÒÔÏÂº¯ÊıÖ»ÔÚ QMT Àïµ÷ÓÃ£©
 # ======================================================================
 class G:
@@ -608,12 +474,6 @@ def init(ContextInfo):
     g.planned_sells = set()       # ¿ÕÅÜÊ±µ±×÷ÒÑÂô³ö£¬ÓÃÀ´Ëã²¹²ÖÊıÁ¿
     g.stale = False               # ĞÅºÅÈÕ²»ÊÇÉÏÒ»¸ö½»Ò×ÈÕ£ºÊı¾İÃ»²¹È«£¬²»µ÷²Ö
     g.signal_tried = ""           # ÉÏ´Î³¢ÊÔËãĞÅºÅµÄÊ±·Ö£ºÊ§°ÜÊ±Ã¿ 5 ·ÖÖÓÖØÊÔÒ»´Î
-    g.trading_day = False
-    g.pushed_day = ""             # ÒÑ°ÑÄÄÌìµÄÊÕÅÌÈÕÏßËÍ¸øÍâ²¿
-    g.push_tried = ""
-    g.bars_ch = g.signal_ch = None
-    if EXTERNAL_SIGNAL:
-        open_channels(ContextInfo)
     if sys.version_info < (3, 12):
         print("[%s] µ±Ç°ÊÇ Python %s£¬±¾²ßÂÔĞèÒª QMT µÄ Python 3.12 »·¾³" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
@@ -627,49 +487,15 @@ def init(ContextInfo):
         g.ranks = {}                  # ºË¶Ô½á¹û²»ÓÃÓÚ½»Ò×
 
 
-def open_channels(ContextInfo):
-    """´ò¿ª¹²ÏíÄÚ´æÍ¨µÀ²¢×¢²á¶¨Ê±Æ÷£»Ê§°ÜÖ»´òÓ¡£¬²ßÂÔÕÕ³£ÓÃ×Ô¼ºËãµÄĞÅºÅ"""
-    try:
-        g.bars_ch = ShmChannel(SHM_BARS)
-        g.signal_ch = ShmChannel(SHM_SIGNAL)
-        print("[%s] ¹²ÏíÄÚ´æÒÑ´ò¿ª£º%s£¨ËÍÈÕÏß£©¡¢%s£¨ÊÕĞÅºÅ£©" % (STRATEGY_NAME, SHM_BARS, SHM_SIGNAL))
-    except Exception as e:
-        g.bars_ch = g.signal_ch = None
-        print("[%s] ¹²ÏíÄÚ´æ´ò²»¿ª£¨%s: %s£©£¬Ö»ÓÃ±¾²ßÂÔ×Ô¼ºËãµÄĞÅºÅ" % (STRATEGY_NAME, type(e).__name__, e))
-        return
-    try:
-        ContextInfo.run_time("on_timer", TIMER, "2019-01-01 00:00:00", "SH")
-        print("[%s] ¶¨Ê±Æ÷ %s ÒÑ×¢²á" % (STRATEGY_NAME, TIMER))
-    except Exception as e:
-        print("[%s] ¶¨Ê±Æ÷×¢²áÊ§°Ü£¨%s: %s£©£ºÊÕÅÌºóËÍ²»ÁËÈÕÏß£¬¿ªÅÌÇ°ÒªµÈµÚÒ»¸ù K Ïß²ÅËãĞÅºÅ"
-              % (STRATEGY_NAME, type(e).__name__, e))
-
-
 def handlebar(ContextInfo):
     if g.disabled or not ContextInfo.is_last_bar():
         return
-    tick(ContextInfo)
-
-
-def on_timer(ContextInfo):
-    if not g.disabled:
-        tick(ContextInfo)
-
-
-def tick(ContextInfo):
     now = _dt.datetime.now()
     today = now.strftime("%Y%m%d")
     hhmm = now.strftime("%H%M")
 
     if today != g.day:
         new_day(ContextInfo, today)
-    if not g.trading_day:
-        return
-
-    if (g.bars_ch is not None and hhmm >= BARS_PUSH_TIME and g.pushed_day != today
-            and (not g.push_tried or minutes_between(g.push_tried, hhmm) >= 5)):
-        g.push_tried = hhmm
-        push_bars(ContextInfo, today)
 
     if not g.ranks and hhmm >= SIGNAL_TIME and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5):
         g.signal_tried = hhmm
@@ -697,9 +523,7 @@ def new_day(ContextInfo, today):
     g.sell_sent_at = None
     g.planned_sells = set()
     g.signal_tried = ""
-    g.push_tried = ""
-    g.trading_day = today in trading_days(ContextInfo, 30)
-    print("[%s] ĞÂµÄÒ»Ìì %s%s" % (STRATEGY_NAME, today, "" if g.trading_day else "£¨·Ç½»Ò×ÈÕ£¬²»×öÈÎºÎÊÂ£©"))
+    print("[%s] ĞÂ½»Ò×ÈÕ %s" % (STRATEGY_NAME, today))
 
 
 def minutes_between(a, b):
@@ -715,88 +539,9 @@ def ordered_today():
     return False
 
 
-# ÊÕÅÌÈÕÏßËÍ¸øÍâ²¿½ø³Ì£ºÓÉ make_qmt_copies.py Í¬²½µ½ qmt_vnpy_agent.py£¬Á½±ß¹²ÓÃ
-# BARS-BEGIN
-BAR_FIELDS = ["open", "high", "low", "close", "volume", "amount"]
-
-
 def trading_days(ContextInfo, count=400):
     days = ContextInfo.get_trading_dates("SH", "", "", count, "1d")
     return [str(d)[:8] for d in days]
-
-
-def build_bars_message(day, calendar, names, bars, raw_close, index_bars):
-    """
-    ËÍ¸øÍâ²¿½ø³ÌµÄÊÕÅÌÈÕÏß
-
-    bars£º{´úÂë: {"dates": [...], "open": [...], ...}}£¨µÈ±Èºó¸´È¨£¬³É½»Á¿µ¥Î»ÊÖ£©£»raw_close£º{´úÂë: {ÈÕÆÚ: ²»¸´È¨ÊÕÅÌ¼Û}}
-    Ã¿Ö»¹ÉÆ±Ò»ĞĞÒ»Ìì£º[ÈÕÆÚ, ¿ª, ¸ß, µÍ, ÊÕ, Á¿, ¶î, ²»¸´È¨ÊÕÅÌ]
-    """
-    def rows(bar, raw):
-        out = []
-        for i, d in enumerate(bar["dates"]):
-            out.append([d] + [bar[f][i] for f in BAR_FIELDS] + [raw.get(d)])
-        return out
-    return {
-        "type": "bars",
-        "day": day,
-        "fields": ["date"] + BAR_FIELDS + ["raw_close"],
-        "volume_unit": "lot",
-        "calendar": calendar,
-        "names": names,
-        "bars": dict((c, rows(b, raw_close.get(c, {}))) for c, b in bars.items()),
-        "index": dict((c, rows(b, {})) for c, b in index_bars.items()),
-    }
-
-
-def fetch_lists(ContextInfo, fields, codes, count, dividend_type):
-    """get_market_data_ex ×ª³É {´úÂë: {"dates": [...], ×Ö¶Î: [...]}}£¨º¬½ñÌì¡¢º¬Í£ÅÆÈÕµÄÔ­ÑùÊı¾İ£©"""
-    data = ContextInfo.get_market_data_ex(fields, codes, period="1d", count=count, dividend_type=dividend_type,
-                                          fill_data=False, subscribe=False)
-    out = {}
-    for code, df in data.items():
-        if df is None or not len(df):
-            continue
-        bar = {"dates": [str(x).replace("-", "")[:8] for x in df.index]}
-        for field in fields:
-            bar[field] = [float(x) for x in df[field].tolist()]
-        out[code] = bar
-    return out
-
-
-def push_bars(ContextInfo, today):
-    """ÊÕÅÌºó°Ñ×î½ü BARS_PUSH_DAYS ÌìµÄÈ«ÊĞ³¡ÈÕÏß¡¢½»Ò×ÈÕÀú¡¢Ö¤È¯¼ò³ÆËÍ¸øÍâ²¿½ø³Ì£»µ±ÌìÈÕÏß²»È«¾Í 5 ·ÖÖÓºóÔÙÊÔ"""
-    t0 = time.time()
-    codes = ContextInfo.get_stock_list_in_sector(MARKET_SECTOR)
-    try:
-        bars = fetch_lists(ContextInfo, BAR_FIELDS, codes, BARS_PUSH_DAYS, "back_ratio")
-        fresh = [c for c in codes if c in bars and bars[c]["dates"][-1] == today]
-        missing = [c for c in codes if c not in fresh]
-        if len(fresh) < len(codes) * MIN_COVERAGE and "download_history_data" in globals():
-            print("[%s] %s ÈÕÏßÖ»ÓĞ %d/%d Ö»£¬²¹³äÏÂÔØÈ±µÄ %d Ö»¡­¡­" % (STRATEGY_NAME, today, len(fresh), len(codes),
-                                                                 len(missing)))
-            for code in missing:
-                download_history_data(code, "1d", today, today)
-            bars = fetch_lists(ContextInfo, BAR_FIELDS, codes, BARS_PUSH_DAYS, "back_ratio")
-            fresh = [c for c in codes if c in bars and bars[c]["dates"][-1] == today]
-        if len(fresh) < len(codes) * MIN_COVERAGE:
-            print("[%s] %s ÈÕÏßÖ»ÓĞ %d/%d Ö»£¬Ã»ÓĞËÍ³ö£»ÇëÔÚ¡¸Êı¾İ¹ÜÀí¡¹²¹³ä½ñÌìµÄ»¦ÉîA¹ÉÈÕÏß£¬5 ·ÖÖÓºóÔÙÊÔ"
-                  % (STRATEGY_NAME, today, len(fresh), len(codes)))
-            return
-        raw = fetch_lists(ContextInfo, ["close"], list(bars), BARS_PUSH_DAYS, "none")
-        raw_close = dict((c, dict(zip(b["dates"], b["close"]))) for c, b in raw.items())
-        index_bars = fetch_lists(ContextInfo, BAR_FIELDS, [BENCHMARK], BARS_PUSH_DAYS, "none")
-        names = dict((c, ContextInfo.get_stock_name(c)) for c in codes)
-        calendar = trading_days(ContextInfo, 300)
-        msg = build_bars_message(today, calendar, names, bars, raw_close, index_bars)
-        seq = g.bars_ch.write(msg)
-    except Exception as e:
-        print("[%s] ËÍÈÕÏß³ö´í£¨%s: %s£©£¬5 ·ÖÖÓºóÔÙÊÔ" % (STRATEGY_NAME, type(e).__name__, e))
-        return
-    g.pushed_day = today
-    print("[%s] ÒÑ°Ñ %s ÊÕÅÌÈÕÏßËÍ¸øÍâ²¿£º%d Ö»£¨µ±ÌìÓĞÈÕÏß %d Ö»£©£¬µÚ %d Ìõ£¬ÓÃÊ± %.1f Ãë"
-          % (STRATEGY_NAME, today, len(bars), len(fresh), seq, time.time() - t0))
-# BARS-END
 
 
 def load_daily_bars(ContextInfo, codes, today):
@@ -836,29 +581,6 @@ def coverage_shortfall(codes, bars, signal_day):
         if n and k < n * MIN_COVERAGE:
             out.append((ex[1:], n, k))
     return out
-
-
-def use_external_signal(ContextInfo, prev_day, scores, names):
-    """ÓĞºÏ¸ñµÄÍâ²¿ĞÅºÅ¾Í»»³ÉÍâ²¿µÄ£¨ÔÙÌŞ³ı ST£©£¬·µ»Ø (µÃ·ÖÁĞ±í, À´Ô´)£»Ïà¹ØĞÔÌ«µÍÊ±ÖÃ g.stale"""
-    if g.signal_ch is None:
-        return scores, "±¾²ßÂÔ"
-    try:
-        msg = g.signal_ch.read()
-    except Exception as e:
-        print("[%s] ¶ÁÍâ²¿ĞÅºÅ³ö´í£¨%s: %s£©£¬ÓÃ±¾²ßÂÔ×Ô¼ºËãµÄ" % (STRATEGY_NAME, type(e).__name__, e))
-        return scores, "±¾²ßÂÔ"
-    ext, note, block = check_external_signal(msg[2] if msg else None, prev_day, scores, g.stale)
-    print("[%s] %s" % (STRATEGY_NAME, note))
-    if block:
-        g.stale = True
-        return scores, "±¾²ßÂÔ"
-    if ext is None:
-        return scores, "±¾²ßÂÔ"
-    for c, _ in ext:
-        if c not in names:
-            names[c] = ContextInfo.get_stock_name(c)
-    g.stale = False
-    return [(c, s) for c, s in ext if not is_st_name(names[c])], "Íâ²¿"
 
 
 def fill_missing_bars(ContextInfo, codes, bars, day, today):
@@ -905,22 +627,20 @@ def compute_signal(ContextInfo, today):
     g.stale = not days or signal_day != days[-1]
     if g.stale:
         print("[%s] ¾¯¸æ£º×îĞÂÈÕÏßÊÇ %s£¬²»ÊÇÉÏÒ»¸ö½»Ò×ÈÕ %s¡£ÇëÔÚ¡¸Êı¾İ¹ÜÀí¡¹²¹³äÈÕÏß£»"
-              "Ã»ÓĞºÏ¸ñµÄÍâ²¿ĞÅºÅÊ±£¬½ñÌìÖ»×ö ST¡¢Ö¹Ëğ¡¢Ö¹Ó¯¼ì²é£¬²»µ÷²Ö" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
+              "½ñÌìÖ»×ö ST¡¢Ö¹Ëğ¡¢Ö¹Ó¯¼ì²é£¬²»µ÷²Ö" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
     short = coverage_shortfall(codes, bars, signal_day)
     if short:
         g.stale = True
-        print("[%s] ¾¯¸æ£º%s ÈÕÏß²»È«£¨%s£©¡£ÇëÔÚ¡¸Êı¾İ¹ÜÀí¡¹²¹³ä»¦ÉîA¹ÉÈÕÏß£»Ã»ÓĞºÏ¸ñµÄÍâ²¿ĞÅºÅÊ±£¬½ñÌìÖ»×ö ST¡¢Ö¹Ëğ¡¢Ö¹Ó¯¼ì²é£¬²»µ÷²Ö"
+        print("[%s] ¾¯¸æ£º%s ÈÕÏß²»È«£¨%s£©¡£ÇëÔÚ¡¸Êı¾İ¹ÜÀí¡¹²¹³ä»¦ÉîA¹ÉÈÕÏß£»½ñÌìÖ»×ö ST¡¢Ö¹Ëğ¡¢Ö¹Ó¯¼ì²é£¬²»µ÷²Ö"
               % (STRATEGY_NAME, signal_day, "£¬".join("%s ¹ÉÆ±³Ø %d Ö»¡¢ÓĞ %s ÈÕÏßµÄ %d Ö»" % (ex, n, signal_day, k)
                                                      for ex, n, k in short)))
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
     scores = score_table(factors, WEIGHTS)
-    scores, source = use_external_signal(ContextInfo, days[-1] if days else "", scores, names)
     g.ranks = dict((c, i) for i, (c, _) in enumerate(scores))
-    g.signal_day = days[-1] if source == "Íâ²¿" else signal_day
-    print("[%s] ĞÅºÅÀ´Ô´£º%s¡£ĞÅºÅÈÕ %s£¬%d Ö»£¨±¾²ßÂÔÈ¨ÖØÄê·İ %s£©¡£Ç° 20£º" % (STRATEGY_NAME, source, g.signal_day, len(scores),
-                                                                    WEIGHTS_YEAR))
+    g.signal_day = signal_day
+    print("[%s] ĞÅºÅÈÕ %s£¬%d Ö»£¨È¨ÖØÄê·İ %s£©¡£Ç° 20£º" % (STRATEGY_NAME, signal_day, len(scores), WEIGHTS_YEAR))
     for i, (c, s) in enumerate(scores[:20]):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))
 

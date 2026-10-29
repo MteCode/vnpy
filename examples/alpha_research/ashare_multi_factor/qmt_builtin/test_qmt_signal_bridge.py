@@ -14,26 +14,25 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import ashare20w_qmt as q          # noqa: E402
 import qmt_signal_bridge as b      # noqa: E402
 
 from vnpy.alpha import AlphaLab    # noqa: E402
 
 
 def qmt_message() -> dict:
-    """用 QMT 侧的 build_bars_message 造一条消息，保证两边格式一致"""
-    bars = {
-        "600000.SH": {"dates": ["20261028", "20261029"], "open": [10.0, 11.0], "high": [10.5, 11.5],
-                      "low": [9.5, 10.5], "close": [10.2, 11.2], "volume": [1000.0, 2000.0],
-                      "amount": [1.0e6, 2.0e6]},
-        "000001.SZ": {"dates": ["20261028", "20261029"], "open": [5.0, 5.0], "high": [5.0, 5.0],
-                      "low": [5.0, 5.0], "close": [5.0, 5.0], "volume": [300.0, 0.0],
-                      "amount": [1.5e5, 0.0]},
+    """QMT 侧送来的日线消息（格式见 qmt_signal_bridge.FIELDS）"""
+    fields = ["date", "open", "high", "low", "close", "volume", "amount", "raw_close"]
+    return {
+        "type": "bars", "day": "20261029", "fields": fields, "volume_unit": "lot",
+        "calendar": ["20261028", "20261029"], "names": {"600000.SH": "浦发银行"},
+        "bars": {
+            "600000.SH": [["20261028", 10.0, 10.5, 9.5, 10.2, 1000.0, 1.0e6, 9.8],
+                          ["20261029", 11.0, 11.5, 10.5, 11.2, 2000.0, 2.0e6, 9.9]],
+            "000001.SZ": [["20261028", 5.0, 5.0, 5.0, 5.0, 300.0, 1.5e5, None],
+                          ["20261029", 5.0, 5.0, 5.0, 5.0, 0.0, 0.0, None]],
+        },
+        "index": {"000300.SH": [["20261029", 4000.0, 4010.0, 3990.0, 4005.0, 1.0e7, 1.0e10, None]]},
     }
-    raw = {"600000.SH": {"20261028": 9.8, "20261029": 9.9}}
-    index = {"000300.SH": {"dates": ["20261029"], "open": [4000.0], "high": [4010.0], "low": [3990.0],
-                           "close": [4005.0], "volume": [1.0e7], "amount": [1.0e10]}}
-    return q.build_bars_message("20261029", ["20261028", "20261029"], {"600000.SH": "浦发银行"}, bars, raw, index)
 
 
 def test_message_to_bars_units_raw_close_and_suspended() -> None:
@@ -89,19 +88,3 @@ def test_signal_message(tmp_path: Path) -> None:
     assert msg["type"] == "signal" and msg["signal_day"] == "20261029"
     assert msg["scores"] == [["000001.SZ", 0.3], ["600000.SH", 0.05], ["300001.SZ", -0.1]]
     assert b.signal_message(tmp_path, "nothing") is None
-
-
-def test_signal_message_accepted_by_qmt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """桥发出的信号能通过 QMT 侧的检查（格式两边一致）"""
-    (tmp_path / "signal").mkdir()
-    codes = [f"600{i:03d}.SSE" for i in range(40)]
-    pl.DataFrame({
-        "datetime": [datetime(2026, 10, 29)] * len(codes),
-        "vt_symbol": codes,
-        "signal": [-i / 100 for i in range(len(codes))],
-    }).write_parquet(tmp_path / "signal" / "walkforward.parquet")
-    msg = b.signal_message(tmp_path, "walkforward")
-    own = [(b.to_qmt_code(c), 0.0) for c in codes]
-    monkeypatch.setattr(q, "MIN_EXTERNAL_COUNT", 10)
-    scores, note, block = q.check_external_signal(msg, "20261029", own, False)
-    assert not block and scores[0] == ("600000.SH", 0.0) and "排名相关 1.0000" in note

@@ -6,8 +6,7 @@
   QMT 编辑器按 GBK 保存，首行声明与之一致。不要用「导入」导入这个文件
 
 QMT 内置策略不能 import 本地模块，几个文件共用的代码段用标记圈起来，以 BLOCKS 里的源文件为准原样同步：
-  SHM-BEGIN/SHM-END    共享内存通道，源 shm_channel.py
-  BARS-BEGIN/BARS-END  收盘日线送给外部进程，源 ashare20w_qmt.py
+  SHM-BEGIN/SHM-END    共享内存通道，源 shm_channel.py（只有 qmt_shm_probe.py 用，策略本体不含）
 
 运行：
     python qmt_builtin/make_qmt_copies.py
@@ -19,7 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).parent
 SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py"]
 PASTE_NOTE = "# 【复制粘贴用】打开本文件全选复制，粘贴进 QMT 策略编辑器；不要用 QMT「导入」导入本文件\n"
-BLOCKS = {"SHM": "shm_channel.py", "BARS": "ashare20w_qmt.py"}
+BLOCKS = {"SHM": "shm_channel.py"}
 
 
 def block_pattern(name: str) -> re.Pattern:

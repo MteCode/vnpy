@@ -120,38 +120,6 @@ def test_strategy_stock_only_main_board_and_chinext() -> None:
             if q.is_strategy_stock(c)] == ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ"]
 
 
-def test_spearman() -> None:
-    assert q.spearman(["A", "B", "C", "D"], ["A", "B", "C", "D"]) == (1.0, 4)
-    assert q.spearman(["A", "B", "C", "D"], ["D", "C", "B", "A"]) == (-1.0, 4)
-    rho, n = q.spearman(["A", "B", "X", "C"], ["A", "Y", "B", "C"])
-    assert (rho, n) == (1.0, 3), "只比共同代码"
-
-
-def test_check_external_signal(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(q, "MIN_EXTERNAL_COUNT", 5)
-    codes = [f"600{i:03d}.SH" for i in range(20)]
-    own = [(c, -i) for i, c in enumerate(codes)]
-    msg = {"type": "signal", "signal_day": "20261029", "scores": [[c, -i] for i, c in enumerate(codes)]}
-
-    scores, note, block = q.check_external_signal(msg, "20261029", own, False)
-    assert scores[0] == ("600000.SH", 0.0) and not block and "排名相关 1.0000" in note
-
-    assert q.check_external_signal(None, "20261029", own, False)[0] is None
-    assert q.check_external_signal({**msg, "signal_day": "20261028"}, "20261029", own, False)[:3:2] == (None, False), \
-        "信号日不是上一个交易日：不用，但不阻止用本策略信号调仓"
-    assert q.check_external_signal({**msg, "scores": msg["scores"][:4]}, "20261029", own, False)[0] is None
-
-    reversed_msg = {**msg, "scores": msg["scores"][::-1]}
-    scores, note, block = q.check_external_signal(reversed_msg, "20261029", own, False)
-    assert scores is None and block, "与本策略信号相关性太低：当天不调仓"
-
-    scores, note, block = q.check_external_signal(reversed_msg, "20261029", own, True)
-    assert scores is not None and not block and "无法交叉核对" in note, "本策略日线不全时直接用外部信号"
-
-    star = {**msg, "scores": [["688001.SH", 1.0]] + msg["scores"]}
-    assert q.check_external_signal(star, "20261029", own, False)[0][0][0] == "600000.SH", "剔除科创板"
-
-
 def test_fill_missing_bars_downloads_only_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     import pandas as pd
 

@@ -71,3 +71,26 @@
 
 - 10:00 以后才启动的，当天不再检查
 - 当天已有备注为策略名的委托（说明盘中重启过），当天不再检查
+
+## 共享内存通道（外部进程 ⇄ QMT 内置策略，2026-10-29 券商书面同意后加入）
+
+`shm_channel.py`：Windows 命名共享内存（`mmap(-1, size, tagname=...)`，由分页文件支撑、不落盘），只用标准库。
+两个单向通道，各 4MB：`Local\ashare20w_q2x`（QMT → 外部）、`Local\ashare20w_x2q`（外部 → QMT）。
+
+- 单写者、"最新值信箱"，不是队列：每条消息是完整状态（JSON），读者只取最新一份，漏掉中间版本不影响结果
+- seqlock + crc32：写入中（seq 为奇数）或内容不完整的读不到；写者中途退出不会留下半条消息
+- QMT 内置策略不能 import 本地模块：`SHM-BEGIN/SHM-END` 段由 `make_qmt_copies.py` 原样嵌入 QMT 侧文件，测试保证两边一致
+- 只要有一方还开着，映射就一直在；两边都退出后内容消失
+
+| 文件 | 作用 |
+|---|---|
+| `shm_channel.py` | 通道实现；单独运行是外部端探测程序（前台，每秒写心跳、打印 QMT 消息） |
+| `qmt_shm_probe_paste.py` / `_gbk.py` | QMT 侧探测：检查 mmap 等模块能否导入、能否打开命名内存，与外部端互发 20 次，只打印 |
+| `test_shm_channel.py` | 往返、半条消息、损坏、超长、跨进程、嵌入代码一致性 |
+
+探测步骤：
+1. 本地前台运行 `python qmt_builtin/shm_channel.py`
+2. QMT 新建 Python 策略，粘贴 `qmt_shm_probe_paste.py`，主图 000300.SH、周期 1 分钟，点「运行」
+3. QMT 日志应有"收到外部第 N 条"，外部端应有"收到 QMT 第 N 条"
+
+探测通过之前，`ashare20w_qmt.py` 不使用共享内存。

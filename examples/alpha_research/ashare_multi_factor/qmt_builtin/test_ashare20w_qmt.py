@@ -118,3 +118,13 @@ def test_strategy_stock_only_main_board_and_chinext() -> None:
     assert [c for c in ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ", "688981.SH", "510300.SH",
                         "159915.SZ", "113050.SH", "128136.SZ", "830799.BJ", "000300.SH"]
             if q.is_strategy_stock(c)] == ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ"]
+
+
+def test_injected_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    assert q.injected_account() == "", "编辑器里运行：没有注入账号"
+    monkeypatch.setattr(builtins, "account", "62220000", raising=False)
+    assert q.injected_account() == "62220000", "注入在 builtins 里也能取到"
+    monkeypatch.setattr(q, "account", "62221111", raising=False)
+    assert q.injected_account() == "62221111", "注入在模块全局里优先"

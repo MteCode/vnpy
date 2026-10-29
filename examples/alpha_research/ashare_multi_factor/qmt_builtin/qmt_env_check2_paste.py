@@ -53,6 +53,14 @@ def check_trade(ContextInfo):
                                                          time.strftime("%Y%m%d"))[:3]])
 
 
+def injected_account():
+    """QMT 在「模型交易」里按运行界面选的账号注入的变量 account（可能在模块全局，也可能在 builtins）；编辑器里「运行」时没有"""
+    try:
+        return str(account or "")
+    except NameError:
+        return ""
+
+
 def init(ContextInfo):
     print("=== 时间 ===", time.strftime("%Y-%m-%d %H:%M:%S"))
     print("=== Python ===", sys.version)
@@ -93,7 +101,7 @@ def init(ContextInfo):
              dividend_type="back_ratio", fill_data=False, subscribe=False).values() if len(df))))
     print("全市场取数耗时 %.1f 秒" % (time.time() - t0))
     global ACCOUNT
-    ACCOUNT = ACCOUNT or str(globals().get("account") or "")
+    ACCOUNT = ACCOUNT or injected_account()
     print("=== 运行界面选的账号 ===", "****" + ACCOUNT[-4:] if ACCOUNT else "没有")
     if ACCOUNT:
         check_trade(ContextInfo)

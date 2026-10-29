@@ -245,9 +245,17 @@ class G:
 g = G()
 
 
+def injected_account():
+    """QMT 在「模型交易」里按运行界面选的账号注入的变量 account（可能在模块全局，也可能在 builtins）；编辑器里「运行」时没有"""
+    try:
+        return str(account or "")
+    except NameError:
+        return ""
+
+
 def init(ContextInfo):
     global ACCOUNT
-    ACCOUNT = ACCOUNT or str(globals().get("account") or "")
+    ACCOUNT = ACCOUNT or injected_account()
     g.disabled = not ACCOUNT
     if g.disabled:
         print("[%s] 没有资金账号：在运行界面选择账号，或在 ACCOUNT 里填写。中转不运行" % STRATEGY_NAME)

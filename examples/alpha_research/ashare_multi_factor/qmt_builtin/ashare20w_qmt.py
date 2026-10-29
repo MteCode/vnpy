@@ -39,7 +39,6 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 import datetime as _dt
 import math
 import sys
-import time
 
 # ======================================================================
 # 参数
@@ -583,26 +582,6 @@ def coverage_shortfall(codes, bars, signal_day):
     return out
 
 
-def fill_missing_bars(ContextInfo, codes, bars, day, today):
-    """上一交易日的日线不全（「数据管理」没补）：用 QMT 的 download_history_data 补缺的股票再重取"""
-    if "download_history_data" not in globals():
-        return bars
-    missing = [c for c in codes if c not in bars or bars[c]["dates"][-1] != day]
-    print("[%s] %s 日线缺 %d 只，自动补充下载……" % (STRATEGY_NAME, day, len(missing)))
-    t0 = time.time()
-    failed = 0
-    for code in missing:
-        try:
-            download_history_data(code, "1d", day, day)
-        except Exception:
-            failed += 1
-    reloaded = load_daily_bars(ContextInfo, codes, today)
-    print("[%s] 补充下载用时 %.0f 秒（出错 %d 只），现在有 %s 日线的 %d 只" % (
-        STRATEGY_NAME, time.time() - t0, failed, day,
-        sum(1 for b in reloaded.values() if b["dates"][-1] == day)))
-    return reloaded or bars
-
-
 def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
@@ -620,9 +599,6 @@ def compute_signal(ContextInfo, today):
         return
 
     days = [d for d in trading_days(ContextInfo) if d < today]
-    if days and coverage_shortfall(codes, bars, days[-1]):
-        bars = fill_missing_bars(ContextInfo, codes, bars, days[-1], today)
-
     signal_day = max(bar["dates"][-1] for bar in bars.values())
     g.stale = not days or signal_day != days[-1]
     if g.stale:

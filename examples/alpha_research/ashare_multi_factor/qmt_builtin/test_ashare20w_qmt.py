@@ -118,29 +118,3 @@ def test_strategy_stock_only_main_board_and_chinext() -> None:
     assert [c for c in ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ", "688981.SH", "510300.SH",
                         "159915.SZ", "113050.SH", "128136.SZ", "830799.BJ", "000300.SH"]
             if q.is_strategy_stock(c)] == ["600000.SH", "000001.SZ", "300750.SZ", "002594.SZ"]
-
-
-def test_fill_missing_bars_downloads_only_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    import pandas as pd
-
-    have = {"A.SH": ["20261027", "20261028"], "B.SZ": ["20261027"]}
-    downloaded = []
-
-    def download(code, period, start, end):
-        downloaded.append((code, period, start, end))
-        have[code] = have[code] + [start]
-
-    class Ctx:
-        def get_market_data_ex(self, fields, codes, **kwargs):
-            return {c: pd.DataFrame({f: [1.0] * len(have[c]) for f in fields}, index=have[c]) for c in codes}
-
-    monkeypatch.setattr(q, "download_history_data", download, raising=False)
-    bars = q.load_daily_bars(Ctx(), ["A.SH", "B.SZ"], "20261029")
-    bars = q.fill_missing_bars(Ctx(), ["A.SH", "B.SZ"], bars, "20261028", "20261029")
-    assert downloaded == [("B.SZ", "1d", "20261028", "20261028")]
-    assert bars["B.SZ"]["dates"][-1] == "20261028"
-
-
-def test_fill_missing_bars_without_download_function() -> None:
-    bars = {"A.SH": {"dates": ["20261027"]}}
-    assert q.fill_missing_bars(None, ["A.SH"], bars, "20261028", "20261029") is bars

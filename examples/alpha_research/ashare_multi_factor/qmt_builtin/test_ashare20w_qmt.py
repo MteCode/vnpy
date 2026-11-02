@@ -68,6 +68,22 @@ def test_rebalance_day_every_5_trading_days() -> None:
     assert flags == [True, False, False, False, False, True, False]
 
 
+def test_next_rebalance() -> None:
+    days = ["20261021", "20261022", "20261023", "20261026", "20261027", "20261028",
+            "20261029", "20261030", "20261102"]
+    assert q.next_rebalance(days, "20261029", anchor="20261022") == (0, "20261029")
+    assert q.next_rebalance(days, "20261030", anchor="20261022") == (4, "20261105")
+    assert q.next_rebalance(days, "20261102", anchor="20261022") == (3, "20261105")
+    # 周末：日历最后一天是 10-30，下一个交易日 11-02 算第 1 天
+    assert q.next_rebalance(days[:-1], "20261031", anchor="20261022") == (4, "20261105")
+    assert q.next_rebalance(days[:-1], "20261101", anchor="20261022") == (4, "20261105")
+    # 下一个调仓日跨周末
+    assert q.next_rebalance(days, "20261023", anchor="20261022") == (4, "20261029")
+    assert q.next_rebalance(days, "20261102", anchor="20261001") is None
+    assert q.rebalance_note(days, "20261102").startswith("下次调仓 20261105（再过 3 个交易日")
+    assert q.rebalance_note(days, "20261029") == "今天是调仓日"
+
+
 def test_position_plan_caps_at_20w() -> None:
     assert q.position_plan(200000) == (10, pytest.approx(19000))
 

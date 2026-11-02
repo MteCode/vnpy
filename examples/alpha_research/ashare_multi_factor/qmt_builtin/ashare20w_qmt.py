@@ -439,6 +439,38 @@ def is_rebalance_day(trading_days, today, anchor=REBALANCE_ANCHOR, period=REBALA
     return n >= 0 and n % period == 0
 
 
+def next_rebalance(trading_days, today, anchor=REBALANCE_ANCHOR, period=REBALANCE_DAYS):
+    """
+    下一个调仓日（今天是调仓日就是今天）：(还差几个交易日, 日期)；锚点不在日历里返回 None
+
+    QMT 交易日历只到今天，之后的日期按工作日推算，遇节假日顺延（差几个交易日不受影响）
+    """
+    past = [d for d in trading_days if d <= today]
+    if anchor not in past:
+        return None
+    n = len(past) - 1 - past.index(anchor)         # 最近一个交易日距锚点的交易日数
+    if past[-1] == today:
+        k = -n % period
+    else:
+        k = -(n + 1) % period + 1                  # 今天不是交易日：下一个交易日算第 1 天
+    d = _dt.datetime.strptime(today, "%Y%m%d")
+    left = k
+    while left:
+        d += _dt.timedelta(days=1)
+        if d.weekday() < 5:
+            left -= 1
+    return k, d.strftime("%Y%m%d")
+
+
+def rebalance_note(trading_days, today):
+    nxt = next_rebalance(trading_days, today)
+    if nxt is None:
+        return "锚点 %s 不在交易日历里，推算不出调仓日" % REBALANCE_ANCHOR
+    if nxt[0] == 0:
+        return "今天是调仓日"
+    return "下次调仓 %s（再过 %d 个交易日，按工作日推算，遇节假日顺延）" % (nxt[1], nxt[0])
+
+
 def round_price(p):
     return float(int(p * 100 + 0.5)) / 100
 
@@ -486,8 +518,10 @@ def init(ContextInfo):
     if not WEIGHTS:
         print("[%s] 没有因子权重：先用本地 export_qmt_weights.py 生成 WEIGHTS 段" % STRATEGY_NAME)
     print("[%s] 启动：资金上限 %.0f，%s" % (STRATEGY_NAME, MAX_CAPITAL, "只打印不下单" if DRY_RUN else "实盘下单"))
+    days = trading_days(ContextInfo)
+    print("[%s] 调仓：从 %s 起每 %d 个交易日一次，%s" % (STRATEGY_NAME, REBALANCE_ANCHOR, REBALANCE_DAYS,
+                                               rebalance_note(days, _dt.datetime.now().strftime("%Y%m%d"))))
     if VERIFY_SIGNAL_DAY:
-        days = trading_days(ContextInfo)
         later = [d for d in days if d > VERIFY_SIGNAL_DAY]
         print("[%s] 核对：用 %s 及以前的日线算信号" % (STRATEGY_NAME, VERIFY_SIGNAL_DAY))
         compute_signal(ContextInfo, later[0] if later else "99999999")
@@ -681,7 +715,11 @@ def daily_check(ContextInfo, today):
     if not g.ranks:
         g.stale = True
         print("[%s] 警告：到 %s 还没算出信号，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, CHECK_TIME))
-    g.rebalance_today = is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
+    days = trading_days(ContextInfo)
+    if today not in days:
+        print("[%s] 警告：QMT 交易日历里没有今天 %s，判断不了调仓日，今天不调仓" % (STRATEGY_NAME, today))
+    scheduled = is_rebalance_day(days, today)
+    g.rebalance_today = scheduled and not g.stale
     holdings = get_holdings(ContextInfo)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)
     held_st = set(c for c in holdings if is_st_name(names[c]))
@@ -703,10 +741,17 @@ def daily_check(ContextInfo, today):
         if reason == "止盈":
             g.tp_blocked[code] = REENTRY_DAYS
 
-    g.rebalance_today = g.rebalance_today or (not holdings and not g.stale)
     g.sell_sent_at = _dt.datetime.now() if sells else None
-    print("[%s] %s：持仓 %d 只，卖出 %d 只%s" % (STRATEGY_NAME, today, len(holdings), len(sells),
-                                          "，今天是调仓日" if g.rebalance_today else ""))
+    if g.rebalance_today:
+        note = "今天是调仓日"
+    elif scheduled:
+        note = "今天是调仓日，但信号没准备好（见上面的警告），不调仓"
+    elif not holdings and not g.stale:
+        g.rebalance_today = True
+        note = "空仓，今天建仓"
+    else:
+        note = "今天不调仓，" + rebalance_note(days, today)
+    print("[%s] %s：持仓 %d 只，卖出 %d 只。%s" % (STRATEGY_NAME, today, len(holdings), len(sells), note))
 
 
 def try_buy(ContextInfo):

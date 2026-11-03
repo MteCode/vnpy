@@ -14,6 +14,7 @@
 | `make_qmt_copies.py` | 由 UTF-8 源文件生成上面两种副本（改了策略后运行；导出权重时会自动运行）。副本的 `ACCOUNT` 自动填本机 `~/.vntrader/qmt_link_setting.json` 的 account_id；副本含账号，不进 git，clone 后先运行一次 |
 | `export_qmt_weights.py` | 把当年因子权重写进策略文件，并生成 GBK 副本 |
 | `qmt_env_check2_paste.py` / `_gbk.py` | 在 QMT 里检测接口（Python 版本、股票池、交易日历、日线、全市场取数耗时、只读的持仓/资金/委托字段） |
+| `qmt_download_probe_paste.py` / `_gbk.py` | 收盘后（15:30 以后）在 QMT 里测下载日线的耗时：内置 `download_history_data` 逐只、自带 xtquant 的 `download_history_data2` 批量；用来决定每天补日线能否写进策略。只打印，不下单 |
 | `verify_qmt_port.py` | 本地核对：因子逐个比对、全市场排名与本地信号比对 |
 | `test_ashare20w_qmt.py` | 交易规则的单元测试 |
 

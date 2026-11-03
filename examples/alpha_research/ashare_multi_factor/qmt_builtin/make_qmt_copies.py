@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py"]
+SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py", "qmt_download_probe.py"]
 PASTE_NOTE = "# 【复制粘贴用】打开本文件全选复制，粘贴进 QMT 策略编辑器；不要用 QMT「导入」导入本文件\n"
 ACCOUNT_SETTING = Path.home() / ".vntrader" / "qmt_link_setting.json"
 BLOCKS = {"SHM": "shm_channel.py", "BARS": "qmt_bars_push.py"}

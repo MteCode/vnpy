@@ -3,7 +3,8 @@
 """
 ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 
-选股和交易全部在 QMT 内部完成，运行时不读写任何文件、不连接任何网络，也不与任何外部进程通信。
+选股和交易全部在 QMT 内部完成，运行时不读写任何文件，也不与任何外部进程通信；
+日线由 QMT 自己的 download_history_data 在每天收盘后补到当天。
 
 与本地版（run_walkforward.py 生成信号 + live_strategy.py 交易）的对应关系
 ------------------------------------------------------------------
@@ -17,6 +18,8 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后按排名补足到 TOP_K 只，单只 = min(资金 × 95% / 10, 资金 × 15%)
       - 策略资金 = min(账户总资产, MAX_CAPITAL)
+数据：每天 UPDATE_TIME（15:35）后用 QMT 定时器把股票池日线补到当天（约 4 分钟），不全时每 10 分钟再试；
+      盘中（08:30 到 UPDATE_TIME）不补，以免拖慢 09:31 的检查
 
 与本地版的差异（没有文件可存状态）
 --------------------------------
@@ -26,7 +29,8 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 
 使用
 ----
-1. QMT「数据管理」里补充沪深 A 股、沪深300 的日线数据（之后每天收盘后补一次）
+1. 首次运行前在 QMT「数据管理」里补充板块数据、沪深 A 股日线（一年以上）。之后策略每天收盘后自动补，
+   QMT 和策略要开着；收盘后没开着的，次日 08:30 前启动也会补，否则在「数据管理」手动补
 2. 新建 Python 策略，粘贴本文件；主图选 000300.SH、周期日线即可（实时运行时 QMT 随每个 tick 约 3 秒调用一次 handlebar，与周期无关）
 3. 在 QMT 运行界面选择资金账号（ACCOUNT 留空即用界面选的）；DRY_RUN = True 时只打印、不下单。先空跑几天，核对打印的
    前 20 名与本地信号一致、拟下单合理，再改为 False
@@ -66,6 +70,10 @@ PRICE_ADD = 0.02                   # 限价偏移：买 +2%、卖 -2%
 CHECK_TIME = "0931"                # 每天检查时点
 CHECK_DEADLINE = "1000"            # 过了这个时点才启动的，当天不再检查（防止盘中重启重复调仓）
 SIGNAL_TIME = "0920"               # 每天开盘前算信号的时点（用到前一交易日收盘）
+UPDATE_TIME = "1535"               # 收盘后从这个时点起自动补日线（交易日 08:30 到这个时点之间不补）
+UPDATE_DAYS_BACK = 15              # 补最近多少个自然日（覆盖长假和漏补的几天）
+UPDATE_RETRY_MINUTES = 10          # 补完还不全时，隔多久再试
+UPDATE_MAX_TRIES = 6               # 同一天最多试几次，之后提示手动补
 BUY_WAIT_SECONDS = 120             # 卖单最长等待
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
@@ -471,6 +479,17 @@ def rebalance_note(trading_days, today):
     return "下次调仓 %s（再过 %d 个交易日，按工作日推算，遇节假日顺延）" % (nxt[1], nxt[0])
 
 
+def bars_target_day(trading_days, today, hhmm, update_time=UPDATE_TIME):
+    """现在应把日线补到哪天；交易日 08:30 到 update_time 之间返回空，不补（非交易日随时可补）"""
+    if today in trading_days:
+        if "0830" <= hhmm < update_time:
+            return ""
+        if hhmm >= update_time:
+            return today
+    past = [d for d in trading_days if d < today]
+    return past[-1] if past else ""
+
+
 def round_price(p):
     return float(int(p * 100 + 0.5)) / 100
 
@@ -513,11 +532,20 @@ def init(ContextInfo):
     g.planned_sells = set()       # 空跑时当作已卖出，用来算补仓数量
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
     g.signal_tried = ""           # 上次尝试算信号的时分：失败时每 5 分钟重试一次
+    g.bars_day = ""               # 日线已补到哪天
+    g.bars_target = ""            # 正在补哪天
+    g.bars_tries = 0
+    g.bars_tried_at = None
     if sys.version_info < (3, 12):
         print("[%s] 当前是 Python %s，本策略需要 QMT 的 Python 3.12 环境" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
         print("[%s] 没有因子权重：先用本地 export_qmt_weights.py 生成 WEIGHTS 段" % STRATEGY_NAME)
     print("[%s] 启动：资金上限 %.0f，%s" % (STRATEGY_NAME, MAX_CAPITAL, "只打印不下单" if DRY_RUN else "实盘下单"))
+    try:
+        ContextInfo.schedule_run(update_bars, _dt.datetime.now(), -1, _dt.timedelta(minutes=1), STRATEGY_NAME)
+        print("[%s] 收盘后自动补日线：每天 %s:%s 起" % (STRATEGY_NAME, UPDATE_TIME[:2], UPDATE_TIME[2:]))
+    except Exception as e:
+        print("[%s] 注册定时器失败（%s: %s），日线要在「数据管理」手动补" % (STRATEGY_NAME, type(e).__name__, e))
     days = trading_days(ContextInfo)
     print("[%s] 调仓：从 %s 起每 %d 个交易日一次，%s" % (STRATEGY_NAME, REBALANCE_ANCHOR, REBALANCE_DAYS,
                                                rebalance_note(days, _dt.datetime.now().strftime("%Y%m%d"))))
@@ -585,6 +613,69 @@ def trading_days(ContextInfo, count=400):
     return [str(d)[:8] for d in days]
 
 
+def stock_pool(ContextInfo):
+    return [c for c in ContextInfo.get_stock_list_in_sector(MARKET_SECTOR) if not is_excluded_board(c)]
+
+
+def bars_shortfall(ContextInfo, codes, day):
+    """本地日线到 day 的股票不够的交易所，见 coverage_shortfall；取数出错当作全缺"""
+    try:
+        data = ContextInfo.get_market_data_ex(["close"], codes, period="1d", count=1,
+                                              dividend_type="none", fill_data=False, subscribe=False)
+    except Exception as e:
+        print("[%s] 核对日线出错（%s: %s）" % (STRATEGY_NAME, type(e).__name__, e))
+        data = {}
+    last = dict((c, {"dates": [str(df.index[-1]).replace("-", "")[:8]]})
+                for c, df in data.items() if df is not None and len(df))
+    return coverage_shortfall(codes, last, day)
+
+
+def update_bars(ContextInfo):
+    """定时器（每分钟）：收盘后把股票池日线补到当天；不全时隔 UPDATE_RETRY_MINUTES 分钟再试"""
+    if g.disabled:
+        return
+    now = _dt.datetime.now()
+    target = bars_target_day(trading_days(ContextInfo), now.strftime("%Y%m%d"), now.strftime("%H%M"))
+    if not target or target == g.bars_day:
+        return
+    if target != g.bars_target:
+        g.bars_target, g.bars_tries, g.bars_tried_at = target, 0, None
+    if g.bars_tries >= UPDATE_MAX_TRIES:
+        return
+    if g.bars_tried_at and (now - g.bars_tried_at).total_seconds() < UPDATE_RETRY_MINUTES * 60:
+        return
+    codes = stock_pool(ContextInfo)
+    if not codes:
+        return
+    g.bars_tried_at = now
+    if not bars_shortfall(ContextInfo, codes, target):
+        g.bars_day = target
+        print("[%s] 日线已到 %s，不用补" % (STRATEGY_NAME, target))
+        return
+    g.bars_tries += 1
+    start = (now - _dt.timedelta(days=UPDATE_DAYS_BACK)).strftime("%Y%m%d")
+    print("[%s] 开始补日线到 %s（股票池 %d 只，从 %s 起，第 %d 次）" % (STRATEGY_NAME, target, len(codes), start, g.bars_tries))
+    failed = 0
+    for code in codes:
+        try:
+            download_history_data(code, "1d", start, "")
+        except Exception:
+            failed += 1
+    cost = (_dt.datetime.now() - now).total_seconds()
+    short = bars_shortfall(ContextInfo, codes, target)
+    if not short:
+        g.bars_day = target
+        print("[%s] 日线已补到 %s，用时 %.0f 秒%s" % (STRATEGY_NAME, target, cost, "（%d 只下载出错）" % failed if failed else ""))
+        return
+    detail = "，".join("%s %d 只里有 %d 只" % s for s in short)
+    if g.bars_tries < UPDATE_MAX_TRIES:
+        print("[%s] 补日线到 %s：用时 %.0f 秒，还不全（%s），%d 分钟后再试"
+              % (STRATEGY_NAME, target, cost, detail, UPDATE_RETRY_MINUTES))
+    else:
+        print("[%s] 警告：补了 %d 次日线还不全（%s），请在「数据管理」手动补充沪深A股日线"
+              % (STRATEGY_NAME, UPDATE_MAX_TRIES, detail))
+
+
 def load_daily_bars(ContextInfo, codes, today):
     """
     全市场日线：{代码: {"dates", "open", ..., "amount"}}，只含今天以前、已去掉停牌日。
@@ -628,7 +719,7 @@ def compute_signal(ContextInfo, today):
     """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
     if not WEIGHTS:
         return
-    codes = [c for c in ContextInfo.get_stock_list_in_sector(MARKET_SECTOR) if not is_excluded_board(c)]
+    codes = stock_pool(ContextInfo)
     if not codes:
         print("[%s] 股票池为空，请在「数据管理」补充板块数据" % STRATEGY_NAME)
         return
@@ -644,7 +735,7 @@ def compute_signal(ContextInfo, today):
     signal_day = max(bar["dates"][-1] for bar in bars.values())
     g.stale = not days or signal_day != days[-1]
     if g.stale:
-        print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。请在「数据管理」补充日线；"
+        print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。策略收盘后会自动补，也可以在「数据管理」手动补；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
     short = coverage_shortfall(codes, bars, signal_day)
     if short:

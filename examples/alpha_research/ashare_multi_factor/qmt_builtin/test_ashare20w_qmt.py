@@ -152,3 +152,106 @@ def test_fill_account_only_first_empty_account() -> None:
     src = 'X = 1\nACCOUNT = ""   # 注释\ny = \'ACCOUNT = ""\'\n'
     assert fill_account(src, "12345678") == 'X = 1\nACCOUNT = "12345678"   # 注释\ny = \'ACCOUNT = ""\'\n'
     assert fill_account(src, "") == src
+
+
+def test_bars_target_day() -> None:
+    days = ["20261030", "20261102", "20261103"]
+    assert q.bars_target_day(days, "20261103", "1000") == "", "盘中不补"
+    assert q.bars_target_day(days, "20261103", "1534") == ""
+    assert q.bars_target_day(days, "20261103", "1535") == "20261103"
+    assert q.bars_target_day(days, "20261103", "0700") == "20261102", "开盘前补到上一个交易日"
+    assert q.bars_target_day(days[:2], "20261101", "1200") == "20261030", "周末补到周五"
+
+
+class _Bars:
+    def __init__(self, day: str) -> None:
+        self.index = [day]
+
+    def __len__(self) -> int:
+        return 1
+
+
+def test_update_bars_after_close_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import types
+
+    codes = ["600000.SH", "600001.SH", "000001.SZ", "000002.SZ"]
+    local = dict((c, "20261102") for c in codes)
+    downloads = []
+    sz_ready = {"ok": False}
+
+    def fake_download(code: str, period: str, start: str, end: str) -> None:
+        downloads.append(code)
+        if code.endswith(".SH") or sz_ready["ok"]:
+            local[code] = "20261103"
+
+    class Ctx:
+        def get_trading_dates(self, *args):
+            return ["20261030", "20261102", "20261103"]
+
+        def get_stock_list_in_sector(self, sector):
+            return codes
+
+        def get_market_data_ex(self, fields, stock_codes, **kwargs):
+            return dict((c, _Bars(local[c])) for c in stock_codes)
+
+    clock = {"now": dt.datetime(2026, 11, 3, 14, 0)}
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(q, "_dt", types.SimpleNamespace(datetime=Clock, timedelta=dt.timedelta))
+    monkeypatch.setattr(q, "download_history_data", fake_download, raising=False)
+    q.g.disabled, q.g.bars_day, q.g.bars_target, q.g.bars_tries, q.g.bars_tried_at = False, "", "", 0, None
+
+    q.update_bars(Ctx())
+    assert downloads == [], "盘中不补"
+
+    clock["now"] = dt.datetime(2026, 11, 3, 15, 36)
+    q.update_bars(Ctx())
+    assert len(downloads) == 4 and q.g.bars_day == "", "深市没补全"
+    clock["now"] = dt.datetime(2026, 11, 3, 15, 40)
+    q.update_bars(Ctx())
+    assert len(downloads) == 4, "不到 10 分钟不再试"
+
+    sz_ready["ok"] = True
+    clock["now"] = dt.datetime(2026, 11, 3, 15, 47)
+    q.update_bars(Ctx())
+    assert len(downloads) == 8 and q.g.bars_day == "20261103"
+    clock["now"] = dt.datetime(2026, 11, 3, 16, 30)
+    q.update_bars(Ctx())
+    assert len(downloads) == 8, "补完不再下载"
+
+
+def test_update_bars_gives_up_after_max_tries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+    import types
+
+    downloads = []
+
+    class Ctx:
+        def get_trading_dates(self, *args):
+            return ["20261102", "20261103"]
+
+        def get_stock_list_in_sector(self, sector):
+            return ["600000.SH"]
+
+        def get_market_data_ex(self, fields, stock_codes, **kwargs):
+            return {"600000.SH": _Bars("20261102")}
+
+    clock = {"now": dt.datetime(2026, 11, 3, 15, 40)}
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(q, "_dt", types.SimpleNamespace(datetime=Clock, timedelta=dt.timedelta))
+    monkeypatch.setattr(q, "download_history_data", lambda *a: downloads.append(a), raising=False)
+    q.g.disabled, q.g.bars_day, q.g.bars_target, q.g.bars_tries, q.g.bars_tried_at = False, "", "", 0, None
+    for i in range(20):
+        clock["now"] = dt.datetime(2026, 11, 3, 15, 40) + dt.timedelta(minutes=11 * i)
+        q.update_bars(Ctx())
+    assert len(downloads) == q.UPDATE_MAX_TRIES

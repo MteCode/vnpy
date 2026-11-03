@@ -255,3 +255,12 @@ def test_update_bars_gives_up_after_max_tries(monkeypatch: pytest.MonkeyPatch) -
         clock["now"] = dt.datetime(2026, 11, 3, 15, 40) + dt.timedelta(minutes=11 * i)
         q.update_bars(Ctx())
     assert len(downloads) == q.UPDATE_MAX_TRIES
+
+
+def test_copies_default_to_live_trading() -> None:
+    from make_qmt_copies import live_trading
+
+    src = 'DRY_RUN = True                     # 注释\nx = "DRY_RUN = True"\nDRY_RUN = True\n'
+    assert live_trading(src) == 'DRY_RUN = False                     # 注释\nx = "DRY_RUN = True"\nDRY_RUN = True\n'
+    assert live_trading("DRY_RUN = Truex\n") == "DRY_RUN = Truex\n"
+    assert "\nDRY_RUN = True " in (Path(__file__).parent / "ashare20w_qmt.py").read_text(encoding="utf-8"), "源文件保持空跑"

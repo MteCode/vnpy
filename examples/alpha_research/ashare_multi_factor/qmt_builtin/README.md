@@ -11,7 +11,7 @@
 | `ashare20w_qmt.py` | 策略本体（UTF-8，仓库里维护这一份） |
 | `ashare20w_qmt_paste.py` | **复制粘贴进 QMT 编辑器用**：UTF-8 编码，任何编辑器打开都不乱码，首行声明 gbk（QMT 编辑器按 GBK 保存） |
 | `ashare20w_qmt_gbk.py` | GBK 编码副本，用 QMT「导入」功能时用。用 UTF-8 编辑器打开会显示乱码，属正常，**不要从乱码里复制** |
-| `make_qmt_copies.py` | 由 UTF-8 源文件生成上面两种副本（改了策略后运行；导出权重时会自动运行）。副本的 `ACCOUNT` 自动填本机 `~/.vntrader/qmt_link_setting.json` 的 account_id；副本含账号，不进 git，clone 后先运行一次 |
+| `make_qmt_copies.py` | 由 UTF-8 源文件生成上面两种副本（改了策略后运行；导出权重时会自动运行）。副本的 `ACCOUNT` 自动填本机 `~/.vntrader/qmt_link_setting.json` 的 account_id；`DRY_RUN` 改为 `False`（真下单，源文件保持 `True`）；副本含账号，不进 git，clone 后先运行一次 |
 | `export_qmt_weights.py` | 把当年因子权重写进策略文件，并生成 GBK 副本 |
 | `qmt_env_check2_paste.py` / `_gbk.py` | 在 QMT 里检测接口（Python 版本、股票池、交易日历、日线、全市场取数耗时、只读的持仓/资金/委托字段） |
 | `qmt_download_probe_paste.py` / `_gbk.py` | 收盘后（15:30 以后）在 QMT 里测下载日线的耗时：内置 `download_history_data` 逐只、自带 xtquant 的 `download_history_data2` 批量；用来决定每天补日线能否写进策略。只打印，不下单 |
@@ -51,10 +51,10 @@
 3. **新建策略**：模型研究 → 新建 Python 策略，打开 `ashare20w_qmt_paste.py` 全选复制、粘贴进去。
    Python 版本选 3.12，主图 000300.SH，周期日线即可（实时运行时 QMT 约每 3 秒随 tick 调用一次 handlebar，与周期无关）。在运行界面选择资金账号（`ACCOUNT` 留空即用界面选的）。
    日志会打印浦发银行最近 3 天的日期和收盘价，与行情软件核对。取数失败时每 5 分钟重试。
-4. **空跑**（`DRY_RUN = True`，默认）：运行模式选「模拟」，连续跑几个交易日：
+4. **空跑**（`DRY_RUN = True`）：粘贴副本默认是 `False`（真下单），要空跑就在 QMT 里改成 `True`。运行模式选「模拟」，连续跑几个交易日：
    - 09:20 日志打印信号日和前 20 名，与本地 `verify_qmt_port.py signal` 或本地信号核对
    - 09:31 打印拟卖出、拟买入，带"【空跑未下单】"
-5. **正式下单**：核对无误后把 `DRY_RUN` 改为 `False`。先在模拟账户跑，再切实盘。
+5. **正式下单**：`DRY_RUN = False`（粘贴副本的默认值；源文件里是 `True`）。先在模拟账户跑，再切实盘。
    与本地 vnpy 版不要同时对同一账户下单。
 
 ## 需要在你的 QMT 版本上确认的接口

@@ -30,7 +30,7 @@ description: 给大QMT（国金QMT交易端）写、改、生成会下单的内�
 
 | 运行方式 | 启动时日志 | reqid | 下单时日志 |
 |---|---|---|---|
-| 模型交易·实盘（要的） | 没有 `start simulation mode` | `py_000300…` | `send order to tradeModule`，随后有 `python push order` / `push deal` |
+| 模型交易·实盘（要的） | `[trade]start trading mode`（在 XtClient_FormulaOutput 日志里） | `py_000300…` | `send order to tradeModule`，随后有 `python push order` / `push deal` |
 | 模型交易·模拟（不要） | `[trade]start simulation mode` | `py_000300…` | 只有 `Send Trading Record` |
 | 编辑器「运行」（不要） | `[quote]start simulation mode` | `py_SH000300…` | 只有 `Send Trading Record` |
 

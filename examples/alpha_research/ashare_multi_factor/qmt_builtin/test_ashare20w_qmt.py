@@ -264,3 +264,32 @@ def test_copies_default_to_live_trading() -> None:
     assert live_trading(src) == 'DRY_RUN = False                     # 注释\nx = "DRY_RUN = True"\nDRY_RUN = True\n'
     assert live_trading("DRY_RUN = Truex\n") == "DRY_RUN = Truex\n"
     assert "\nDRY_RUN = True " in (Path(__file__).parent / "ashare20w_qmt.py").read_text(encoding="utf-8"), "源文件保持空跑"
+
+
+def test_orders_not_routed_stop_buying(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """编辑器「运行」或模型交易「模拟」：passorder 不报单，账户里查不到委托 → 报警、不再买"""
+    import datetime as dt
+    import types
+
+    sent = []
+    account_orders = []
+    monkeypatch.setattr(q, "DRY_RUN", False)
+    monkeypatch.setattr(q, "passorder", lambda *a: sent.append(a), raising=False)
+
+    def fake_detail(account, kind, what):
+        return account_orders if what == "order" else []
+
+    monkeypatch.setattr(q, "get_trade_detail_data", fake_detail, raising=False)
+    q.g.order_check_at, q.g.phase = None, "checked"
+    q.order(None, "600182.SH", "卖", 1500, 10.9, "止损")
+    assert len(sent) == 1 and q.g.order_check_at is not None
+
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=q.CASH_SETTLE_SECONDS + 1)
+    q.try_buy(None)
+    assert q.g.phase == "bought" and len(sent) == 1, "没报到账户：不买"
+    assert "委托没有报到账户" in capsys.readouterr().out
+
+    account_orders.append(types.SimpleNamespace(m_strRemark=q.STRATEGY_NAME, m_nOrderStatus=56))
+    q.g.phase = "checked"
+    q.try_buy(None)
+    assert "委托没有报到账户" not in capsys.readouterr().out, "报到了：照常往下走（这里资金为 0 直接返回）"

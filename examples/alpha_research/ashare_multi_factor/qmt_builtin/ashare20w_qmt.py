@@ -34,6 +34,8 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 2. 新建 Python 策略，粘贴本文件；主图选 000300.SH、周期日线即可（实时运行时 QMT 随每个 tick 约 3 秒调用一次 handlebar，与周期无关）
 3. 在 QMT 运行界面选择资金账号（ACCOUNT 留空即用界面选的）；DRY_RUN = True 时只打印、不下单。先空跑几天，核对打印的
    前 20 名与本地信号一致、拟下单合理，再改为 False
+   真下单必须在「模型交易」里用「实盘」模式运行，并且只留这一个实例。编辑器里「运行」和模型交易「模拟」
+   passorder 都只出信号、不报单（2026-11-05 实测）；下单后查不到委托时日志报警，当天不再下单
 4. 每年 1 月用本地 export_qmt_weights.py 生成当年权重，替换 WEIGHTS 段
 
 运行环境：QMT 官方 Python 3.12（自带 pandas，get_market_data_ex 需要它）。不支持 Python 3.6。
@@ -76,6 +78,7 @@ UPDATE_RETRY_MINUTES = 10          # 补完还不全时，隔多久再试
 UPDATE_MAX_TRIES = 6               # 同一天最多试几次，之后提示手动补
 BUY_WAIT_SECONDS = 120             # 卖单最长等待
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
+ORDER_CHECK_SECONDS = 10           # 下单后隔多久核对委托是否报到了账户
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
 MIN_COVERAGE = 0.9                 # 有日线的股票不到股票池的这个比例（如深市没下载）：不调仓
 MARKET_SECTOR = "沪深A股"
@@ -536,6 +539,7 @@ def init(ContextInfo):
     g.bars_target = ""            # 正在补哪天
     g.bars_tries = 0
     g.bars_tried_at = None
+    g.order_check_at = None       # 到这个时刻核对委托是否报到了账户
     if sys.version_info < (3, 12):
         print("[%s] 当前是 Python %s，本策略需要 QMT 的 Python 3.12 环境" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
@@ -565,6 +569,10 @@ def handlebar(ContextInfo):
 
     if today != g.day:
         new_day(ContextInfo, today)
+    if g.order_check_at and now >= g.order_check_at:
+        g.order_check_at = None
+        if not ordered_today():
+            warn_not_routed()
 
     if not g.ranks and hhmm >= SIGNAL_TIME and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5):
         g.signal_tried = hhmm
@@ -592,12 +600,20 @@ def new_day(ContextInfo, today):
     g.sell_sent_at = None
     g.planned_sells = set()
     g.signal_tried = ""
+    g.order_check_at = None
     print("[%s] 新交易日 %s" % (STRATEGY_NAME, today))
 
 
 def minutes_between(a, b):
     """两个 HHMM 之间的分钟数"""
     return (int(b[:2]) * 60 + int(b[2:])) - (int(a[:2]) * 60 + int(a[2:]))
+
+
+def warn_not_routed():
+    """委托没有报到账户：今天不再下单"""
+    g.phase = "bought"
+    print("[%s] 警告：委托没有报到账户（账户里查不到备注 %s 的委托）。在策略编辑器里「运行」、或在「模型交易」里选「模拟」，"
+          "passorder 都只出信号、不下单；请停掉这些，在「模型交易」里用「实盘」模式运行。今天不再下单" % (STRATEGY_NAME, STRATEGY_NAME))
 
 
 def ordered_today():
@@ -798,6 +814,8 @@ def order(ContextInfo, code, side, volume, price, reason):
         return
     op = 23 if side == "买" else 24
     passorder(op, 1101, ACCOUNT, code, 11, price, volume, STRATEGY_NAME, 2, STRATEGY_NAME, ContextInfo)
+    if not g.order_check_at:
+        g.order_check_at = _dt.datetime.now() + _dt.timedelta(seconds=ORDER_CHECK_SECONDS)
 
 
 def daily_check(ContextInfo, today):
@@ -854,6 +872,10 @@ def try_buy(ContextInfo):
         if active and waited < BUY_WAIT_SECONDS:
             return
         if not active and waited < CASH_SETTLE_SECONDS:
+            return
+        if not DRY_RUN and not ordered_today():
+            g.order_check_at = None
+            warn_not_routed()
             return
     g.phase = "bought"
 

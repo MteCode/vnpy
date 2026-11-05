@@ -80,8 +80,12 @@ def test_next_rebalance() -> None:
     # 下一个调仓日跨周末
     assert q.next_rebalance(days, "20261023", anchor="20261022") == (4, "20261029")
     assert q.next_rebalance(days, "20261102", anchor="20261001") is None
-    assert q.rebalance_note(days, "20261102").startswith("下次调仓 20261105（再过 3 个交易日")
-    assert q.rebalance_note(days, "20261029") == "今天是调仓日"
+    assert q.rebalance_note(days, "20261102", "20261022").startswith("下次调仓 20261105（再过 3 个交易日")
+    assert q.rebalance_note(days, "20261029", "20261022") == "今天是调仓日"
+    # 锚点在今天以后（改了锚点、还没到那天）
+    assert q.next_rebalance(days, "20261105", anchor="20261106") == (1, "20261106")
+    assert q.next_rebalance(days, "20261107", anchor="20261110") == (2, "20261110"), "周六到下周二：周一、周二"
+    assert q.rebalance_note(days, "20261105", "20261106").startswith("下次调仓 20261106（再过 1 个交易日")
 
 
 def test_position_plan_caps_at_20w() -> None:

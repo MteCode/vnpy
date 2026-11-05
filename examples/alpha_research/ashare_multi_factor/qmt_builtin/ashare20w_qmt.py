@@ -61,7 +61,7 @@ TOP_K = 10                         # 持仓数
 N_DROP = 2                         # 每次调仓最多淘汰数
 BUFFER_RATIO = 1.5                 # 排名缓冲：掉出前 TOP_K × 1.5 才淘汰
 REBALANCE_DAYS = 5                 # 调仓周期（交易日）
-REBALANCE_ANCHOR = "20261022"      # 最近一次调仓日（与本地实盘对齐），此后每 5 个交易日一次
+REBALANCE_ANCHOR = "20261106"      # 调仓锚点，此后每 5 个交易日一次（原 20261022；11-05 运行模式选错没报单，改 11-06 补调）
 CASH_RATIO = 0.95
 MAX_WEIGHT = 0.15
 MIN_ORDER_VALUE = 10000.0
@@ -454,8 +454,11 @@ def next_rebalance(trading_days, today, anchor=REBALANCE_ANCHOR, period=REBALANC
     """
     下一个调仓日（今天是调仓日就是今天）：(还差几个交易日, 日期)；锚点不在日历里返回 None
 
-    QMT 交易日历只到今天，之后的日期按工作日推算，遇节假日顺延（差几个交易日不受影响）
+    QMT 交易日历只到今天，之后的日期按工作日推算，遇节假日顺延（差几个交易日不受影响）。
+    锚点在今天以后时，下一个调仓日就是锚点
     """
+    if anchor > today:
+        return weekdays_between(today, anchor), anchor
     past = [d for d in trading_days if d <= today]
     if anchor not in past:
         return None
@@ -473,10 +476,22 @@ def next_rebalance(trading_days, today, anchor=REBALANCE_ANCHOR, period=REBALANC
     return k, d.strftime("%Y%m%d")
 
 
-def rebalance_note(trading_days, today):
-    nxt = next_rebalance(trading_days, today)
+def weekdays_between(start, end):
+    """start 之后到 end（含）的工作日数"""
+    d = _dt.datetime.strptime(start, "%Y%m%d")
+    stop = _dt.datetime.strptime(end, "%Y%m%d")
+    n = 0
+    while d < stop:
+        d += _dt.timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
+def rebalance_note(trading_days, today, anchor=REBALANCE_ANCHOR):
+    nxt = next_rebalance(trading_days, today, anchor)
     if nxt is None:
-        return "锚点 %s 不在交易日历里，推算不出调仓日" % REBALANCE_ANCHOR
+        return "锚点 %s 不在交易日历里，推算不出调仓日" % anchor
     if nxt[0] == 0:
         return "今天是调仓日"
     return "下次调仓 %s（再过 %d 个交易日，按工作日推算，遇节假日顺延）" % (nxt[1], nxt[0])

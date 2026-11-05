@@ -267,7 +267,7 @@ def test_copies_default_to_live_trading() -> None:
     src = 'DRY_RUN = True                     # 注释\nx = "DRY_RUN = True"\nDRY_RUN = True\n'
     assert live_trading(src) == 'DRY_RUN = False                     # 注释\nx = "DRY_RUN = True"\nDRY_RUN = True\n'
     assert live_trading("DRY_RUN = Truex\n") == "DRY_RUN = Truex\n"
-    assert "\nDRY_RUN = True " in (Path(__file__).parent / "ashare20w_qmt.py").read_text(encoding="utf-8"), "源文件保持空跑"
+    assert "\nDRY_RUN = False " in (Path(__file__).parent / "ashare20w_qmt.py").read_text(encoding="utf-8"), "一律实盘"
 
 
 def test_orders_not_routed_stop_buying(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:

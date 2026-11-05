@@ -6,7 +6,7 @@
   QMT 编辑器按 GBK 保存，首行声明与之一致。不要用「导入」导入这个文件
 
 副本里的 ACCOUNT = "" 自动填上本机 ~/.vntrader/qmt_link_setting.json 的 account_id（源文件里不填）。
-副本里的 DRY_RUN = True 改为 False（真下单）；源文件保持 True，要空跑就在 QMT 里改回 True。
+副本里的 DRY_RUN 一律为 False（实盘下单；源文件里有人改成 True 也会被改回 False）。
 副本含资金账号，不进 git（见 .gitignore），每台机器自己生成。
 
 QMT 内置策略不能 import 本地模块，几个文件共用的代码段用标记圈起来，以 BLOCKS 里的源文件为准原样同步：

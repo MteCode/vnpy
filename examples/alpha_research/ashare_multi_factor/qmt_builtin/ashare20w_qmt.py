@@ -18,6 +18,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后按排名补足到 TOP_K 只，单只 = min(资金 × 95% / 10, 资金 × 15%)
       - 策略资金 = min(账户总资产, MAX_CAPITAL)
+预览：每天收盘后补完日线、以及调仓日 09:20，打印预计卖出、买入哪些股票（只打印，不下单）
 数据：每天 UPDATE_TIME（15:35）后用 QMT 定时器把股票池日线补到当天（约 4 分钟），不全时每 10 分钟再试；
       盘中（08:30 到 UPDATE_TIME）不补，以免拖慢 09:31 的检查
 
@@ -466,13 +467,25 @@ def next_rebalance(trading_days, today, anchor=REBALANCE_ANCHOR, period=REBALANC
         k = -n % period
     else:
         k = -(n + 1) % period + 1                  # 今天不是交易日：下一个交易日算第 1 天
-    d = _dt.datetime.strptime(today, "%Y%m%d")
-    left = k
-    while left:
+    return k, add_weekdays(today, k)
+
+
+def add_weekdays(day, k):
+    """day 之后第 k 个工作日（k = 0 就是 day）"""
+    d = _dt.datetime.strptime(day, "%Y%m%d")
+    while k:
         d += _dt.timedelta(days=1)
         if d.weekday() < 5:
-            left -= 1
-    return k, d.strftime("%Y%m%d")
+            k -= 1
+    return d.strftime("%Y%m%d")
+
+
+def rebalance_after(trading_days, day, anchor=REBALANCE_ANCHOR, period=REBALANCE_DAYS):
+    """day 收盘之后的下一个调仓日：(day 之后第几个交易日, 日期)；推算不出返回 None"""
+    nxt = next_rebalance(trading_days, day, anchor, period)
+    if nxt and nxt[0] == 0:
+        return period, add_weekdays(day, period)
+    return nxt
 
 
 def weekdays_between(start, end):
@@ -554,6 +567,7 @@ def init(ContextInfo):
     g.bars_tries = 0
     g.bars_tried_at = None
     g.order_check_at = None       # 到这个时刻核对委托是否报到了账户
+    g.preview_day = ""            # 收盘后调仓预览已按哪天的日线打过
     if sys.version_info < (3, 12):
         print("[%s] 当前是 Python %s，本策略需要 QMT 的 Python 3.12 环境" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
@@ -570,8 +584,7 @@ def init(ContextInfo):
     if VERIFY_SIGNAL_DAY:
         later = [d for d in days if d > VERIFY_SIGNAL_DAY]
         print("[%s] 核对：用 %s 及以前的日线算信号" % (STRATEGY_NAME, VERIFY_SIGNAL_DAY))
-        compute_signal(ContextInfo, later[0] if later else "99999999")
-        g.ranks = {}                  # 核对结果不用于交易
+        signal_for(ContextInfo, later[0] if later else "99999999")      # 核对结果不用于交易
 
 
 def handlebar(ContextInfo):
@@ -681,6 +694,7 @@ def update_bars(ContextInfo):
     if not bars_shortfall(ContextInfo, codes, target):
         g.bars_day = target
         print("[%s] 日线已到 %s，不用补" % (STRATEGY_NAME, target))
+        evening_preview(ContextInfo, target)
         return
     g.bars_tries += 1
     start = (now - _dt.timedelta(days=UPDATE_DAYS_BACK)).strftime("%Y%m%d")
@@ -696,6 +710,7 @@ def update_bars(ContextInfo):
     if not short:
         g.bars_day = target
         print("[%s] 日线已补到 %s，用时 %.0f 秒%s" % (STRATEGY_NAME, target, cost, "（%d 只下载出错）" % failed if failed else ""))
+        evening_preview(ContextInfo, target)
         return
     detail = "，".join("%s %d 只里有 %d 只" % s for s in short)
     if g.bars_tries < UPDATE_MAX_TRIES:
@@ -746,30 +761,41 @@ def coverage_shortfall(codes, bars, signal_day):
 
 
 def compute_signal(ContextInfo, today):
-    """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）"""
-    if not WEIGHTS:
+    """用前一交易日及以前的日线算全市场得分（09:20 起，每天一次）；今天是调仓日时打印调仓预览"""
+    result = signal_for(ContextInfo, today)
+    if not result:
         return
+    g.ranks, g.signal_day, g.stale = result
+    if (is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
+            and _dt.datetime.now().strftime("%H%M") < CHECK_DEADLINE):
+        preview_rebalance(ContextInfo, g.ranks, g.signal_day, "今天调仓预览（%s:%s 执行）" % (CHECK_TIME[:2], CHECK_TIME[2:]))
+
+
+def signal_for(ContextInfo, today):
+    """用 today 以前的日线算全市场排名：({代码: 名次（0 起）}, 信号日, 数据是否不全)；取不到返回 None"""
+    if not WEIGHTS:
+        return None
     codes = stock_pool(ContextInfo)
     if not codes:
         print("[%s] 股票池为空，请在「数据管理」补充板块数据" % STRATEGY_NAME)
-        return
+        return None
     bars = load_daily_bars(ContextInfo, codes, today)
     sample = bars.get("600000.SH")
     if sample:
         print("[%s] 核对日期：浦发银行 %s" % (STRATEGY_NAME, list(zip(sample["dates"][-3:], sample["close"][-3:]))))
     if not bars:
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
-        return
+        return None
 
     days = [d for d in trading_days(ContextInfo) if d < today]
     signal_day = max(bar["dates"][-1] for bar in bars.values())
-    g.stale = not days or signal_day != days[-1]
-    if g.stale:
+    stale = not days or signal_day != days[-1]
+    if stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。策略收盘后会自动补，也可以在「数据管理」手动补；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
     short = coverage_shortfall(codes, bars, signal_day)
     if short:
-        g.stale = True
+        stale = True
         print("[%s] 警告：%s 日线不全（%s）。请在「数据管理」补充沪深A股日线；今天只做 ST、止损、止盈检查，不调仓"
               % (STRATEGY_NAME, signal_day, "，".join("%s 股票池 %d 只、有 %s 日线的 %d 只" % (ex, n, signal_day, k)
                                                      for ex, n, k in short)))
@@ -777,11 +803,10 @@ def compute_signal(ContextInfo, today):
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
     scores = score_table(factors, WEIGHTS)
-    g.ranks = dict((c, i) for i, (c, _) in enumerate(scores))
-    g.signal_day = signal_day
     print("[%s] 信号日 %s，%d 只（权重年份 %s）。前 20：" % (STRATEGY_NAME, signal_day, len(scores), WEIGHTS_YEAR))
     for i, (c, s) in enumerate(scores[:20]):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))
+    return dict((c, i) for i, (c, _) in enumerate(scores)), signal_day, stale
 
 
 def own_positions():
@@ -819,6 +844,49 @@ def ticks(ContextInfo, codes):
         out[code] = (float(t.get("lastPrice") or 0), float(t.get("volume") or 0) > 0,
                      float(detail.get("UpStopPrice") or 0), float(detail.get("DownStopPrice") or 0))
     return out
+
+
+def preview_rebalance(ContextInfo, ranks, signal_day, title):
+    """按 ranks 调仓预计卖出、买入哪些股票。只打印，不下单、不改策略状态"""
+    holdings = get_holdings(ContextInfo)
+    names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)
+    q = ticks(ContextInfo, holdings)
+    held_st = set(c for c in holdings if is_st_name(names[c]))
+    sells = plan_sells(dict((c, (h[1], h[2], q[c][0])) for c, h in holdings.items()), ranks, held_st, True)
+    print("[%s] %s：信号日 %s，价格用最新价（盘后即收盘价），实际在 09:31 按实时价重算" % (STRATEGY_NAME, title, signal_day))
+    print("  持仓 %d 只：" % len(holdings))
+    for c in sorted(holdings, key=lambda c: ranks.get(c, len(ranks))):
+        cost, price = holdings[c][2], q[c][0]
+        print("    %s %s  名次 %s  成本 %.2f  现价 %.2f  %s  止损线 %.2f%s"
+              % (c, names[c], ranks[c] + 1 if c in ranks else "不在股票池", cost, price,
+                 "%+.1f%%" % ((price / cost - 1) * 100) if cost and price else "盈亏未知",
+                 cost * (1 + STOP_LOSS), "  → 卖（%s）" % sells[c] if c in sells else ""))
+    capital, _ = get_capital()
+    count = position_plan(capital)[0] if capital > 0 else TOP_K
+    need = count - (len(holdings) - len(sells))
+    buys = []
+    for c in sorted(ranks, key=lambda c: ranks[c]):
+        if len(buys) >= need:
+            break
+        if c not in holdings and g.tp_blocked.get(c, 0) <= 0 and not is_st_name(ContextInfo.get_stock_name(c)):
+            buys.append(c)
+    print("  预计卖出 %d 只，买入 %d 只（停牌、涨停、买不起一手的顺延下一名）：" % (len(sells), len(buys)))
+    for c in buys:
+        print("    买 %s %s  第 %d 名" % (c, ContextInfo.get_stock_name(c), ranks[c] + 1))
+
+
+def evening_preview(ContextInfo, day):
+    """日线到 day 后，用 day 及以前的日线预览下次调仓（每天一次）"""
+    if g.preview_day == day:
+        return
+    g.preview_day = day
+    after = (_dt.datetime.strptime(day, "%Y%m%d") + _dt.timedelta(days=1)).strftime("%Y%m%d")
+    result = signal_for(ContextInfo, after)
+    if not result:
+        return
+    nxt = rebalance_after(trading_days(ContextInfo), day)
+    title = "下次调仓 %s（%s 之后第 %d 个交易日）预览" % (nxt[1], day, nxt[0]) if nxt else "调仓预览"
+    preview_rebalance(ContextInfo, result[0], result[1], title)
 
 
 def order(ContextInfo, code, side, volume, price, reason):

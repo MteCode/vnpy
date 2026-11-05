@@ -86,6 +86,10 @@ def test_next_rebalance() -> None:
     assert q.next_rebalance(days, "20261105", anchor="20261106") == (1, "20261106")
     assert q.next_rebalance(days, "20261107", anchor="20261110") == (2, "20261110"), "周六到下周二：周一、周二"
     assert q.rebalance_note(days, "20261105", "20261106").startswith("下次调仓 20261106（再过 1 个交易日")
+    # 收盘后预览：day 之后的下一个调仓日
+    assert q.rebalance_after(days + ["20261103", "20261104", "20261105"], "20261105", "20261106") == (1, "20261106")
+    assert q.rebalance_after(days + ["20261103", "20261104", "20261105"], "20261105", "20261022") == (5, "20261112")
+    assert q.rebalance_after(days + ["20261103", "20261104"], "20261104", "20261022") == (1, "20261105")
 
 
 def test_position_plan_caps_at_20w() -> None:
@@ -208,6 +212,8 @@ def test_update_bars_after_close_and_retry(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(q, "_dt", types.SimpleNamespace(datetime=Clock, timedelta=dt.timedelta))
     monkeypatch.setattr(q, "download_history_data", fake_download, raising=False)
+    previews = []
+    monkeypatch.setattr(q, "evening_preview", lambda ctx, day: previews.append(day))
     q.g.disabled, q.g.bars_day, q.g.bars_target, q.g.bars_tries, q.g.bars_tried_at = False, "", "", 0, None
 
     q.update_bars(Ctx())
@@ -227,6 +233,7 @@ def test_update_bars_after_close_and_retry(monkeypatch: pytest.MonkeyPatch) -> N
     clock["now"] = dt.datetime(2026, 11, 3, 16, 30)
     q.update_bars(Ctx())
     assert len(downloads) == 8, "补完不再下载"
+    assert previews == ["20261103"], "补完打印一次调仓预览"
 
 
 def test_update_bars_gives_up_after_max_tries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,6 +261,7 @@ def test_update_bars_gives_up_after_max_tries(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(q, "_dt", types.SimpleNamespace(datetime=Clock, timedelta=dt.timedelta))
     monkeypatch.setattr(q, "download_history_data", lambda *a: downloads.append(a), raising=False)
+    monkeypatch.setattr(q, "evening_preview", lambda ctx, day: None)
     q.g.disabled, q.g.bars_day, q.g.bars_target, q.g.bars_tries, q.g.bars_tried_at = False, "", "", 0, None
     for i in range(20):
         clock["now"] = dt.datetime(2026, 11, 3, 15, 40) + dt.timedelta(minutes=11 * i)
@@ -297,3 +305,50 @@ def test_orders_not_routed_stop_buying(monkeypatch: pytest.MonkeyPatch, capsys: 
     q.g.phase = "checked"
     q.try_buy(None)
     assert "委托没有报到账户" not in capsys.readouterr().out, "报到了：照常往下走（这里资金为 0 直接返回）"
+
+
+def test_preview_rebalance(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """预览：止损、排名掉出前 15 的卖，按排名补满；不下单、不改状态"""
+    import types
+
+    def pos(code, volume, cost, value):
+        sym, ex = code.split(".")
+        return types.SimpleNamespace(m_strInstrumentID=sym, m_strExchangeID=ex, m_nVolume=volume,
+                                     m_nCanUseVolume=volume, m_dOpenPrice=cost, m_dMarketValue=value)
+
+    positions = [pos("600182.SH", 1500, 12.15, 17085), pos("300777.SZ", 1000, 18.76, 19450),
+                 pos("002892.SZ", 2300, 8.20, 20700), pos("603977.SH", 1800, 10.15, 17910)]
+    prices = {"600182.SH": 11.0, "300777.SZ": 19.45, "002892.SZ": 9.0, "603977.SH": 9.95}
+
+    def fake_detail(account, kind, what):
+        if what == "position":
+            return positions
+        if what == "account":
+            return [types.SimpleNamespace(m_dAvailable=1e7)]
+        return []
+
+    class Ctx:
+        def get_stock_name(self, code):
+            return "*ST坏" if code == "000002.SZ" else "名" + code[:3]
+
+        def get_full_tick(self, codes):
+            return dict((c, {"lastPrice": prices[c], "volume": 1}) for c in codes)
+
+        def get_instrumentdetail(self, code):
+            return {}
+
+    sent = []
+    monkeypatch.setattr(q, "get_trade_detail_data", fake_detail, raising=False)
+    monkeypatch.setattr(q, "passorder", lambda *a: sent.append(a), raising=False)
+    ranks = {"000001.SZ": 0, "000002.SZ": 1, "603977.SH": 2, "600000.SH": 3, "600001.SH": 4,
+             "002892.SZ": 30, "300777.SZ": 40, "600182.SH": 5}
+    ranks.update((f"60{i:04d}.SH", 10 + i) for i in range(10))
+    q.g.tp_blocked, q.g.ranks = {}, {"keep": 1}
+    q.preview_rebalance(Ctx(), ranks, "20261105", "预览")
+    out = capsys.readouterr().out
+    assert "600182.SH 名600  名次 6" in out and "卖（止损）" in out
+    assert out.count("卖（排名掉出前15）") == 2
+    assert "预计卖出 3 只，买入 9 只" in out, "4 - 3 = 1 只留下，补到 10 只"
+    assert "买 000001.SZ" in out and "000002.SZ" not in out, "ST 不买"
+    assert "买 603977.SH" not in out, "已持有的不买"
+    assert sent == [] and q.g.ranks == {"keep": 1}, "预览不下单、不改状态"

@@ -3,6 +3,7 @@
 
     python qmt_builtin/verify_qmt_port.py factors --n 300     # 抽样股票，逐个因子比对（本地 vnpy 表达式 vs QMT 版 numpy）
     python qmt_builtin/verify_qmt_port.py signal              # 全市场得分与排名 vs 本地信号文件（需要已生成权重）
+    python qmt_builtin/verify_qmt_port.py twostage --signal twostage_qmt   # 两段式选股 vs two_stage_signal.py --source lab
 
 不要在每晚信号任务运行期间（约 17:00~18:30）执行：会读实验室日线。
 """
@@ -85,8 +86,12 @@ def check_factors(n: int, seed: int) -> int:
     return 0 if not bad else 1
 
 
-def check_signal(top: int, name: str = "walkforward") -> int:
-    """全市场：QMT 版得分排名 vs 本地信号文件（同一天、同一套权重）"""
+def check_signal(top: int, name: str = "walkforward", two_stage: bool = False) -> int:
+    """
+    全市场：QMT 版得分排名 vs 本地信号文件（同一天、同一套权重）
+
+    two_stage：QMT 版再做两段式选股（two_stage_scores），对比 two_stage_signal.py --source lab 生成的信号
+    """
     lab = AlphaLab(LAB)
     if not q.WEIGHTS:
         print("ashare20w_qmt.py 里还没有权重，先运行 export_qmt_weights.py")
@@ -102,7 +107,13 @@ def check_signal(top: int, name: str = "walkforward") -> int:
     # 剔除 ST：与本地一致，按 ST 区间表（QMT 里用证券简称）
     keep = set(filter_st(pl.DataFrame({"datetime": [end] * len(factors), "vt_symbol": list(factors)}),
                          require_st_periods(LAB))["vt_symbol"].to_list())
-    ranked = q.score_table(dict((c, f) for c, f in factors.items() if c in keep), q.WEIGHTS)
+    factors = dict((c, f) for c, f in factors.items() if c in keep)
+    ranked = q.score_table(factors, q.WEIGHTS)
+    if two_stage:
+        ranked = q.two_stage_scores(ranked, factors)
+        pool_local = set(local.filter(pl.col("signal") >= 0.5)["vt_symbol"])
+        pool_qmt = set(c for c, s in ranked if s >= 0.5)
+        print(f"池子：本地 {len(pool_local)} 只，QMT 版 {len(pool_qmt)} 只，不一致 {len(pool_local ^ pool_qmt)} 只")
     scores = pd.Series(dict(ranked)).reindex([c for c, _ in ranked])
 
     joined = local.to_pandas().set_index("vt_symbol")["signal"].to_frame("local").join(scores.rename("qmt"), how="inner")
@@ -119,13 +130,15 @@ def check_signal(top: int, name: str = "walkforward") -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("what", choices=["factors", "signal"])
+    p.add_argument("what", choices=["factors", "signal", "twostage"])
     p.add_argument("--n", type=int, default=300)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--top", type=int, default=20)
     p.add_argument("--signal", default="walkforward")
     a = p.parse_args()
-    return check_factors(a.n, a.seed) if a.what == "factors" else check_signal(a.top, a.signal)
+    if a.what == "factors":
+        return check_factors(a.n, a.seed)
+    return check_signal(a.top, a.signal, two_stage=a.what == "twostage")
 
 
 if __name__ == "__main__":

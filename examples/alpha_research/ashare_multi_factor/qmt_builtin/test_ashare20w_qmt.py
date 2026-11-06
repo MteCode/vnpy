@@ -451,3 +451,59 @@ def test_preview_rebalance(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     assert "买 000001.SZ" in out and "000002.SZ" not in out, "ST 不买"
     assert "买 603977.SH" not in out, "已持有的不买"
     assert sent == [] and q.g.ranks == {"keep": 1}, "预览不下单、不改状态"
+
+
+def test_two_stage_scores_match_local_two_stage() -> None:
+    """QMT 版两段式得分与本地 two_stage_signal.two_stage 逐只一致（含平局、因子缺值、成交额不够的）"""
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from conditional_screen import pool_mask
+    from two_stage_signal import two_stage
+
+    rng = np.random.default_rng(11)
+    n = 400
+    codes = [f"{600000 + k}.SH" for k in range(n)]
+    comp = rng.normal(size=n)
+    amount = rng.choice([1e6, 6e6, 2e7, 8e7], size=n)
+    amihud = rng.integers(0, 30, size=n).astype(float)        # 取整数：制造大量平局
+    amt20 = rng.integers(0, 30, size=n).astype(float) * 1e7
+    amihud[rng.choice(n, 20, replace=False)] = np.nan
+    amt20[rng.choice(n, 20, replace=False)] = np.nan
+
+    factors = {c: {"amount_1": amount[k], "amihud_20": amihud[k], "amount_20": amt20[k]} for k, c in enumerate(codes)}
+    got = dict(q.two_stage_scores(list(zip(codes, comp, strict=True)), factors))
+
+    pool = pool_mask(comp[None, :], (amount >= q.POOL_MIN_AMOUNT)[None, :], q.POOL_KEEP)
+    want = two_stage(comp[None, :], pool, [amihud[None, :], -amt20[None, :]])[0]
+    assert np.array_equal(np.array([got[c] for c in codes]), want), "逐只完全相等，排名才不会因浮点差异错位"
+    order = [c for c, _ in q.two_stage_scores(list(zip(codes, comp, strict=True)), factors)]
+    assert order == [codes[k] for k in np.argsort(-want, kind="stable")]
+    assert len(set(want[pool[0]])) == pool[0].sum(), "池内平局已按现行得分拆开"
+
+
+def test_two_stage_factors_match_lab_definition() -> None:
+    """stock_factors 里的 amount_20、amihud_20 与本地 two_stage_signal.LAB_FACTORS 一致"""
+    from datetime import datetime, timedelta
+
+    import numpy as np
+    import polars as pl
+
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from two_stage_signal import lab_factor_frame
+
+    rng = np.random.default_rng(5)
+    n = 140
+    c = list(10 * np.exp(np.cumsum(rng.normal(0, 0.02, n))))
+    a = list(rng.uniform(5e6, 5e7, n))
+    o = h = l_ = c
+    v = [1e6] * n
+    f = q.stock_factors(o, h, l_, c, v, a, [0.0] * n)
+    df = pl.DataFrame({"datetime": [datetime(2026, 1, 1) + timedelta(days=k) for k in range(n)],
+                       "close": c, "volume": v, "turnover": a})
+    lab = lab_factor_frame(df, ["amihud_20", "amount_20"])
+    assert f["amount_1"] == a[-1]
+    assert f["amount_20"] == pytest.approx(lab["amount_20"][-1], rel=1e-12)
+    assert f["amihud_20"] == pytest.approx(lab["amihud_20"][-1], rel=1e-12)
+    short = q.stock_factors(o[:20], h[:20], l_[:20], c[:20], v[:20], a[:20], [0.0] * 20)
+    assert math.isnan(short["amihud_20"]), "不足 21 根K线（20 个日收益）为空，与本地 rolling_sum 一致"

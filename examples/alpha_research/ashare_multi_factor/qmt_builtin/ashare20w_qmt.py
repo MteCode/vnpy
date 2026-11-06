@@ -11,6 +11,8 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 信号：43 个日线量价因子（ashare_dataset.py）在剔除 ST 后的截面上排序归一化到 [-0.5, 0.5]，
       按当年因子权重（训练期 RankIC，写死在 WEIGHTS 里）加权，得分 = Σ w·r / Σ|w|。
       行情用 QMT 等比后复权日线（back_ratio），停牌日（成交量为 0）不计入，与实验室数据一致。
+      TWO_STAGE = True 时两段式选股：上面的得分只用来排雷（取前 60%、当天成交额够的），
+      池子里按 Amihud 非流动性和 20 日成交额（小的在前）选，对应本地 two_stage_signal.py --source lab。
 交易：每天 09:31 检查一次（与本地实盘相同）：
       - 持仓 ST：当天卖出
       - 止损：最新价 ≤ 成本 × (1 + STOP_LOSS) 卖出
@@ -84,6 +86,13 @@ BUY_WAIT_SECONDS = 600             # 卖单最长等多久再买（2026-11-06 �
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 ACTIVE_ORDER_STATUS = (48, 49, 50, 51, 52, 55)   # 委托未完结：未报、待报、已报、已报待撤、部成待撤、部成
 ORDER_CHECK_SECONDS = 10           # 下单后隔多久核对委托是否报到了账户
+# 两段式选股（2026-11-06 研究，见 STRATEGY.md）：现行得分排名前 POOL_KEEP、当天成交额够的股票进池子，
+# 池子里按 Amihud 非流动性（大的在前）和 20 日成交额（小的在前）的平均排名选。False 时按现行得分选
+TWO_STAGE = False
+POOL_KEEP = 0.6
+POOL_MIN_AMOUNT = 5000000.0        # 进池子的当天成交额下限（元），与回测 min_turnover 一致
+POOL_FACTORS = (("amihud_20", 1.0), ("amount_20", -1.0))
+POOL_TIE = 1e-6                    # 池内得分相同时按现行得分排（与本地 two_stage_signal.py 一致）
 HISTORY_DAYS = 260                 # 取多少个交易日的日线（最长窗口 120 日 + 余量）
 MIN_COVERAGE = 0.9                 # 有日线的股票不到股票池的这个比例（如深市没下载）：不调仓
 MARKET_SECTOR = "沪深A股"
@@ -250,7 +259,7 @@ def _ret(c, w):
 
 def stock_factors(o, h, l, c, v, a, mkt):
     """
-    一只股票最后一个交易日的 43 个因子值
+    一只股票最后一个交易日的 43 个因子值，外加两段式选股用的 amount_1、amount_20、amihud_20
 
     o/h/l/c：等比后复权价；v：成交量；a：成交额（元）；mkt：同一批交易日的全市场等权日收益。
     均为按交易日先后排列、已去掉停牌日的列表。定义与 ashare_dataset.py 一一对应。
@@ -318,6 +327,11 @@ def stock_factors(o, h, l, c, v, a, mkt):
     f["beta_60"] = ts_corr(r1, mkt, 60) * ts_std(r1, 60) * sm / (sm * sm + EPS)
     f["corr_mkt_60"] = ts_corr(r1, mkt, 60)
     f["ivol_60"] = ts_std([r1[i] - mkt[i] for i in range(n)], 60)
+
+    # 两段式选股用（不进 WEIGHTS）：当天成交额、20 日成交额、Amihud 非流动性（20 日 |日收益| 之和 / 成交额之和）
+    f["amount_1"] = a[-1]
+    f["amount_20"] = ts_sum(a, 20)
+    f["amihud_20"] = _div(ts_sum(abs_r1, 20), f["amount_20"])
 
     for k in f:
         if _bad(f[k]):
@@ -387,6 +401,42 @@ def score_table(factors, weights):
         for code, r in _avg_rank(vals).items():
             score[code] += ((r - 1) / (cnt - 1) - 0.5) * w
     return sorted(((c, s / total) for c, s in score.items()), key=lambda x: -x[1])
+
+
+def _pct_ranks(values):
+    """{键: 截面排名归一到 0~1}（平均名次；与本地 cs_rank 一致，只有 1 个时为 0）"""
+    d = float(max(len(values) - 1, 1))
+    return dict((k, (r - 1) / d) for k, r in _avg_rank(values).items())
+
+
+def two_stage_scores(scores, factors, keep=POOL_KEEP, min_amount=POOL_MIN_AMOUNT, pool_factors=POOL_FACTORS):
+    """
+    两段式得分，与本地 two_stage_signal.two_stage 逐只一致
+
+    scores：score_table 的结果 [(代码, 现行得分)]；factors：{代码: {因子: 值}}（含 amount_1 当天成交额）。
+    池子 = 当天成交额 >= min_amount 的股票里现行得分排名前 keep 的。
+    池内得分 = 1 + 各因子（乘方向）池内排名的平均 + POOL_TIE × 池内现行得分排名（因子全缺的为 0.5）；
+    池外得分 = 现行得分在全部股票里的排名 - 1。返回按得分从高到低排列的 [(代码, 得分)]
+    """
+    comp = dict(scores)
+    liquid = dict((c, s) for c, s in comp.items() if factors[c].get("amount_1", 0) >= min_amount)
+    pool = set(c for c, r in _pct_ranks(liquid).items() if r >= 1 - keep)
+    total, count = dict.fromkeys(pool, 0.0), dict.fromkeys(pool, 0)
+    for name, sign in pool_factors:
+        vals = dict((c, factors[c][name] * sign) for c in pool if not _bad(factors[c].get(name, NAN)))
+        for c, r in _pct_ranks(vals).items():
+            total[c] += r
+            count[c] += 1
+    pool_comp = _pct_ranks(dict((c, comp[c]) for c in pool))
+    every = _pct_ranks(comp)
+    out = {}
+    for c in comp:
+        if c in pool:
+            inner = total[c] / count[c] if count[c] else -0.5
+            out[c] = 1 + (inner + POOL_TIE * pool_comp[c])
+        else:
+            out[c] = every[c] - 1
+    return sorted(out.items(), key=lambda x: -x[1])
 
 
 def is_st_name(name):
@@ -841,6 +891,10 @@ def signal_for(ContextInfo, today):
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
     scores = score_table(factors, WEIGHTS)
+    if TWO_STAGE:
+        scores = two_stage_scores(scores, factors)
+        print("[%s] 两段式选股：现行得分前 %d%%、成交额 >= %.0f 万的股票里按非流动性选" % (
+            STRATEGY_NAME, int(POOL_KEEP * 100), POOL_MIN_AMOUNT / 1e4))
     print("[%s] 信号日 %s，%d 只（权重年份 %s）。前 20：" % (STRATEGY_NAME, signal_day, len(scores), WEIGHTS_YEAR))
     for i, (c, s) in enumerate(scores[:20]):
         print("  %2d %s %s %.4f" % (i + 1, c, names.get(c, ""), s))

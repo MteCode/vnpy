@@ -97,6 +97,11 @@ VARIANT_SETS["crash"] = {
     "H4 3日宽度<-4%停止损": {**LIVE, "hold_days": 3, "hold_floor": -0.04},
     "R1 止损止盈后次日补仓": {**LIVE, "refill_after_exit": 1},
 }
+# 止损止盈的判断时点：开盘价判断、当天开盘卖（实盘 09:31，回测默认）vs 收盘价判断、次日开盘卖
+VARIANT_SETS["timing"] = {
+    "O0 开盘口径": LIVE,
+    "K0 收盘口径": {**LIVE, "exit_at_open": 0},
+}
 VARIANTS: dict[str, dict] = VARIANT_SETS["portfolio"]
 
 

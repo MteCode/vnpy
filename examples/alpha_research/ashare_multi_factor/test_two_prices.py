@@ -140,3 +140,36 @@ def test_zero_price_is_handled() -> None:
     bar.close_price = 0
 
     assert s.calculate_order_volume(bar, 10_000) == 0
+
+
+def test_open_stop_loss_skips_volume_already_being_sold() -> None:
+    """
+    前一天收盘后发的调仓卖单还挂着、开盘时止损又触发：开盘只卖剩下的，不重复卖
+
+    2026-11-06 发现：重复卖出在回测里留下 14 个永远不平的空头，资金曲线 2026-06 −22%、07 +59%
+    """
+    from collections import defaultdict
+
+    from vnpy.trader.constant import Direction, Offset, Status
+    from vnpy.trader.object import OrderData
+
+    obj = make_strategy()
+    obj.exit_at_open, obj.price_add = 1, 0.02
+    obj.exit_symbols = set()
+    obj.pos_data = defaultdict(float, {"600519.SSE": 600.0})
+    pending = OrderData(symbol="600519", exchange=Exchange.SSE, orderid="1", direction=Direction.SHORT,
+                        offset=Offset.CLOSE, price=1.0, volume=600.0, status=Status.NOTTRADED, gateway_name="T")
+    obj.orders = {pending.vt_orderid: pending}
+    obj.active_orderids = {pending.vt_orderid}
+    obj.check_stop_loss = lambda bars, field: obj.exit_symbols.add("600519.SSE")
+    obj.check_take_profit = lambda bars, field: None
+    sent = []
+    obj.sell = lambda vt, price, volume: sent.append((vt, volume))
+
+    obj.on_open({"600519.SSE": make_bar(REAL_PRICE)})
+    assert sent == [], "整笔都在卖了，开盘不再发卖单"
+
+    obj.exit_symbols.clear()
+    pending.volume = 400.0
+    obj.on_open({"600519.SSE": make_bar(REAL_PRICE)})
+    assert sent == [("600519.SSE", 200.0)]

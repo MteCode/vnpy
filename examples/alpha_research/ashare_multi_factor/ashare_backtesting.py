@@ -84,7 +84,7 @@ class AShareBacktestingEngine(BacktestingEngine):
                                                            b.date() if isinstance(b, datetime) else b))
 
         # 统计：因各种原因没成交的委托
-        self.rejects: dict[str, int] = {"停牌": 0, "开盘涨停买不到": 0, "开盘跌停卖不掉": 0}
+        self.rejects: dict[str, int] = {"停牌": 0, "开盘涨停买不到": 0, "开盘跌停卖不掉": 0, "卖出超过持仓": 0}
 
     # ------------------------------------------------------------------
     def is_st(self, vt_symbol: str, day: date) -> bool:
@@ -183,7 +183,17 @@ class AShareBacktestingEngine(BacktestingEngine):
                     self.cancel(order)
                     continue
 
-            # 3. 开盘价加滑点成交
+            # 3. A 股不能卖空：卖出数量超过持仓，券商整笔拒单。
+            #    不拦的话，同一只股票当天有两笔卖单（前一天的调仓卖单 + 开盘止损）会都成交，
+            #    多出来的部分变成永远不平的空头，逐日盯市把它的涨跌算进资金曲线
+            if order.direction == Direction.SHORT:
+                held: float = self.strategy.pos_data.get(order.vt_symbol, 0)
+                if order.volume > held + 1e-6:
+                    self.rejects["卖出超过持仓"] += 1
+                    self.cancel(order)
+                    continue
+
+            # 4. 开盘价加滑点成交
             if order.direction == Direction.LONG:
                 price: float = bar.open_price * (1 + self.slippage)
             else:

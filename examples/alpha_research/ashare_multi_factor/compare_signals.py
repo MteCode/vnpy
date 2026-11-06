@@ -120,6 +120,29 @@ def yearly_returns(df: pl.DataFrame, value_col: str) -> dict[int, float]:
     return out
 
 
+def compound_annual(df: pl.DataFrame, value_col: str, capital: float, annual_days: int = 242) -> float:
+    """复利年化（vnpy 的 annual_return 是日均收益 × 242，资金曲线涨得多时会严重高估）"""
+    if df.is_empty():
+        return 0.0
+    last: float = float(df[value_col][-1])
+    if last <= 0:
+        return -1.0
+    return (last / capital) ** (annual_days / df.height) - 1
+
+
+def drawdown_period(df: pl.DataFrame, value_col: str) -> tuple[str, str, float]:
+    """最大回撤的起点（前高）、终点（最低）和幅度"""
+    if df.is_empty():
+        return "", "", 0.0
+    with_peak: pl.DataFrame = df.with_columns(pl.col(value_col).cum_max().alias("peak")).with_columns(
+        (pl.col(value_col) / pl.col("peak") - 1).alias("dd")
+    )
+    trough: int = int(with_peak["dd"].arg_min())
+    peak: int = int(with_peak[: trough + 1][value_col].arg_max())
+    return (str(with_peak["date"][peak])[:10], str(with_peak["date"][trough])[:10],
+            float(with_peak["dd"][trough]))
+
+
 # 回测界面的参数键，与 vnpy_alphabacktester/ui/widget.py 里 strategy_setting 一致
 GUI_PARAM_KEYS: list[str] = [
     "top_k", "n_drop", "rebalance_days", "min_days", "min_order_value",
@@ -190,10 +213,14 @@ def run_one(
         logger.info(f"详细报告：{paths['excel']}  {paths['html']}")
 
     daily: pl.DataFrame = engine.daily_df.select(["date", "balance"])
+    dd_start, dd_end, _ = drawdown_period(daily, "balance")
 
     return {
         "name": name,
         "stats": stats,
+        "cagr": compound_annual(daily, "balance", capital),
+        "dd_period": [dd_start, dd_end],
+        "daily": [[str(d)[:10], float(b)] for d, b in daily.iter_rows()],
         "st_buys": st_hits,
         "buys": buy_count,
         "st_examples": hits[:10],
@@ -255,6 +282,12 @@ def report(results: list[dict], bench: dict) -> None:
             line += f"{bench[key]:>{width},.2f}"
         print(line)
 
+    line = f"{'复利年化 %':14s}" + "".join(f"{r['cagr'] * 100:>{width},.2f}" for r in results)
+    print(line)
+    line = f"{'最大回撤区间':12s}" + "".join(
+        f"{r['dd_period'][0][2:] + '~' + r['dd_period'][1][2:]:>{width + 2}s}" for r in results
+    )
+    print(line)
     line = f"{'最低资金':14s}" + "".join(f"{r['min_balance']:>{width},.0f}" for r in results)
     print(line)
     line = f"{'止损/清仓次数':12s}" + "".join(

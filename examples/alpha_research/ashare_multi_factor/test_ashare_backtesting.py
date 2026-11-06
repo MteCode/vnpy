@@ -6,6 +6,7 @@ A 股回测撮合测试：停牌、开盘涨跌停、创业板 20%、除权参�
 """
 
 import sys
+from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
@@ -24,12 +25,14 @@ DAY = datetime(2026, 3, 3)
 class StubStrategy:
     def __init__(self) -> None:
         self.orders, self.trades = [], []
+        self.pos_data: defaultdict[str, float] = defaultdict(float)
 
     def update_order(self, order) -> None:
         self.orders.append((order.vt_orderid, order.status))
 
     def update_trade(self, trade) -> None:
         self.trades.append(trade)
+        self.pos_data[trade.vt_symbol] += trade.volume if trade.direction == Direction.LONG else -trade.volume
 
 
 def bar(symbol: str, exchange: Exchange, open_: float, close: float, raw_close: float) -> BarData:
@@ -40,7 +43,7 @@ def bar(symbol: str, exchange: Exchange, open_: float, close: float, raw_close: 
 def make_engine(bars: dict, pre_closes: dict, slippage: float = 0.001) -> AShareBacktestingEngine:
     e = object.__new__(AShareBacktestingEngine)
     e.slippage, e.commission_rate, e.min_commission, e.transfer_rate = slippage, 0.00025, 5.0, 0.00001
-    e.st_ranges, e.rejects = {}, {"停牌": 0, "开盘涨停买不到": 0, "开盘跌停卖不掉": 0}
+    e.st_ranges, e.rejects = {}, {"停牌": 0, "开盘涨停买不到": 0, "开盘跌停卖不掉": 0, "卖出超过持仓": 0}
     e.datetime = DAY
     e.history_data = {(DAY, s): b for s, b in bars.items()}
     e.pre_closes = dict(pre_closes)
@@ -81,6 +84,7 @@ def test_open_at_limit_up_cannot_buy() -> None:
 
 def test_open_at_limit_down_cannot_sell() -> None:
     e = make_engine({"600000.SSE": bar("600000", Exchange.SSE, 9.0, 9.2, 9.2)}, {"600000.SSE": 10.0})
+    e.strategy.pos_data["600000.SSE"] = 1000
     order(e, "600000.SSE", Direction.SHORT)
     e.cross_order()
     assert e.strategy.trades == [] and e.rejects["开盘跌停卖不掉"] == 1
@@ -149,6 +153,7 @@ def test_on_open_orders_fill_at_same_day_open() -> None:
         order(e, "600000.SSE", Direction.SHORT, volume=100, price=8.82)
 
     e.strategy.on_open = on_open
+    e.strategy.pos_data["600000.SSE"] = 100
     e.strategy.on_bars = lambda bars: seen.append(("bars", len(e.strategy.trades)))
     e.pre_closes = {}
     e.history_data[(DAY, "600000.SSE")] = bar("600000", Exchange.SSE, 9.3, 9.5, 9.5)
@@ -156,3 +161,18 @@ def test_on_open_orders_fill_at_same_day_open() -> None:
     e.new_bars(DAY)
     assert seen == [("open", 0), ("bars", 1)], "开盘回调在撮合之前，收盘回调在撮合之后"
     assert e.strategy.trades[0].price == pytest.approx(9.3 * 0.999)
+
+
+def test_sell_more_than_held_is_rejected() -> None:
+    """
+    同一只股票当天两笔卖单（前一天收盘后的调仓卖单 + 开盘止损）：第一笔成交，第二笔超出持仓拒单
+
+    不拦的话两笔都成交，多卖的部分成了永远不平的空头（2020-04-29 002042 实际发生过）
+    """
+    e = make_engine({"002042.SZSE": bar("002042", Exchange.SZSE, 10.0, 10.2, 10.2)}, {"002042.SZSE": 10.0})
+    e.strategy.pos_data["002042.SZSE"] = 600
+    order(e, "002042.SZSE", Direction.SHORT, volume=600)
+    order(e, "002042.SZSE", Direction.SHORT, volume=600)
+    e.cross_order()
+    assert len(e.strategy.trades) == 1 and e.rejects["卖出超过持仓"] == 1
+    assert e.strategy.pos_data["002042.SZSE"] == 0

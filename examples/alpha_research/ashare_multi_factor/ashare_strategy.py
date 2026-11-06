@@ -28,7 +28,7 @@ from datetime import datetime
 import numpy as np
 import polars as pl
 
-from vnpy.trader.object import BarData, TradeData
+from vnpy.trader.object import BarData, OrderData, TradeData
 from vnpy.trader.constant import Direction
 from vnpy.trader.utility import floor_to
 
@@ -242,10 +242,20 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         self.check_take_profit(bars, "open_price")
 
         for vt_symbol in self.exit_symbols - before:
-            volume: float = self.get_pos(vt_symbol)
+            # 前一天收盘后发的调仓卖单此刻还挂着、马上按开盘价成交：只卖剩下的
+            volume: float = self.get_pos(vt_symbol) - self.pending_sell_volume(vt_symbol)
             bar: BarData | None = bars.get(vt_symbol)
-            if volume > 0 and bar:
+            if volume > 1e-6 and bar:
                 self.sell(vt_symbol, bar.open_price * (1 - self.price_add), volume)
+
+    def pending_sell_volume(self, vt_symbol: str) -> float:
+        """该股票还没成交的卖单数量"""
+        total: float = 0.0
+        for vt_orderid in self.active_orderids:
+            order: OrderData | None = self.orders.get(vt_orderid)
+            if order and order.vt_symbol == vt_symbol and order.direction == Direction.SHORT:
+                total += order.volume - order.traded
+        return total
 
     def check_stop_loss(self, bars: dict[str, BarData], field: str = "close_price") -> None:
         """个股止损检查（field：用开盘价还是收盘价判断）"""

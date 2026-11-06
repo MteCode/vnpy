@@ -84,3 +84,26 @@ def test_unchanged_returns_same_frame() -> None:
     lab = bars([100.0, 101.0, 102.0])
     merged, problem, _ = splice(lab, bars([100.0, 101.0, 102.0]), D0 + timedelta(days=1))
     assert problem == "" and merged is lab
+
+
+def test_index_bars_units() -> None:
+    """tushare 指数：成交量是手、成交额是千元；实验室是股、元"""
+    from update_lab_tushare import index_bars
+    raw = pl.DataFrame({"trade_date": ["20261015"], "open": [4145.9], "high": [4180.0], "low": [4140.0],
+                        "close": [4166.0], "vol": [2.13e8], "amount": [4.84e8]})
+    out = index_bars(raw)
+    assert out["datetime"][0] == datetime(2026, 10, 15)
+    assert out["volume"][0] == 2.13e10 and out["turnover"][0] == 4.84e11
+    assert out["open_interest"][0] == 4166.0
+
+
+def test_seam_starts_after_last_bar_when_file_is_behind() -> None:
+    """文件停在接缝之前很多天（指数 10-23，接缝 10-30）：从最后一天的次日接，10-26~10-29 不能丢"""
+    from update_lab_tushare import seam
+    lab = bars([100.0, 101.0, 102.0])                        # 10-12 ~ 10-14
+    since = D0 + timedelta(days=10)
+    cut = seam(lab, since)
+    assert cut == D0 + timedelta(days=3)
+    merged, problem, _ = splice(lab, bars([100.0, 101.0, 102.0, 103.0, 104.0, 105.0]), cut)
+    assert problem == "" and merged["close"].to_list() == [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+    assert seam(bars([100.0] * 20), since) == since

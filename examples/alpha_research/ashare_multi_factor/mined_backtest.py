@@ -40,7 +40,7 @@ from ashare_backtesting import AShareBacktestingEngine            # noqa: E402
 
 PERIODS: dict[str, tuple[str, str]] = {
     "valid": ("2021-01-01", "2022-12-31"),
-    "test": ("2023-01-01", "2026-10-14"),
+    "test": ("2023-01-01", "2026-11-05"),
 }
 
 

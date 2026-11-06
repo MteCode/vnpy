@@ -36,7 +36,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).parent))
 
 import factor_library as fl                                           # noqa: E402
-from factor_mining import cs_rank, daily_rank_ic, ic_stats, lead       # noqa: E402
+from factor_mining import QLIB_DATA, cache_dir, cs_rank, daily_rank_ic, ic_stats, lead   # noqa: E402
 
 PRED_FROM: str = "2021-01-01"
 
@@ -47,7 +47,7 @@ def log(msg: str) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="因子库 + LightGBM 组合")
-    parser.add_argument("--qlib-data", default="D:/WorkSpace/alpha_lab/qlib_cn_v2")
+    parser.add_argument("--qlib-data", default=QLIB_DATA)
     parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--tushare", default=r"D:\WorkSpace\alpha_lab\tushare")
     parser.add_argument("--top", type=int, default=60, help="按验证期 |ICIR| 取前几个因子")
@@ -73,7 +73,7 @@ def main() -> None:
     args: argparse.Namespace = parse_args()
     import lightgbm as lgb
 
-    out_dir: Path = Path(args.lab) / "factor_lib"
+    out_dir: Path = cache_dir(args.lab, "factor_lib", args.qlib_data)
     names: list[str] = choose_features(out_dir, args.top)
     log(f"特征 {len(names)} 个（通过验证、按验证期 |ICIR| 取前 {args.top}）")
 

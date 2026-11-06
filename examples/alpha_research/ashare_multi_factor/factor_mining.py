@@ -1,7 +1,7 @@
 """
 遗传规划挖掘单因子
 
-从 Qlib 格式的数据（qlib_cn_v2，等比后复权；股票池 ashare_nost 已按时点剔除 ST，
+从 Qlib 格式的数据（qlib_cn_v3，等比后复权，含退市股；股票池 ashare_nost 已按时点剔除 ST，
 并剔除科创板、北交所）载入日线面板，用遗传规划（符号回归）自动生成因子公式，
 按 RankIC 进化，产出可读的公式。
 
@@ -54,8 +54,19 @@ TS2: tuple[str, ...] = ("ts_corr",)
 SPLITS: dict[str, tuple[str, str]] = {
     "train": ("2016-01-01", "2020-12-31"),
     "valid": ("2021-01-01", "2022-12-31"),
-    "test": ("2023-01-01", "2026-10-14"),
+    "test": ("2023-01-01", "2026-11-05"),
 }
+
+# 2026-11-06 由实验室重新导出：含退市股（10-22 补进实验室），日线到 2026-11-05（tushare 续接、
+# 修正了 miniQMT 时期没复权的除权日）。qlib_cn_v2（10-15 导出）没有退市股，用它算的 IC 有幸存者偏差。
+QLIB_DATA: str = "D:/WorkSpace/alpha_lab/qlib_cn_v3"
+
+
+def cache_dir(lab: str, sub: str, qlib_data: str) -> Path:
+    """缓存与报告按数据版本分目录，换数据后不会读到旧面板"""
+    out: Path = Path(lab) / sub / Path(qlib_data).name
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -352,7 +363,7 @@ def load_panel(qlib_data: str, cache: Path) -> tuple[dict[str, np.ndarray], list
     qlib.init(provider_uri=qlib_data, region=REG_CN, kernels=4)
 
     fields: list[str] = ["$open", "$high", "$low", "$close", "$vwap", "$volume"]
-    df = D.features(D.instruments("ashare_nost"), fields, start_time="2015-10-01", end_time="2026-10-14")
+    df = D.features(D.instruments("ashare_nost"), fields, start_time="2015-10-01", end_time=SPLITS["test"][1])
     df.columns = [f[1:] for f in fields]
 
     data: dict[str, np.ndarray] = {}
@@ -497,7 +508,7 @@ def run_gp(
 # ----------------------------------------------------------------------
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="遗传规划挖掘单因子")
-    parser.add_argument("--qlib-data", default="D:/WorkSpace/alpha_lab/qlib_cn_v2")
+    parser.add_argument("--qlib-data", default=QLIB_DATA)
     parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--population", type=int, default=400)
     parser.add_argument("--generations", type=int, default=25)
@@ -555,7 +566,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     log("载入 Qlib 日线面板")
-    data, dates, symbols = load_panel(args.qlib_data, out_dir / "panel.npz")
+    data, dates, symbols = load_panel(args.qlib_data, cache_dir(args.lab, "mining", args.qlib_data) / "panel.npz")
     data, label = prepare(data)
     log(f"面板 {len(dates)} 天 × {len(symbols)} 只（ashare_nost，ST期间为空）")
 

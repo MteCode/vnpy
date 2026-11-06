@@ -44,7 +44,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).parent))
 
 from factor_mining import (                                           # noqa: E402
-    SPLITS, cs_rank, daily_rank_ic, ic_stats, lead, neutralize, shift, ts_corr,
+    QLIB_DATA, SPLITS, cache_dir, cs_rank, daily_rank_ic, ic_stats, lead, neutralize, shift, ts_corr,
 )
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
@@ -685,7 +685,7 @@ def top_excess(f: np.ndarray, label: np.ndarray, rows: np.ndarray, mask: np.ndar
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="因子库：量价因子三段 IC")
-    parser.add_argument("--qlib-data", default="D:/WorkSpace/alpha_lab/qlib_cn_v2")
+    parser.add_argument("--qlib-data", default=QLIB_DATA)
     parser.add_argument("--lab", default=r"D:\WorkSpace\alpha_lab\ashare10y_v2")
     parser.add_argument("--tushare", default=r"D:\WorkSpace\alpha_lab\tushare")
     parser.add_argument("--only", nargs="*", default=[])
@@ -702,8 +702,7 @@ def log(msg: str) -> None:
 
 def main() -> None:
     args: argparse.Namespace = parse_args()
-    out_dir: Path = Path(args.lab) / "factor_lib"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir: Path = cache_dir(args.lab, "factor_lib", args.qlib_data)
 
     log("载入面板")
     data, dates, symbols = load_panel(args.qlib_data, out_dir / "panel.npz")

@@ -7,7 +7,9 @@
    （stock_basic、trade_cal 每次都会先整表拉；当天的数据 20 点后才拉）
 2. clean_daily.py --start <年份>：合成 clean/daily/<年>.parquet，后复权价 = 不复权价 × 复权因子
 3. 实验室最后 RESPLICE_DAYS 个交易日起（--resplice-from 可指定）的K线换成 tushare 的，再追加新的
-4. 新股写合约配置，重建全市场股票池（按月，含新的月份）
+4. 指数（沪深300）用 tushare index_daily 按同样的方法拼接：回测的基准、export_qlib_data.py 的交易日历
+   都取它，不续的话 Qlib 数据会停在指数的最后一天（2026-11-06 发现 qlib_cn_v3 因此停在 10-23）
+5. 新股写合约配置，重建全市场股票池（按月，含新的月份）
 
 为什么要重写最后几天，而不是只追加
 ----------------------------------
@@ -66,6 +68,8 @@ MAX_RATIO_SPREAD: float = 0.003
 MAX_RAW_CLOSE_DIFF: float = 0.005
 VOLUME_RATIO_RANGE: tuple[float, float] = (0.98, 1.02)
 BAR_COLUMNS: list[str] = ["datetime", "open", "high", "low", "close", "volume", "turnover", "open_interest"]
+# 实验室里的指数 → tushare 代码
+INDEXES: dict[str, str] = {"000300.SSE": "000300.SH"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -186,6 +190,33 @@ def splice(old: pl.DataFrame, new: pl.DataFrame, since: datetime) -> tuple[pl.Da
     return pl.concat([keep, tail]), "", int((diff > MAX_RATIO_SPREAD).sum())
 
 
+def index_bars(raw: pl.DataFrame) -> pl.DataFrame:
+    """tushare index_daily 转实验室格式：vol 手 → 股，amount 千元 → 元，open_interest 存收盘价（指数不复权）"""
+    return raw.select(
+        pl.col("trade_date").str.strptime(pl.Datetime("us"), "%Y%m%d").alias("datetime"),
+        *[pl.col(c).cast(pl.Float64) for c in ("open", "high", "low", "close")],
+        (pl.col("vol").cast(pl.Float64) * 100).alias("volume"),
+        (pl.col("amount").cast(pl.Float64) * 1000).alias("turnover"),
+        pl.col("close").cast(pl.Float64).alias("open_interest"),
+    ).sort("datetime")
+
+
+def fetch_index(ts_code: str, start: datetime, end: datetime) -> pl.DataFrame:
+    """tushare 指数日线（token 用 tushare 自己保存的）"""
+    import tushare as ts
+    df = ts.pro_api().index_daily(ts_code=ts_code, start_date=f"{start:%Y%m%d}", end_date=f"{end:%Y%m%d}")
+    if df is None or df.empty:
+        return pl.DataFrame(schema={c: (pl.Datetime("us") if c == "datetime" else pl.Float64) for c in BAR_COLUMNS})
+    return index_bars(pl.from_pandas(df))
+
+
+def seam(old: pl.DataFrame, since: datetime) -> datetime:
+    """接缝日：文件最后一天早于 since 的（例如很久没续的指数），从它最后一天的次日起接，中间不能空"""
+    if old.is_empty():
+        return since
+    return min(since, old["datetime"].max() + timedelta(days=1))
+
+
 def write_atomic(df: pl.DataFrame, path: Path) -> None:
     tmp: Path = path.with_suffix(".tmp")
     df.write_parquet(tmp)
@@ -235,14 +266,14 @@ def main() -> int:
         path: Path = lab.daily_path / f"{sym}.parquet"
         if sym in lasts:
             old: pl.DataFrame = pl.read_parquet(path)
-            merged, problem, n_corrected = splice(old, part, since)
+            merged, problem, n_corrected = splice(old, part, seam(old, since))
             if merged is None:
                 problems[sym] = problem
                 continue
             if merged is old:
                 continue
             pending[sym] = merged
-            replaced.append(old.filter(pl.col("datetime") >= since).with_columns(pl.lit(sym).alias("vt_symbol")))
+            replaced.append(old.filter(pl.col("datetime") >= seam(old, since)).with_columns(pl.lit(sym).alias("vt_symbol")))
             new_rows += merged.height - old.height
             if n_corrected:
                 corrected[sym] = n_corrected
@@ -252,6 +283,20 @@ def main() -> int:
             new_rows += part.height
         else:
             unknown.append(sym)
+
+    for vt, ts_code in INDEXES.items():
+        path = lab.daily_path / f"{vt}.parquet"
+        if not path.exists():
+            continue
+        old = pl.read_parquet(path)
+        cut: datetime = seam(old, since)
+        merged, problem, _ = splice(old, fetch_index(ts_code, cut - timedelta(days=30), data_end), cut)
+        if merged is None:
+            problems[vt] = problem
+        elif merged is not old:
+            pending[vt] = merged
+            replaced.append(old.filter(pl.col("datetime") >= cut).with_columns(pl.lit(vt).alias("vt_symbol")))
+            logger.info(f"指数 {vt} 续到 {merged['datetime'].max():%Y-%m-%d}")
 
     logger.info(f"改写 {len(pending) - len(created)} 只、新股 {len(created)} 只，净增 {new_rows:,} 根K线；"
                 f"修正了实验室错误K线的 {len(corrected)} 只（共 {sum(corrected.values())} 根，与 tushare 差超过 "

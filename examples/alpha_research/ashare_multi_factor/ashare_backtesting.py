@@ -29,11 +29,11 @@ from decimal import ROUND_HALF_UP, Decimal
 
 import polars as pl
 
-from vnpy.trader.constant import Direction, Status
+from vnpy.trader.constant import Direction, Offset, Status
 from vnpy.trader.object import BarData, OrderData, TradeData
 
 from vnpy.alpha import AlphaLab
-from vnpy.alpha.strategy import BacktestingEngine
+from vnpy.alpha.strategy import AlphaStrategy, BacktestingEngine
 
 from download_common import CHINEXT_20PCT_FROM, MAIN_ST_10PCT_FROM, Board, get_board
 
@@ -220,6 +220,27 @@ class AShareBacktestingEngine(BacktestingEngine):
 
             self.strategy.update_trade(trade)
             self.trades[trade.vt_tradeid] = trade
+
+    def send_order(
+        self,
+        strategy: AlphaStrategy,
+        vt_symbol: str,
+        direction: Direction,
+        offset: Offset,
+        price: float,
+        volume: float,
+    ) -> list[str]:
+        """
+        委托一发出就回报给策略（与实盘一致：柜台受理后马上推送委托状态）
+
+        父类要到撮合时才回报。策略开盘止损时要扣掉前一天收盘后发出、还挂着的卖单
+        （pending_sell_volume 查 strategy.orders），不回报就查不到，整笔持仓会再卖一遍，
+        只靠撮合时"卖出超过持仓"拒单兜住（2026-11-06 发现）
+        """
+        vt_orderids: list[str] = super().send_order(strategy, vt_symbol, direction, offset, price, volume)
+        for vt_orderid in vt_orderids:
+            strategy.update_order(self.limit_orders[vt_orderid])
+        return vt_orderids
 
     def cancel(self, order: OrderData) -> None:
         """实盘委托不跨日：当天没成交就撤掉，第二天由策略重新决定"""

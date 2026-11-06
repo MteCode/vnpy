@@ -173,3 +173,32 @@ def test_open_stop_loss_skips_volume_already_being_sold() -> None:
     pending.volume = 400.0
     obj.on_open({"600519.SSE": make_bar(REAL_PRICE)})
     assert sent == [("600519.SSE", 200.0)]
+
+
+def test_open_stop_loss_sees_order_sent_through_engine() -> None:
+    """
+    同上，但卖单真的经回测引擎发出：引擎要在发单时就回报给策略，开盘止损才查得到
+
+    2026-11-06 发现：上面那个测试直接往 strategy.orders 里塞委托，掩盖了引擎要到撮合时才回报的问题，
+    修了以后重复卖单照样发出，只是被撮合时的"卖出超过持仓"拒掉
+    """
+    from collections import defaultdict
+
+    from ashare_backtesting import AShareBacktestingEngine
+
+    engine = object.__new__(AShareBacktestingEngine)
+    engine.limit_order_count, engine.limit_orders, engine.active_limit_orders = 0, {}, {}
+    engine.priceticks, engine.gateway_name, engine.datetime = {"600519.SSE": 0.0001}, "BT", datetime(2016, 1, 4)
+
+    obj = make_strategy()
+    obj.strategy_engine = engine
+    obj.orders, obj.active_orderids = {}, set()
+    obj.exit_at_open, obj.price_add = 1, 0.02
+    obj.exit_symbols = set()
+    obj.pos_data = defaultdict(float, {"600519.SSE": 600.0})
+    obj.check_stop_loss = lambda bars, field: obj.exit_symbols.add("600519.SSE")
+    obj.check_take_profit = lambda bars, field: None
+
+    obj.sell("600519.SSE", REAL_PRICE * ADJ_FACTOR, 600.0)      # 前一天收盘后的调仓卖单
+    obj.on_open({"600519.SSE": make_bar(REAL_PRICE)})
+    assert len(engine.active_limit_orders) == 1, "整笔都在卖了，开盘不再发卖单"

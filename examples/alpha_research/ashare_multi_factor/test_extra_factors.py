@@ -64,6 +64,21 @@ def test_extra_factor_evaluates(name: str) -> None:
     assert np.isfinite(late["data"].to_numpy()).all()
 
 
+@pytest.mark.parametrize("name", list(EXTRA_FACTORS))
+def test_extra_factor_has_no_lookahead(name: str) -> None:
+    """截断测试：只给数据到 T 算出来的因子，与给全部数据算的在 ≤T 上逐只一致"""
+    df = bars(symbols=tuple(f"{600000 + k}.SSE" for k in range(30)))
+    cut = datetime(2024, 1, 1) + timedelta(days=280)
+    full = calculate_by_expression(df, EXTRA_FACTORS[name]).filter(pl.col("datetime") <= cut)
+    part = calculate_by_expression(df.filter(pl.col("datetime") <= cut), EXTRA_FACTORS[name])
+    j = full.join(part, on=["datetime", "vt_symbol"], suffix="_part").sort(["vt_symbol", "datetime"])
+    assert j.height == part.height == full.height
+    a, b = j["data"].to_numpy(), j["data_part"].to_numpy()
+    assert (np.isnan(a) == np.isnan(b)).all()
+    ok = ~np.isnan(a)
+    assert ok.sum() > 0 and np.allclose(a[ok], b[ok], rtol=1e-10, atol=1e-12)
+
+
 def test_rsrs_slope_is_regression_beta() -> None:
     """RSRS 的斜率部分 = 最低价对最高价做一元回归的 beta"""
     df = bars(60, ("600000.SSE",))

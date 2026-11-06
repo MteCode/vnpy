@@ -163,6 +163,14 @@ def test_on_open_orders_fill_at_same_day_open() -> None:
     assert e.strategy.trades[0].price == pytest.approx(9.3 * 0.999)
 
 
+def test_send_order_reports_to_strategy_at_once() -> None:
+    """委托发出当刻就回报给策略（实盘柜台受理即推送），不能等到撮合"""
+    e = make_engine({}, {})
+    e.limit_order_count, e.limit_orders, e.priceticks = 0, {}, {"600000.SSE": 0.01}
+    ids = e.send_order(e.strategy, "600000.SSE", Direction.SHORT, Offset.CLOSE, 10.0, 600)
+    assert e.strategy.orders == [(ids[0], Status.SUBMITTING)]
+
+
 def test_sell_more_than_held_is_rejected() -> None:
     """
     同一只股票当天两笔卖单（前一天收盘后的调仓卖单 + 开盘止损）：第一笔成交，第二笔超出持仓拒单

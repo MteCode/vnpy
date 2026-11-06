@@ -21,6 +21,7 @@ A股多因子数据集
 import polars as pl
 
 from vnpy.alpha import AlphaDataset
+from vnpy.alpha.dataset.utility import DataProxy, register_functions
 
 
 # 单日收益率表达式（多处复用）
@@ -28,6 +29,48 @@ RET1: str = "(close / ts_delay(close, 1) - 1)"
 
 # 市场等权收益率表达式（用横截面均值近似市场组合）
 MKT_RET: str = f"cs_mean({RET1})"
+
+
+def ts_pct_rank(feature: DataProxy, window: int) -> DataProxy:
+    """
+    当前值在窗口内的百分位排名（并列取平均名次 ÷ 窗口长度）
+
+    与 vnpy 的 ts_rank（逐窗口调 scipy percentileofscore）结果相同，快两个数量级
+    """
+    return DataProxy(feature.df.select(
+        "datetime", "vt_symbol",
+        (pl.col("data").rolling_rank(window, method="average").over("vt_symbol") / window).alias("data"),
+    ))
+
+
+register_functions([ts_pct_rank])
+
+# 真实价格 = 实验室价格 × 换算系数（load_bar_df 的价格是后复权再除以首日收盘，open_interest 是当天不复权收盘价）。
+# 截面比较价格水平的因子（Alpha101 里的 rank(open) 等）要用真实价格
+REAL: str = "(open_interest / close)"
+
+# 候选因子：不在现行 43 个里，run_walkforward.py --extra-factors 名字 加进模型做对比。
+# 2026-11-06 由 factor_increment.py 选出：相对现行信号的增量 IC 在 2019-2020、2021-2022 都同号且显著，
+# 只用日线（QMT 里能原样算）。原始定义见 factor_library.py / mining/mined_factors.json
+EXTRA_FACTORS: dict[str, str] = {
+    "a101_3": f"-1 * ts_corr(cs_rank(open * {REAL}), cs_rank(volume), 10)",
+    "a101_6": "-1 * ts_corr(open, volume, 10)",
+    "a101_7": (
+        "(ts_mean(volume, 20) < volume) * (-1 * ts_pct_rank(abs(ts_delta(close, 7)), 60) * sign(ts_delta(close, 7)))"
+        " - (ts_mean(volume, 20) >= volume)"
+    ),
+    "a101_12": f"-1 * sign(ts_delta(volume, 1)) * ts_delta(close, 1) * {REAL}",
+    "a101_14": f"-1 * cs_rank(ts_delta({RET1}, 3)) * ts_corr(open, volume, 10)",
+    # RSRS：18 日最低价对最高价回归的斜率，相对自身 200 日均值的标准分
+    "rsrs": (
+        "(ts_corr(low, high, 18) * ts_std(low, 18) / ts_std(high, 18)"
+        " - ts_mean(ts_corr(low, high, 18) * ts_std(low, 18) / ts_std(high, 18), 200))"
+        " / ts_std(ts_corr(low, high, 18) * ts_std(low, 18) / ts_std(high, 18), 200)"
+    ),
+    "mined_01": "ts_std(high / low, 60) * ts_corr(ts_mean(close, 20) - high, volume, 10)",
+    "mined_05": "ts_std(high / low, 10) * ts_corr(ts_mean(high, 20) - high, volume, 5)",
+    "mined_06": "ts_std(high / low, 60) * ts_corr(ts_mean(high, 20) - high, volume, 20)",
+}
 
 
 class AShareMultiFactor(AlphaDataset):
@@ -39,7 +82,8 @@ class AShareMultiFactor(AlphaDataset):
         train_period: tuple[str, str],
         valid_period: tuple[str, str],
         test_period: tuple[str, str],
-        label_horizon: int = 5
+        label_horizon: int = 5,
+        extra_factors: list[str] | None = None,
     ) -> None:
         """
         Parameters
@@ -54,6 +98,8 @@ class AShareMultiFactor(AlphaDataset):
             测试集起止日期
         label_horizon : int
             标签的持有期（交易日），默认5日
+        extra_factors : list[str] | None
+            额外加入的候选因子（EXTRA_FACTORS 的键），默认不加
         """
         super().__init__(
             df=df,
@@ -71,6 +117,9 @@ class AShareMultiFactor(AlphaDataset):
         self._add_trend_features()
         self._add_intraday_features()
         self._add_risk_features()
+
+        for name in extra_factors or []:
+            self.add_feature(name, EXTRA_FACTORS[name])
 
         # 标签：T+1收盘买入、T+1+horizon收盘卖出的收益率
         # 回测引擎在T日收盘发单、T+1日开盘成交，因此标签从T+1开始计算，避免前视偏差

@@ -37,7 +37,7 @@ from vnpy.alpha.dataset import process_cs_norm, process_drop_na, process_replace
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from ashare_dataset import AShareMultiFactor, FACTOR_DIRECTIONS        # noqa: E402
+from ashare_dataset import EXTRA_FACTORS, FACTOR_DIRECTIONS, AShareMultiFactor   # noqa: E402
 from download_common import Board, filter_boards, parse_boards         # noqa: E402
 from factor_signal import (                                           # noqa: E402
     calculate_ic_on_df,
@@ -70,6 +70,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-abs-ic", type=float, default=0.005, help="因子入选的IC绝对值门槛")
     parser.add_argument("--exclude-boards", default="star,bse")
     parser.add_argument("--signal-name", default="walkforward")
+    parser.add_argument("--extra-factors", nargs="*", default=[], choices=list(EXTRA_FACTORS),
+                        help="在现行 43 个因子之外加入的候选因子（研究用；实盘信号不要加）")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument(
         "--vwap", choices=["raw", "adjusted"], default="raw",
@@ -98,6 +100,7 @@ def build_dataset(lab: AlphaLab, args: argparse.Namespace, universe: list[str]) 
         train_period=(args.start, args.start),
         valid_period=(args.start, args.start),
         test_period=(args.start, args.end),
+        extra_factors=args.extra_factors,
     )
 
     dataset.add_processor("infer", process_replace_inf)
@@ -150,7 +153,7 @@ def run_folds(dataset: AShareMultiFactor, args: argparse.Namespace) -> tuple[pl.
     tuple[pl.DataFrame, pl.DataFrame]
         (拼接后的信号, 各年因子权重明细)
     """
-    names: list[str] = list(FACTOR_DIRECTIONS)
+    names: list[str] = list(FACTOR_DIRECTIONS) + list(getattr(args, "extra_factors", []))
 
     last_year: int = int(args.end[:4])
 

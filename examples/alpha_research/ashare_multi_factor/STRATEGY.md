@@ -180,9 +180,11 @@ S(s, t) = Σ_i IC(i) · r(i, s, t) / Σ_i |IC(i)|
 
 ## 四、每日流程
 
-### 收盘后 17:00（Windows 定时任务 `AShareDailySignal`，`run_daily_signal.bat`）
+### 收盘后 20:30 以后（`run_daily_signal.bat`；Windows 定时任务 `AShareDailySignal` 2026-10-28 起停用）
 
-1. **行情更新**：通过 miniQMT 下载最近约一个月的日线（后复权、等比），约 11 分钟
+> 2026-11-06 起行情来源由 miniQMT 改为 tushare，本地信号用于研究和核对 QMT 内置版，实盘不读它。
+
+1. **行情更新**：`update_lab_tushare.py` 从 tushare 下载日线与复权因子，重写实验室最后 5 个交易日并续到最新（接缝按重叠日缩放到 QMT 后复权口径），约 2 分钟
 2. **ST 名单刷新**：tushare 更名记录，按时点生成 ST 区间（缺数据直接报错）
 3. **概念快照**：QMT 概念板块成分（失败不影响信号）
 4. **信号重算**：计算 43 个因子 → 剔除 ST → 按年滚动打分，约 75~90 分钟。多进程失败时自动改用单进程重试

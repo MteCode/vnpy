@@ -24,8 +24,8 @@ from run_daily_signal import (                            # noqa: E402
     MIN_SYMBOLS_LAST_DAY,
     describe_signal,
     find_calendar_gaps,
+    load_calendar,
     promote,
-    resolve_download_start,
     resolve_target_date,
     validate,
 )
@@ -228,8 +228,23 @@ def at(stamp: str) -> datetime:
 
 
 def test_target_is_today_after_close() -> None:
-    """收盘后跑，目标就是今天"""
-    assert resolve_target_date(CALENDAR, at("2026-10-14 17:00")) == "2026-10-14"
+    """tushare 当天数据齐了以后（20:30 起）跑，目标就是今天；17:00 还没齐，取上一个交易日"""
+    assert resolve_target_date(CALENDAR, at("2026-10-14 21:00")) == "2026-10-14"
+    assert resolve_target_date(CALENDAR, at("2026-10-14 17:00")) == "2026-10-13"
+
+
+def test_load_calendar_from_tushare(tmp_path: Path) -> None:
+    """交易日历取 tushare 上交所的开市日，截至今天"""
+    folder = tmp_path / "trade_cal"
+    folder.mkdir()
+    pl.DataFrame({
+        "exchange": ["SSE", "SSE", "SSE", "SZSE", "SSE"],
+        "cal_date": ["20261009", "20261010", "20261012", "20261013", "20261015"],
+        "is_open": ["1", "0", "1", "1", "1"],
+    }).write_parquet(folder / "trade_cal.parquet")
+
+    assert load_calendar(tushare_dir=tmp_path, now=at("2026-10-14 21:00")) == ["2026-10-09", "2026-10-12"]
+    assert load_calendar(tushare_dir=tmp_path / "nope", now=at("2026-10-14 21:00")) == []
 
 
 def test_target_is_previous_day_before_close() -> None:
@@ -247,7 +262,7 @@ def test_target_is_previous_day_before_close() -> None:
 def test_target_on_weekend_is_last_trading_day() -> None:
     """周末跑，目标是上周五，而不是「非交易日、跳过」"""
     weekend = CALENDAR[:2]                     # 10/08、10/09，之后是周末
-    assert resolve_target_date(weekend, at("2026-10-10 17:00")) == "2026-10-09"
+    assert resolve_target_date(weekend, at("2026-10-10 21:00")) == "2026-10-09"
     assert resolve_target_date(weekend, at("2026-10-11 09:00")) == "2026-10-09"
 
 
@@ -258,7 +273,7 @@ def test_force_treats_today_as_closed() -> None:
 
 def test_target_empty_without_calendar() -> None:
     """查不到日历就定不出目标日，调用方按失败处理"""
-    assert resolve_target_date([], at("2026-10-14 17:00")) == ""
+    assert resolve_target_date([], at("2026-10-14 21:00")) == ""
 
 
 # ----------------------------------------------------------------------
@@ -334,35 +349,3 @@ def test_validate_allows_mild_coverage_change(tmp_path: Path) -> None:
 
     assert validate(staging, live, TODAY, [])["symbols_last_day"] == 4550
 
-
-# ----------------------------------------------------------------------
-# 下载起始日
-# ----------------------------------------------------------------------
-def test_download_start_widens_when_signal_is_far_behind(tmp_path: Path) -> None:
-    """
-    信号落后很多时窗口自动张开
-
-    固定取「今天往前30个自然日」的话，任务停了超过30天再跑，更早漏掉的
-    交易日就永远不在请求范围内，实验室里留下一个永久的洞。
-    """
-    live = write_signal(tmp_path / "live.parquet", ["2026-08-20"], 10)
-
-    start = resolve_download_start(live, 30, at("2026-10-14 17:00"))
-
-    assert start == "2026-08-15", f"应锚在信号日期前5天，实际{start}"
-
-
-def test_download_start_keeps_minimum_window(tmp_path: Path) -> None:
-    """信号是最新的时候也要保留最小回看窗口"""
-    live = write_signal(tmp_path / "live.parquet", ["2026-10-13"], 10)
-
-    start = resolve_download_start(live, 30, at("2026-10-14 17:00"))
-
-    assert start == "2026-09-14", f"不该窄于30个自然日，实际{start}"
-
-
-def test_download_start_without_existing_signal(tmp_path: Path) -> None:
-    """首次运行没有锚点，退回固定窗口"""
-    start = resolve_download_start(tmp_path / "nope.parquet", 30, at("2026-10-14 17:00"))
-
-    assert start == "2026-09-14"

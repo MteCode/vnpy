@@ -18,29 +18,17 @@
 一份权重文件；每天的信号都由同一条代码路径产生，不会出现"增量路径和全量
 路径结果不一致"这种只在月底才暴露的问题。
 
-为什么增量下载行情是安全的
---------------------------
-AlphaLab.save_bar_data 是合并写入（读旧的 concat 新的再按 datetime 去重），
-历史不会被截断。而后复权的基准是绝对的（以上市日为准，不随请求区间变化）
-——实测 600519/601398/000001/002572/603359 在长短窗口的重叠日上相对偏差
-为 0，所以新追加的K线和历史在同一个价格基准上，拼接处不会产生假跳空。
+行情来源：tushare（2026-11-06 起）
+---------------------------------
+miniQMT 2026-10-26 起不能用了，行情改由 update_lab_tushare.py 从 tushare 续接：
+下载窗口锚在实验室最后一根K线上（任务停了几周再跑也不会留洞），每次重写最后
+5 个交易日（当晚复权因子晚到也能自愈），接缝按重叠日缩放到实验室的 QMT 后复权口径。
+细节见该脚本的说明。miniQMT 时期的增量写入在除权日留下了没复权的K线（"旧值恒胜"，
+重新下载盖不掉），2026-11-06 已用 tushare 重写 09-21 以后的部分。
 
-一条必须知道的写入语义：旧值恒胜
---------------------------------
-save_bar_data 去重用的是 unique(subset=["datetime"])，polars 的默认
-keep="any" 实测等同 keep="first"，而 concat 把旧数据放在前面。
-也就是说**已经存在的K线永远不会被重新下载的数据覆盖**。两个后果：
-
-1. 盘中跑这个脚本会把当天的半截K线永久写进实验室，之后再怎么重新下载
-   都救不回来，只能手工删掉那只股票的 parquet 重下。所以目标日只取
-   已收盘的交易日，除非显式 --force。
-2. 回看窗口只能补齐缺失的交易日（任务漏跑、机器没开），交易所事后修正
-   已有数据的情况落不进来。真要修正就得删文件重下。
-
-缺失的交易日则必须真的补上，所以下载区间不是固定的N个自然日，而是锚在
-现有信号的最新日期上自动张开（见 resolve_download_start），并且校验会
-查最近120个交易日有没有洞（见 find_calendar_gaps）——总量型的指标看不见
-中间的缺口：任务停了五周再跑，交易日总数反而上升。
+tushare 当天的日线、复权因子傍晚才齐，下载脚本 20 点前不拉当天，所以已收盘的
+判定是 20:30（EARLIEST_HOUR/MINUTE），计划任务要排在这之后。校验会查最近 120 个
+交易日有没有洞（见 find_calendar_gaps）——总量型的指标看不见中间的缺口。
 
 剔除 ST 是硬性条件
 ------------------
@@ -101,9 +89,6 @@ DEFAULT_SIGNAL: str = "walkforward"
 # 行数应该接近这个量级。明显偏少说明行情数据缺口很大，不能顶上去。
 MIN_SYMBOLS_LAST_DAY: int = 3000
 
-# 下载窗口在锚点之外多留的自然日数，覆盖边界日
-BOUNDARY_BUFFER_DAYS: int = 5
-
 # 最新交易日的股票数相对上一期不能跌破这个比例。绝对下限只能挡住塌缩到
 # 零头的情况：实际约4600只，3000的下限等于容忍35%的股票凭空消失。
 MIN_COVERAGE_RATIO: float = 0.90
@@ -115,11 +100,12 @@ GAP_CHECK_DAYS: int = 120
 # 交易日历的查询跨度（自然日）。要够长以支撑上面的缺口检查。
 CALENDAR_SPAN_DAYS: int = 300
 
-# 收盘后多久才允许更新行情。A股15:00收盘，但QMT的日K要等客户端把当日
-# 数据落地，所以留一段余量。计划任务定在17:00，这个闸门只用来挡住
-# 人手在盘中误跑——一旦写入半截K线就是永久的（见模块文档）。
-EARLIEST_HOUR: int = 15
+# 几点以后才把今天当成"已收盘、数据已齐"。tushare 当天的日线、复权因子傍晚才齐，
+# download_tushare_all.py 20 点前不拉当天；早于这个时刻跑，目标日取上一个交易日
+EARLIEST_HOUR: int = 20
 EARLIEST_MINUTE: int = 30
+
+TUSHARE_DIR: Path = Path(r"D:\WorkSpace\alpha_lab\tushare")
 
 # 新信号的交易日数不能比现有的少。少了说明行情被截断或股票池出了问题。
 STATUS_FILENAME: str = ".daily_status.json"
@@ -132,11 +118,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lab", default=DEFAULT_LAB, help="研究实验室目录")
     parser.add_argument("--signal-name", default=DEFAULT_SIGNAL, help="实盘读取的信号名")
     parser.add_argument(
-        "--lookback-days", type=int, default=30,
-        help="行情增量下载回看的自然日数。要能覆盖任务漏跑的天数（节假日、"
-             "机器没开），30天留足余量，代价很小"
-    )
-    parser.add_argument(
         "--force", action="store_true",
         help="把今天当成已收盘，目标日取今天而不是上一个交易日"
     )
@@ -144,16 +125,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exclude-boards", default="star,bse", help="排除的板块")
     parser.add_argument(
         "--calendar-json", default="",
-        help="交易日历 JSON（YYYYMMDD 列表），代替 miniQMT 查询。由 qmt_builtin/qmt_signal_bridge.py "
+        help="交易日历 JSON（YYYYMMDD 列表），代替 tushare 交易日历。由 qmt_builtin/qmt_signal_bridge.py "
              "从 QMT 内置策略经共享内存送来的数据生成"
     )
     parser.add_argument(
-        "--skip-concepts", action="store_true",
-        help="跳过概念板块快照（它要连 miniQMT；miniQMT 停用后由共享内存桥接调用时跳过）"
+        "--with-concepts", action="store_true",
+        help="做概念板块快照（snapshot_concepts.py 要连 miniQMT，miniQMT 停用后默认不做）"
     )
     parser.add_argument(
         "--qmt-names-json", default="",
-        help="证券简称 JSON（{QMT代码: 简称}），转给 download_st_data.py 做 ST 交叉核对"
+        help="证券简称 JSON（{QMT代码: 简称}），转给 download_st_data.py 做 ST 交叉核对；"
+             "不给就用 tushare 股票列表里的当前简称"
     )
 
     return parser.parse_args()
@@ -193,36 +175,39 @@ def log(message: str) -> None:
     emit(f"{datetime.now():%Y-%m-%d %H:%M:%S} | {message}")
 
 
-def load_calendar(span_days: int = CALENDAR_SPAN_DAYS) -> list[str]:
+def load_calendar(span_days: int = CALENDAR_SPAN_DAYS, tushare_dir: Path = TUSHARE_DIR,
+                  now: datetime | None = None) -> list[str]:
     """
-    取最近一段交易日历，升序
+    取最近一段交易日历（截至今天），升序。来自 tushare 交易日历（上交所，is_open=1）
 
-    返回空列表表示查不出来。注意不能用"查询结果为空"来判断非交易日：
-    客户端没启动时 get_trading_dates 也可能返回空，那样 miniQMT 没开的
-    那天就会被静默记成"正常空转"。所以这里查的是一段足够长的区间——
-    A股最长假期约8天，300个自然日里必然有交易日，空就只能是查询坏了。
+    tushare 的交易日历含到明年年底，本地这份由每次下载刷新。返回空列表表示查不出来：
+    300 个自然日里必然有交易日（A 股最长假期约 8 天），空就只能是文件坏了，按失败处理。
     """
+    now = now or datetime.now()
+    path: Path = tushare_dir / "trade_cal" / "trade_cal.parquet"
     try:
-        from xtquant import xtdata                     # type: ignore
-
-        # 关掉启动横幅，否则每次运行都往日志里灌7行连接信息
-        xtdata.enable_hello = False
-
-        end: datetime = datetime.now()
-        start: datetime = end - timedelta(days=span_days)
-
-        raw = xtdata.get_trading_dates(
-            "SH", start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
-        )
-        if not raw:
-            return []
-
-        return sorted({
-            datetime.fromtimestamp(int(t) / 1000).strftime("%Y-%m-%d") for t in raw
-        })
+        cal: pl.DataFrame = pl.read_parquet(path)
     except Exception as e:                             # noqa: BLE001
-        log(f"查询交易日历失败：{e}")
+        log(f"读取交易日历失败：{e}")
         return []
+
+    start: str = (now - timedelta(days=span_days)).strftime("%Y%m%d")
+    end: str = now.strftime("%Y%m%d")
+    days: list[str] = (
+        cal.filter((pl.col("exchange") == "SSE") & (pl.col("is_open").cast(pl.Int32) == 1)
+                   & (pl.col("cal_date") >= start) & (pl.col("cal_date") <= end))["cal_date"].to_list()
+    )
+    return sorted({f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in days})
+
+
+def write_tushare_names(lab: Path, tushare_dir: Path = TUSHARE_DIR) -> Path:
+    """tushare 股票列表里在市股票的当前简称 {代码: 简称}，给 ST 交叉核对用"""
+    sb: pl.DataFrame = pl.read_parquet(tushare_dir / "stock_basic" / "stock_basic.parquet").filter(
+        pl.col("list_status") == "L")
+    path: Path = lab / "log" / f"names_{datetime.now():%Y%m%d}.json"
+    path.write_text(json.dumps(dict(zip(sb["ts_code"].to_list(), sb["name"].to_list(), strict=True)),
+                               ensure_ascii=False), encoding="utf-8")
+    return path
 
 
 def load_calendar_json(path: str) -> list[str]:
@@ -373,7 +358,7 @@ def validate(staging: Path, live: Path, target: str, calendar: list[str]) -> dic
     if new["last_date"] != target:
         raise RuntimeError(
             f"新信号最新日期是 {new['last_date']}，不是目标日 {target}。"
-            f"通常是行情没更新到目标日（miniQMT 当日数据还没落地，或下载失败）"
+            f"通常是行情没更新到目标日（tushare 当日数据还没发布，或下载失败）"
         )
 
     if new["symbols_last_day"] < MIN_SYMBOLS_LAST_DAY:
@@ -387,8 +372,8 @@ def validate(staging: Path, live: Path, target: str, calendar: list[str]) -> dic
         raise RuntimeError(
             f"新信号在最近{GAP_CHECK_DAYS}个交易日里缺了{len(gaps)}天："
             f"{'、'.join(gaps[:10])}{'...' if len(gaps) > 10 else ''}。"
-            f"跨缺口的收益率、动量、波动率都是错的。加大 --lookback-days "
-            f"把缺的行情补回来再跑"
+            f"跨缺口的收益率、动量、波动率都是错的。用 update_lab_tushare.py --resplice-from "
+            f"缺口之前的日子把行情补回来再跑"
         )
     new["gaps"] = 0
 
@@ -438,32 +423,6 @@ def write_status(lab: Path, status: dict) -> None:
     path.write_text(json.dumps(status, indent=4, ensure_ascii=False), encoding="utf-8")
 
 
-def resolve_download_start(live: Path, lookback_days: int, now: datetime) -> str:
-    """
-    行情增量下载的起始日
-
-    不能固定取"今天往前N个自然日"。任务停了超过N天（机器关着、长假、
-    一直用 --skip-download）再跑的话，更早那些漏掉的交易日就永远不在
-    请求范围内，实验室里留下一个洞，而总量型的校验看不见它。
-
-    改成锚在现有信号的最新日期上：信号是从行情算出来的，信号停在哪天
-    就说明行情大致停在哪天，窗口会自动张开到需要的宽度。再往前留几天
-    余量，并且不窄于 lookback_days。
-    """
-    floor: datetime = now - timedelta(days=lookback_days)
-
-    if live.exists():
-        anchor: str = describe_signal(live)["last_date"]
-
-        if anchor:
-            start: datetime = (
-                datetime.strptime(anchor, "%Y-%m-%d") - timedelta(days=BOUNDARY_BUFFER_DAYS)
-            )
-            return min(start, floor).strftime("%Y-%m-%d")
-
-    return floor.strftime("%Y-%m-%d")
-
-
 def main() -> int:
     """主函数"""
     args: argparse.Namespace = parse_args()
@@ -477,7 +436,7 @@ def main() -> int:
     log("=" * 60)
     log(f"每日信号生产开始，实验室 {lab}")
     log(f"日志同时写入 {log_path}")
-    log("步骤：行情更新(约11分钟) -> ST名单刷新(数秒) -> 信号重算(约75分钟) -> 校验 -> 替换")
+    log("步骤：行情更新(tushare，约2分钟) -> ST名单刷新(数秒) -> 信号重算(约75分钟) -> 校验 -> 替换")
 
     staging_name: str = f"{args.signal_name}_staging"
     staging: Path = lab / "signal" / f"{staging_name}.parquet"
@@ -487,11 +446,11 @@ def main() -> int:
     calendar: list[str] = load_calendar_json(args.calendar_json) if args.calendar_json else load_calendar()
 
     if not calendar:
-        status.update(ok=False, error="查不到交易日历，miniQMT 可能没启动")
+        status.update(ok=False, error="查不到交易日历（tushare trade_cal 文件缺失或损坏）")
         write_status(lab, status)
         log(
             f"{CALENDAR_SPAN_DAYS}个自然日里查不到任何交易日，判定为失败而不是非交易日"
-            f"——A股最长假期约8天，查不出来只能是 miniQMT 没启动"
+            f"——A股最长假期约8天，查不出来只能是交易日历文件坏了"
         )
         return 1
 
@@ -514,31 +473,26 @@ def main() -> int:
         return 0
 
     try:
-        # 3. 行情增量更新
+        # 3. 行情：tushare 续接（重写最后 5 个交易日，续到目标日）
         if not args.skip_download:
-            start: str = resolve_download_start(live, args.lookback_days, now)
-            log(f"行情下载区间 {start} ~ {target}")
-
-            status["download_from"] = start
             status["download_sec"] = run_step("行情更新", [
-                sys.executable, "download_data_qmt.py",
+                sys.executable, "update_lab_tushare.py",
                 "--lab", str(lab),
-                "--universe", "all",
-                "--start", start,
                 "--end", target,
             ])
 
         # 4. 刷新 ST 区间。硬性条件：失败即整个任务失败
+        names_json: str = args.qmt_names_json or str(write_tushare_names(lab))
         status["st_sec"] = run_step("ST名单刷新", [
             sys.executable, "download_st_data.py",
             "--lab", str(lab),
-            *(["--names-json", args.qmt_names_json] if args.qmt_names_json else []),
+            "--names-json", names_json,
         ])
 
         # 概念板块成分快照，给情绪龙头研究攒时点数据（QMT 只有当天名单）。
         # 不是信号生产的必要条件，失败只记一笔，不影响后面
-        if args.skip_concepts:
-            log("跳过概念快照（--skip-concepts）")
+        if not args.with_concepts:
+            log("跳过概念快照（要连 miniQMT；需要时加 --with-concepts）")
         else:
             try:
                 status["concept_sec"] = run_step("概念快照", [

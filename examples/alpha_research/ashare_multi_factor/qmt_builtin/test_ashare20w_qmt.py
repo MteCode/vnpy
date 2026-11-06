@@ -307,6 +307,105 @@ def test_orders_not_routed_stop_buying(monkeypatch: pytest.MonkeyPatch, capsys: 
     assert "委托没有报到账户" not in capsys.readouterr().out, "报到了：照常往下走（这里资金为 0 直接返回）"
 
 
+def test_buy_count() -> None:
+    held = dict((c, 1) for c in "abcdefg")
+    assert q.buy_count(10, held, {"a", "b", "c"}, set()) == 6, "没成交的卖单按已卖出算"
+    assert q.buy_count(10, held, set(), {"x"}) == 2, "未成交的买单占位"
+    assert q.buy_count(10, held, set(), {"a"}) == 3, "部分成交的买单已在持仓里，不重复算"
+    assert q.buy_count(5, held, set(), set()) == 0
+
+
+class _Account:
+    """假账户：持仓、委托、可用资金；Ctx 给所有股票报同一个价"""
+
+    def __init__(self, held, orders=(), price=5.0):
+        import types
+
+        self.positions = [types.SimpleNamespace(m_strInstrumentID=c[:6], m_strExchangeID=c[7:], m_nVolume=1000,
+                                                m_nCanUseVolume=1000, m_dOpenPrice=10.0, m_dMarketValue=19000.0)
+                          for c in held]
+        self.orders = list(orders)
+        self.price = price
+        self.sent = []
+
+    def detail(self, account, kind, what):
+        import types
+
+        return {"position": self.positions, "order": self.orders,
+                "account": [types.SimpleNamespace(m_dAvailable=1e7)]}.get(what, [])
+
+    def get_stock_name(self, code):
+        return "名" + code[:3]
+
+    def get_full_tick(self, codes):
+        return dict((c, {"lastPrice": self.price, "volume": 1}) for c in codes)
+
+    def get_instrumentdetail(self, code):
+        return {}
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(q, "DRY_RUN", False)
+        monkeypatch.setattr(q, "get_trade_detail_data", self.detail, raising=False)
+        monkeypatch.setattr(q, "passorder", lambda *a: self.sent.append(a), raising=False)
+
+    @staticmethod
+    def order(code, status, sell):
+        import types
+
+        return types.SimpleNamespace(m_strRemark=q.STRATEGY_NAME, m_nOrderStatus=status, m_nOffsetFlag=49 if sell else 48,
+                                     m_strInstrumentID=code[:6], m_strExchangeID=code[7:])
+
+
+HELD_1106 = ["600182.SH", "002527.SZ", "300777.SZ", "002892.SZ", "301622.SZ", "603135.SH", "603977.SH"]
+
+
+def test_try_buy_counts_unfilled_sells_as_sold(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """2026-11-06：3 只卖单 2 分钟后还没成交、持仓仍是 7 只 → 当时只买了 3 只；应按卖完算，买 6 只"""
+    import datetime as dt
+
+    acct = _Account(HELD_1106, [_Account.order(c, 50, True) for c in HELD_1106[:3]])
+    acct.install(monkeypatch)
+    q.g.ranks = dict((f"60{i:04d}.SH", i) for i in range(20))
+    q.g.tp_blocked, q.g.planned_sells = {}, set(HELD_1106[:3])
+    q.g.phase, q.g.rebalance_today, q.g.order_check_at = "checked", True, None
+
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=q.BUY_WAIT_SECONDS - 5)
+    q.try_buy(acct)
+    assert q.g.phase == "checked" and acct.sent == [], "卖单没完结、没等满：继续等"
+
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=q.BUY_WAIT_SECONDS + 1)
+    q.try_buy(acct)
+    out = capsys.readouterr().out
+    assert len(acct.sent) == 6 and "计划买入 6 只，报出 6 只" in out, "7 只卖 3 只留 4 只，补到 10 只"
+    assert "卖单还没成交：002527.SZ 300777.SZ 600182.SH" in out
+    assert "最新价 5.00，限价 5.10" in out, "日志同时打印最新价和保护限价"
+
+
+def test_restart_on_rebalance_day_only_buys_shortfall(monkeypatch: pytest.MonkeyPatch,
+                                                      capsys: pytest.CaptureFixture) -> None:
+    """调仓日重启、今天已下过单：不卖；持仓 7 只 + 1 笔买单未成交 → 再买 2 只，不重复买那 1 只"""
+    filled_sells = [_Account.order(c, 56, True) for c in ("600999.SH", "000999.SZ", "300999.SZ")]
+    acct = _Account(HELD_1106, filled_sells + [_Account.order("600000.SH", 50, False)])
+    acct.install(monkeypatch)
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261106"])
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, today: True)
+    q.g.ranks = dict((f"60{i:04d}.SH", i) for i in range(20))
+    q.g.tp_blocked, q.g.planned_sells, q.g.stale = {}, set(), False
+
+    q.resume_today(acct, "20261106", q.CATCHUP_DEADLINE[:2] + "00")
+    assert q.g.phase == "checked" and q.g.rebalance_today and q.g.sell_sent_at is None
+    q.try_buy(acct)
+    codes = [a[3] for a in acct.sent]
+    assert codes == ["600001.SH", "600002.SH"] and all(a[0] == 23 for a in acct.sent), "只买不卖，跳过已有买单的"
+    assert "只把持仓补到目标只数" in capsys.readouterr().out
+
+    q.resume_today(acct, "20261106", q.CATCHUP_DEADLINE)
+    assert q.g.phase == "bought" and "之后不再补仓" in capsys.readouterr().out
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, today: False)
+    q.resume_today(acct, "20261106", "0945")
+    assert q.g.phase == "bought" and "不再重复检查" in capsys.readouterr().out
+
+
 def test_preview_rebalance(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     """预览：止损、排名掉出前 15 的卖，按排名补满；不下单、不改状态"""
     import types

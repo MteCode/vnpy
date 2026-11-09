@@ -19,7 +19,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 止盈：最新价 ≥ 成本 × (1 + TAKE_PROFIT) 卖出，REENTRY_DAYS 个交易日内不买回
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的仍算持仓，持仓不超过 TOP_K 只）按排名补足到 TOP_K 只，
-        单只 = min(资金 × 95% / 10, 资金 × 15%)
+        单只 = min(资金 × 95% / 10, 资金 × 15%)；FULL_SWITCH_DAY 当天不限 N_DROP（2026-11-13 一次换成两段式选股）
       - 委托价是保护限价（买 = 卖一 × 1.02 向下取整到分、卖 = 买一 × 0.98 向上取整到分，不超出交易所价格笼子），
         交易所按盘口价成交，实际成交价看 QMT「成交」
       - 调仓日盘中重启、今天已下过单的：不再卖，CATCHUP_DEADLINE 前把没买够的补上
@@ -65,6 +65,7 @@ VERIFY_SIGNAL_DAY = ""
 MAX_CAPITAL = 200000.0             # 策略资金上限（硬约束 20 万）
 TOP_K = 10                         # 持仓数
 N_DROP = 2                         # 每次调仓最多淘汰数
+FULL_SWITCH_DAY = "20261113"       # 只在这一天调仓时不限淘汰只数：排名前 15 以外的全卖、补满 10 只（一次换成两段式选股）；其余调仓日照常
 BUFFER_RATIO = 1.5                 # 排名缓冲：掉出前 TOP_K × 1.5 才淘汰
 REBALANCE_DAYS = 5                 # 调仓周期（交易日）
 REBALANCE_ANCHOR = "20261106"      # 调仓锚点，此后每 5 个交易日一次（原 20261022；11-05 运行模式选错没报单，改 11-06 补调）
@@ -482,7 +483,12 @@ def buy_count(count, holdings, selling, buying):
     return max(0, count - len(kept) - len(pending))
 
 
-def plan_sells(holdings, ranks, held_st, rebalance_day):
+def drop_limit(day):
+    """day 这天调仓最多淘汰几只：FULL_SWITCH_DAY 当天不限（None），其余 N_DROP"""
+    return None if day and day == FULL_SWITCH_DAY else N_DROP
+
+
+def plan_sells(holdings, ranks, held_st, rebalance_day, n_drop=N_DROP):
     """
     本次要卖出的持仓及原因
 
@@ -505,7 +511,7 @@ def plan_sells(holdings, ranks, held_st, rebalance_day):
         buffer_size = int(TOP_K * BUFFER_RATIO)
         outside = [c for c in holdings if c not in sells and c in ranks and ranks[c] >= buffer_size]
         outside.sort(key=lambda c: ranks[c], reverse=True)
-        for code in outside[:N_DROP]:
+        for code in outside[:n_drop]:
             sells[code] = "排名掉出前%d" % buffer_size
     return sells
 
@@ -880,7 +886,8 @@ def compute_signal(ContextInfo, today):
     g.ranks, g.signal_day, g.stale = result
     if (is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
             and _dt.datetime.now().strftime("%H%M") < CHECK_DEADLINE and not ordered_today()):
-        preview_rebalance(ContextInfo, g.ranks, g.signal_day, "今天调仓预览（%s:%s 执行）" % (CHECK_TIME[:2], CHECK_TIME[2:]))
+        preview_rebalance(ContextInfo, g.ranks, g.signal_day, "今天调仓预览（%s:%s 执行）" % (CHECK_TIME[:2], CHECK_TIME[2:]),
+                          drop_limit(today))
 
 
 def signal_for(ContextInfo, today):
@@ -971,13 +978,13 @@ def ticks(ContextInfo, codes):
     return out
 
 
-def preview_rebalance(ContextInfo, ranks, signal_day, title):
+def preview_rebalance(ContextInfo, ranks, signal_day, title, n_drop=N_DROP):
     """按 ranks 调仓预计卖出、买入哪些股票。只打印，不下单、不改策略状态"""
     holdings = get_holdings(ContextInfo)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)
     q = ticks(ContextInfo, holdings)
     held_st = set(c for c in holdings if is_st_name(names[c]))
-    sells = plan_sells(dict((c, (h[1], h[2], q[c][0])) for c, h in holdings.items()), ranks, held_st, True)
+    sells = plan_sells(dict((c, (h[1], h[2], q[c][0])) for c, h in holdings.items()), ranks, held_st, True, n_drop)
     print("[%s] %s：信号日 %s，价格用最新价（盘后即收盘价），实际在 09:31 按实时价重算" % (STRATEGY_NAME, title, signal_day))
     print("  持仓 %d 只：" % len(holdings))
     for c in sorted(holdings, key=lambda c: ranks.get(c, len(ranks))):
@@ -1011,7 +1018,7 @@ def evening_preview(ContextInfo, day):
         return
     nxt = rebalance_after(trading_days(ContextInfo), day)
     title = "下次调仓 %s（%s 之后第 %d 个交易日）预览" % (nxt[1], day, nxt[0]) if nxt else "调仓预览"
-    preview_rebalance(ContextInfo, result[0], result[1], title)
+    preview_rebalance(ContextInfo, result[0], result[1], title, drop_limit(nxt[1] if nxt else ""))
 
 
 def order(ContextInfo, code, side, volume, price, reason, last=0.0):
@@ -1044,7 +1051,7 @@ def daily_check(ContextInfo, today):
     q = ticks(ContextInfo, holdings)
 
     view = dict((c, (h[1], h[2], q[c][0])) for c, h in holdings.items())
-    sells = plan_sells(view, g.ranks, held_st, g.rebalance_today or not holdings)
+    sells = plan_sells(view, g.ranks, held_st, g.rebalance_today or not holdings, drop_limit(today))
     sells.update(dict((c, r) for c, r in g.pending_exit.items() if c in holdings and c not in sells))
     g.pending_exit = {}
 
@@ -1061,7 +1068,7 @@ def daily_check(ContextInfo, today):
 
     g.sell_sent_at = _dt.datetime.now() if sells else None
     if g.rebalance_today:
-        note = "今天是调仓日"
+        note = "今天是调仓日" + ("（一次换仓：不限淘汰只数）" if drop_limit(today) is None else "")
     elif scheduled:
         note = "今天是调仓日，但信号没准备好（见上面的警告），不调仓"
     elif not holdings and not g.stale:

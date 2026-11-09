@@ -431,6 +431,67 @@ def test_stock_sold_today_is_not_bought_back(monkeypatch: pytest.MonkeyPatch) ->
     assert sold not in codes and codes[0] == "600001.SH" and len(codes) == 6
 
 
+def test_drop_limit_and_plan_sells_full_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    holdings = dict((c, (1000, 10.0, 10.0)) for c in "ABCDEFG")
+    ranks = {"A": 3, "B": 16, "C": 30, "D": 100, "E": 500, "F": 2000, "G": 2700}
+    assert set(q.plan_sells(holdings, ranks, set(), True)) == {"F", "G"}, "平时最多 2 只，先卖最差的"
+    assert set(q.plan_sells(holdings, ranks, set(), True, None)) == set("BCDEFG"), "不限只数：前 15 以外全卖，前 15 以内的留下"
+    assert q.plan_sells(holdings, ranks, set(), False, None) == {}, "非调仓日不按排名卖"
+    monkeypatch.setattr(q, "FULL_SWITCH_DAY", "20261113")
+    assert q.drop_limit("20261113") is None and q.drop_limit("20261120") == q.N_DROP
+    monkeypatch.setattr(q, "FULL_SWITCH_DAY", "")
+    assert q.drop_limit("") == q.N_DROP and q.drop_limit("20261113") == q.N_DROP, "没配日期时不生效"
+
+
+def _full_switch_account(monkeypatch: pytest.MonkeyPatch, today: str):
+    """7 只旧持仓都在前 15 名以外（价 10 元 = 成本，不触发止损止盈）"""
+    acct = _Account(HELD_1106, price=10.0)
+    acct.install(monkeypatch)
+    monkeypatch.setattr(q, "FULL_SWITCH_DAY", "20261113")
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: [today])
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    ranks = dict(NEW_RANKS)
+    ranks.update((c, 100 + 50 * i) for i, c in enumerate(HELD_1106))
+    _ready_to_buy(ranks)
+    q.g.stale, q.g.pending_exit, q.g.sell_sent_at, q.g.phase = False, {}, None, "idle"
+    return acct
+
+
+def test_full_switch_day_sells_all_old_then_buys_ten(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    import datetime as dt
+
+    acct = _full_switch_account(monkeypatch, "20261113")
+    q.daily_check(acct, "20261113")
+    assert sorted(a[3] for a in acct.sent if a[0] == 24) == sorted(HELD_1106), "前 15 名以外的 7 只全卖"
+    assert "一次换仓" in capsys.readouterr().out
+
+    acct.positions, acct.orders = [], [_Account.order(c, q.ORDER_FILLED, True) for c in HELD_1106]
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=180)
+    q.try_buy(acct)
+    buys = [a[3] for a in acct.sent if a[0] == 23]
+    assert buys == [f"60{i:04d}.SH" for i in range(10)], "卖完后从榜单第 1 名往下买满 10 只"
+
+
+def test_full_switch_day_with_stuck_sells_never_exceeds_ten(monkeypatch: pytest.MonkeyPatch) -> None:
+    """一次换仓时 2 只卖单等满 10 分钟没成交：这 2 只还在账户里，只买 8 只，一共 10 只"""
+    import datetime as dt
+
+    acct = _full_switch_account(monkeypatch, "20261113")
+    q.daily_check(acct, "20261113")
+    acct.positions = acct.positions[:2]
+    acct.orders = ([_Account.order(c, 50, True) for c in HELD_1106[:2]]
+                   + [_Account.order(c, q.ORDER_FILLED, True) for c in HELD_1106[2:]])
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=q.BUY_WAIT_SECONDS + 1)
+    q.try_buy(acct)
+    assert len([a for a in acct.sent if a[0] == 23]) == 8
+
+
+def test_other_rebalance_days_keep_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _full_switch_account(monkeypatch, "20261120")
+    q.daily_check(acct, "20261120")
+    assert sorted(a[3] for a in acct.sent if a[0] == 24) == sorted(HELD_1106[-2:]), "11-20 起恢复每次最多 2 只，先卖最差的"
+
+
 def test_restart_waits_for_sells_still_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """调仓日重启时重启前的卖单还没完结：和正常调仓一样等，不立刻买"""
     acct = _Account(HELD_1106, [_Account.order(HELD_1106[0], 50, True)])

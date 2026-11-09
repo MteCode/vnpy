@@ -87,8 +87,8 @@ CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 ACTIVE_ORDER_STATUS = (48, 49, 50, 51, 52, 55)   # 委托未完结：未报、待报、已报、已报待撤、部成待撤、部成
 ORDER_CHECK_SECONDS = 10           # 下单后隔多久核对委托是否报到了账户
 # 两段式选股（2026-11-06 研究，见 STRATEGY.md）：现行得分排名前 POOL_KEEP、当天成交额够的股票进池子，
-# 池子里按 Amihud 非流动性（大的在前）和 20 日成交额（小的在前）的平均排名选。False 时按现行得分选
-TWO_STAGE = False
+# 池子里按 Amihud 非流动性（大的在前）和 20 日成交额（小的在前）的平均排名选。False 时按现行得分选（11-13 以前的选股方式）
+TWO_STAGE = True                   # 2026-11-09 用户决定切换，11-13 调仓日起生效
 POOL_KEEP = 0.6
 POOL_MIN_AMOUNT = 5000000.0        # 进池子的当天成交额下限（元），与回测 min_turnover 一致
 POOL_FACTORS = (("amihud_20", 1.0), ("amount_20", -1.0))

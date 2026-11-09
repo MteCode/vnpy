@@ -222,6 +222,27 @@ def test_refill_after_exit_modes(mode: int, refill_at: int, bar_count: int, expe
     assert len(calls) == expected
 
 
+@pytest.mark.parametrize("bar_count,blocked_until", [(7, 8), (10, 12)], ids=["普通日", "当天收盘是调仓信号"])
+def test_skip_exited_blocks_next_buy(bar_count: int, blocked_until: int) -> None:
+    """skip_exited：止损止盈的卖单成交后挡住下一次买入；按排名调出的不挡"""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    from vnpy.trader.constant import Direction
+
+    obj = make_strategy()
+    obj.skip_exited, obj.bar_count, obj.rebalance_days = 1, bar_count, 5
+    obj.pos_data = defaultdict(float)
+    obj.holding_days, obj.entry_prices, obj.peak_prices, obj.blocked_until = defaultdict(int), {}, {}, {}
+    obj.exit_symbols = {"600519.SSE"}
+
+    obj.on_trade(SimpleNamespace(direction=Direction.SHORT, vt_symbol="600519.SSE"))
+    assert obj.blocked_until == {"600519.SSE": blocked_until}
+
+    obj.on_trade(SimpleNamespace(direction=Direction.SHORT, vt_symbol="000001.SZSE"))
+    assert "000001.SZSE" not in obj.blocked_until, "按排名调出的不挡"
+
+
 def test_open_stop_loss_sees_order_sent_through_engine() -> None:
     """
     同上，但卖单真的经回测引擎发出：引擎要在发单时就回报给策略，开盘止损才查得到

@@ -86,6 +86,8 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     # 空仓两天错过反弹、再在调仓日一次满仓买回）。0 为不启用；1 = 只在止损止盈后的第二天补；
     # 2 = 每天只要持仓不足目标只数就补（与 QMT 实盘一致：实盘不记昨天卖过什么，开盘按账户持仓数补）
     refill_after_exit: int = 0
+    # 1 = 止损止盈卖掉的股票，卖出当天和第二天都不买，排名往下顺延（与 QMT 实盘一致）
+    skip_exited: int = 0
     # 止损止盈的判断时点。1 = 用当天开盘价判断、当天开盘卖出，与实盘 09:31 用最新价检查一致
     # （开盘价 09:30 即可知，不是未来函数；需配合 AShareBacktestingEngine 的开盘回调）；
     # 0 = 用收盘价判断、次日开盘卖出（旧口径，隔夜跳空要晚一天才卖）
@@ -154,6 +156,11 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         else:
             # 清仓后清除相关记录
             if not self.get_pos(trade.vt_symbol):
+                if self.skip_exited and trade.vt_symbol in self.exit_symbols:
+                    # 实盘第二天 09:31 不买这只。回测的买单在前一天收盘发，所以挡住当天收盘这一次；
+                    # 当天收盘是调仓信号时，买单要到下一根收盘才发（实盘调仓日当天就买），多挡一根
+                    wait: int = 2 if self.bar_count % self.rebalance_days == 0 else 1
+                    self.blocked_until[trade.vt_symbol] = max(self.blocked_until.get(trade.vt_symbol, -1), self.bar_count + wait)
                 self.holding_days.pop(trade.vt_symbol, None)
                 self.entry_prices.pop(trade.vt_symbol, None)
                 self.peak_prices.pop(trade.vt_symbol, None)

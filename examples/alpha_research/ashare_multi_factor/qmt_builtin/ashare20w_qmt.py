@@ -18,7 +18,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 止损：最新价 ≤ 成本 × (1 + STOP_LOSS) 卖出
       - 止盈：最新价 ≥ 成本 × (1 + TAKE_PROFIT) 卖出
       - 补仓：非调仓日 09:31 持仓不足目标只数的，按排名补满（止损止盈卖掉的第二天补上；当天新卖出的再过一天补）。
-        当天卖掉的当天不买回，第二天排名还靠前可以再买
+        止损止盈卖掉的当天和第二天都不买（排名往下顺延），第三天起可以再买
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的仍算持仓，持仓不超过 TOP_K 只）按排名补足到 TOP_K 只，
         单只 = min(资金 × 95% / 10, 资金 × 15%)；FULL_SWITCH_DAY 当天不限 N_DROP（2026-11-13 一次换成两段式选股）
@@ -34,6 +34,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 --------------------------------
 - 调仓日按交易日历推算：从 REBALANCE_ANCHOR 起每 REBALANCE_DAYS 个交易日一次
 - "已触发待卖"名单只存在内存里，重启 QMT 策略会清空（第二天按价格重新判断）
+- "上一交易日止损止盈卖掉的"名单也只存在内存里：卖出当晚或第二天 09:31 前重启的话，第二天排名靠前的可能买回
 - 账户里的主板、创业板个股都视为本策略持仓（QMT 持仓不区分策略）；ETF、可转债、科创板等持仓不碰
 
 使用
@@ -489,6 +490,11 @@ def refill_count(capital, held):
     return max(0, position_plan(capital)[0] - held) if capital > 0 else 0
 
 
+def just_exited(exited, signal_day):
+    """上一个交易日（信号日）止损止盈卖掉的股票，今天买入时跳过。exited：{代码: 卖出日期}"""
+    return set(c for c, d in exited.items() if d == signal_day)
+
+
 def drop_limit(day):
     """day 这天调仓最多淘汰几只：FULL_SWITCH_DAY 当天不限（None），其余 N_DROP"""
     return None if day and day == FULL_SWITCH_DAY else N_DROP
@@ -654,6 +660,7 @@ def init(ContextInfo):
     g.sells_done_at = None        # 第一次看到卖单全部完结的时刻
     g.rebalance_today = False
     g.refill_limit = None         # 非调仓日补仓最多买几只；None = 不限（调仓日、空仓建仓）
+    g.exited = {}                 # {代码: 止损止盈卖出的日期}
     g.pending_exit = {}           # {代码: 原因}，跌停/停牌没卖掉的，次日继续
     g.planned_sells = set()       # 空跑时当作已卖出，用来算补仓数量
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
@@ -999,6 +1006,7 @@ def preview_rebalance(ContextInfo, ranks, signal_day, title, n_drop=N_DROP):
     q = ticks(ContextInfo, holdings)
     held_st = set(c for c in holdings if is_st_name(names[c]))
     sells = plan_sells(dict((c, (h[1], h[2], q[c][0])) for c, h in holdings.items()), ranks, held_st, True, n_drop)
+    skip = just_exited(g.exited, signal_day)
     print("[%s] %s：信号日 %s，价格用最新价（盘后即收盘价），实际在 09:31 按实时价重算" % (STRATEGY_NAME, title, signal_day))
     print("  持仓 %d 只：" % len(holdings))
     for c in sorted(holdings, key=lambda c: ranks.get(c, len(ranks))):
@@ -1014,7 +1022,7 @@ def preview_rebalance(ContextInfo, ranks, signal_day, title, n_drop=N_DROP):
     for c in sorted(ranks, key=lambda c: ranks[c]):
         if len(buys) >= need:
             break
-        if c not in holdings and not is_st_name(ContextInfo.get_stock_name(c)):
+        if c not in holdings and c not in skip and not is_st_name(ContextInfo.get_stock_name(c)):
             buys.append(c)
     print("  预计卖出 %d 只，买入 %d 只（停牌、涨停、买不起一手的顺延下一名）：" % (len(sells), len(buys)))
     for c in buys:
@@ -1076,6 +1084,8 @@ def daily_check(ContextInfo, today):
             continue
         order(ContextInfo, code, "卖", can_sell, sell_limit(price, bid, down), reason, price)
         g.planned_sells.add(code)
+        if reason in ("止损", "止盈"):
+            g.exited[code] = today
 
     g.sell_sent_at = _dt.datetime.now() if g.planned_sells else None   # 跌停、停牌的没发单，不用等，也不算"没报到账户"
     if g.rebalance_today:
@@ -1100,7 +1110,7 @@ def try_buy(ContextInfo):
     调仓日、非调仓日补仓：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只（非调仓日最多 g.refill_limit 只）
 
     等满还没成交的卖单仍算持仓：那只股票还在账户里，再买就超过 TOP_K 只和资金上限
-    （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的不买回，今天下过买单的（含废单）不重复下
+    （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的、上一交易日止损止盈卖掉的不买，今天下过买单的（含废单）不重复下
     """
     opened = open_orders()
     if g.sell_sent_at:
@@ -1138,8 +1148,12 @@ def try_buy(ContextInfo):
     if need <= 0:
         return
 
+    skip = just_exited(g.exited, g.signal_day)
+    if skip:
+        print("[%s] 上一交易日止损止盈卖掉的今天不买，排名往下顺延：%s" % (STRATEGY_NAME, " ".join(sorted(skip))))
     candidates = [c for c in sorted(g.ranks, key=lambda c: g.ranks[c])
-                  if c not in holdings and c not in buys_today and c not in sells_today and c not in g.planned_sells][: need * 5]
+                  if c not in holdings and c not in buys_today and c not in sells_today and c not in g.planned_sells
+                  and c not in skip][: need * 5]
     q = ticks(ContextInfo, candidates)
     bought = 0
     for code in candidates:

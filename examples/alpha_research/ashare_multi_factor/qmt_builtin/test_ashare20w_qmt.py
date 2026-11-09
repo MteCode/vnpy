@@ -361,7 +361,7 @@ HELD_1106 = ["600182.SH", "002527.SZ", "300777.SZ", "002892.SZ", "301622.SZ", "6
 
 def _ready_to_buy(ranks, planned=()):
     q.g.ranks = ranks
-    q.g.refill_limit, q.g.planned_sells = None, set(planned)
+    q.g.refill_limit, q.g.planned_sells, q.g.exited, q.g.signal_day = None, set(planned), {}, ""
     q.g.phase, q.g.rebalance_today, q.g.order_check_at, q.g.sells_done_at = "checked", True, None, None
 
 
@@ -661,8 +661,8 @@ def test_no_refill_without_valid_signal(monkeypatch: pytest.MonkeyPatch) -> None
     assert acct.sent == [] and not q.g.rebalance_today
 
 
-def test_exit_is_refilled_next_day_and_top_ranked_name_can_come_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """第 1 天开盘 10 只、1 只止损：当天不补。第 2 天开盘 9 只：补 1 只；止损那只排名还在最前，没有禁买，可以买回"""
+def test_exit_is_refilled_next_day_skipping_the_name_just_sold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """第 1 天开盘 10 只、1 只止损：当天不补。第 2 天开盘 9 只：补 1 只，止损那只排名还在最前也跳过，买下一名"""
     stopped = "600000.SH"
     acct = _refill_account(monkeypatch, [stopped] + FULL_NINE)
     _set_prices(acct, {stopped: 9.0})
@@ -671,22 +671,47 @@ def test_exit_is_refilled_next_day_and_top_ranked_name_can_come_back(monkeypatch
 
     acct.positions, acct.orders, acct.sent = acct.positions[1:], [], []
     _set_prices(acct, {})
+    exited = dict(q.g.exited)
+    assert exited == {stopped: "20261110"}
     q.new_day(acct, "20261111")
     _ready_to_buy(NEW_RANKS)
-    q.g.phase, q.g.rebalance_today = "idle", False
+    q.g.exited, q.g.signal_day, q.g.phase, q.g.rebalance_today = exited, "20261110", "idle", False
     q.daily_check(acct, "20261111")
     assert q.g.refill_limit == 1 and q.g.sell_sent_at is None
     q.try_buy(acct)
-    assert [(a[0], a[3]) for a in acct.sent] == [(23, stopped)]
+    assert [(a[0], a[3]) for a in acct.sent] == [(23, "600001.SH")]
 
 
-def test_take_profit_has_no_reentry_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    """止盈卖出后不进任何禁买名单"""
+def test_just_exited_only_covers_the_signal_day() -> None:
+    exited = {"A": "20261110", "B": "20261111"}
+    assert q.just_exited(exited, "20261111") == {"B"}, "第二天跳过"
+    assert q.just_exited(exited, "20261112") == set(), "第三天起可以再买"
+    assert q.just_exited({"A": "20261001"}, "20261001") == {"A"}, "隔着长假：信号日就是卖出日，节后第一天仍跳过"
+
+
+def test_name_sold_two_days_ago_can_be_bought_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    stopped = "600000.SH"
+    acct = _refill_account(monkeypatch, FULL_NINE)
+    q.g.exited, q.g.signal_day = {stopped: "20261109"}, "20261110"
+    q.daily_check(acct, "20261111")
+    q.try_buy(acct)
+    assert [a[3] for a in acct.sent] == [stopped]
+
+
+def test_rank_out_sells_are_not_skipped_next_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    """按排名调出、ST 卖出的不进跳过名单，只有止损止盈"""
+    acct = _full_switch_account(monkeypatch, "20261120")
+    q.daily_check(acct, "20261120")
+    assert len([a for a in acct.sent if a[0] == 24]) == 2 and q.g.exited == {}
+
+
+def test_take_profit_only_skips_next_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    """止盈和止损一样只跳过第二天，没有 10 天的禁买期"""
     won = "600000.SH"
     acct = _refill_account(monkeypatch, [won] + FULL_NINE)
     _set_prices(acct, {won: 12.6})
     q.daily_check(acct, "20261110")
-    assert [(a[0], a[3]) for a in acct.sent] == [(24, won)]
+    assert [(a[0], a[3]) for a in acct.sent] == [(24, won)] and q.g.exited == {won: "20261110"}
     assert not hasattr(q, "REENTRY_DAYS") and not hasattr(q.g, "tp_blocked")
 
 
@@ -787,7 +812,7 @@ def test_restart_on_rebalance_day_only_buys_shortfall(monkeypatch: pytest.Monkey
     monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261106"])
     monkeypatch.setattr(q, "is_rebalance_day", lambda days, today: True)
     q.g.ranks = dict((f"60{i:04d}.SH", i) for i in range(20))
-    q.g.refill_limit, q.g.planned_sells, q.g.stale = None, set(), False
+    q.g.refill_limit, q.g.planned_sells, q.g.stale, q.g.exited, q.g.signal_day = None, set(), False, {}, ""
 
     q.resume_today(acct, "20261106", q.CATCHUP_DEADLINE[:2] + "00")
     assert q.g.phase == "checked" and q.g.rebalance_today and q.g.sell_sent_at is None
@@ -839,12 +864,13 @@ def test_preview_rebalance(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     ranks = {"000001.SZ": 0, "000002.SZ": 1, "603977.SH": 2, "600000.SH": 3, "600001.SH": 4,
              "002892.SZ": 30, "300777.SZ": 40, "600182.SH": 5}
     ranks.update((f"60{i:04d}.SH", 10 + i) for i in range(10))
-    q.g.ranks = {"keep": 1}
+    q.g.ranks, q.g.exited = {"keep": 1}, {"600000.SH": "20261105"}
     q.preview_rebalance(Ctx(), ranks, "20261105", "预览")
     out = capsys.readouterr().out
     assert "600182.SH 名600  名次 6" in out and "卖（止损）" in out
     assert out.count("卖（排名掉出前15）") == 2
     assert "预计卖出 3 只，买入 9 只" in out, "4 - 3 = 1 只留下，补到 10 只"
+    assert "买 600000.SH" not in out, "信号日当天止损止盈卖掉的不买"
     assert "买 000001.SZ" in out and "000002.SZ" not in out, "ST 不买"
     assert "买 603977.SH" not in out, "已持有的不买"
     assert sent == [] and q.g.ranks == {"keep": 1}, "预览不下单、不改状态"

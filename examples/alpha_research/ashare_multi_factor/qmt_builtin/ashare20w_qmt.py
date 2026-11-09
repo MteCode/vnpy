@@ -20,7 +20,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的仍算持仓，持仓不超过 TOP_K 只）按排名补足到 TOP_K 只，
         单只 = min(资金 × 95% / 10, 资金 × 15%)；FULL_SWITCH_DAY 当天不限 N_DROP（2026-11-13 一次换成两段式选股）
-      - 委托价是保护限价（买 = 卖一 × 1.02 向下取整到分、卖 = 买一 × 0.98 向上取整到分，不超出交易所价格笼子），
+      - 委托价是保护限价（买 = 卖一 × 1.01 向下取整到分、卖 = 买一 × 0.99 向上取整到分，在交易所 ±2% 价格笼子的中间），
         交易所按盘口价成交，实际成交价看 QMT「成交」
       - 调仓日盘中重启、今天已下过单的：不再卖，CATCHUP_DEADLINE 前把没买够的补上
       - 策略资金 = min(账户总资产, MAX_CAPITAL)
@@ -75,7 +75,7 @@ MIN_ORDER_VALUE = 10000.0
 STOP_LOSS = -0.08
 TAKE_PROFIT = 0.25
 REENTRY_DAYS = 10
-PRICE_ADD = 0.02                   # 保护限价：买 = 卖一 +2%、卖 = 买一 -2%（价格笼子上限），交易所按盘口价成交，不是按限价
+PRICE_ADD = 0.01                   # 保护限价：买 = 卖一 +1%、卖 = 买一 -1%。价格笼子是 ±2%，取中间：报单到达时盘口上下变动 1% 以内都在笼子里且能成交。交易所按盘口价成交，不是按限价
 CHECK_TIME = "0931"                # 每天检查时点
 CHECK_DEADLINE = "1000"            # 过了这个时点才启动、今天还没下过单的，当天不再检查（防止盘中重启重复调仓）
 CATCHUP_DEADLINE = "1450"          # 调仓日重启、今天已下过单的：这个时点前把没买够的补上（只买不卖）
@@ -85,7 +85,7 @@ UPDATE_DAYS_BACK = 15              # 补最近多少个自然日（覆盖长假�
 UPDATE_RETRY_MINUTES = 10          # 补完还不全时，隔多久再试
 UPDATE_MAX_TRIES = 6               # 同一天最多试几次，之后提示手动补
 BUY_WAIT_SECONDS = 600             # 卖单最长等多久再买（2026-11-06 柜台 2.5 分钟才报出、3 分钟才成交）
-CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
+CASH_SETTLE_SECONDS = 30           # 卖单全部完结后再等这么久，让资金和持仓回报到位
 ACTIVE_ORDER_STATUS = (48, 49, 50, 51, 52, 55)   # 委托未完结：未报、待报、已报、已报待撤、部成待撤、部成
 ORDER_FILLED = 56                  # 委托状态：已成
 ORDER_CHECK_SECONDS = 10           # 下单后隔多久核对委托是否报到了账户
@@ -645,6 +645,7 @@ def init(ContextInfo):
     g.signal_day = ""
     g.phase = "idle"              # idle -> checked -> bought
     g.sell_sent_at = None
+    g.sells_done_at = None        # 第一次看到卖单全部完结的时刻
     g.rebalance_today = False
     g.tp_blocked = {}             # {代码: 剩余交易日}
     g.pending_exit = {}           # {代码: 原因}，跌停/停牌没卖掉的，次日继续
@@ -713,6 +714,7 @@ def new_day(ContextInfo, today):
     g.ranks = {}
     g.phase = "idle"
     g.sell_sent_at = None
+    g.sells_done_at = None
     g.planned_sells = set()
     g.signal_tried = ""
     g.order_check_at = None
@@ -748,10 +750,11 @@ def open_orders():
             for o in own_orders() if o.m_nOrderStatus in ACTIVE_ORDER_STATUS]
 
 
-def sell_orders_today():
-    """本策略今天卖单的 {代码: 委托状态}"""
+def orders_today(sell):
+    """本策略今天卖单（sell 为真）或买单的 {代码: 委托状态}。m_nOffsetFlag：48 买、49 卖"""
+    flag = 49 if sell else 48
     return dict(("%s.%s" % (o.m_strInstrumentID, o.m_strExchangeID), o.m_nOrderStatus) for o in own_orders()
-                if getattr(o, "m_nOffsetFlag", None) == 49)
+                if getattr(o, "m_nOffsetFlag", None) == flag)
 
 
 def resume_today(ContextInfo, today, hhmm):
@@ -766,6 +769,7 @@ def resume_today(ContextInfo, today, hhmm):
     else:
         waiting = any(sell for _, sell in open_orders())           # 重启前的卖单还没完结：和正常调仓一样等它
         g.phase, g.rebalance_today, g.sell_sent_at = "checked", True, _dt.datetime.now() if waiting else None
+        g.sells_done_at = None
         print("[%s] 今天是调仓日，已经下过单（策略重启）：不再卖出，只把持仓补到目标只数" % STRATEGY_NAME)
 
 
@@ -1066,7 +1070,7 @@ def daily_check(ContextInfo, today):
         if reason == "止盈":
             g.tp_blocked[code] = REENTRY_DAYS
 
-    g.sell_sent_at = _dt.datetime.now() if sells else None
+    g.sell_sent_at = _dt.datetime.now() if g.planned_sells else None   # 跌停、停牌的没发单，不用等，也不算"没报到账户"
     if g.rebalance_today:
         note = "今天是调仓日" + ("（一次换仓：不限淘汰只数）" if drop_limit(today) is None else "")
     elif scheduled:
@@ -1084,15 +1088,18 @@ def try_buy(ContextInfo):
     调仓日：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只
 
     等满还没成交的卖单仍算持仓：那只股票还在账户里，再买就超过 TOP_K 只和资金上限
-    （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的股票今天不买回
+    （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的不买回，今天下过买单的（含废单）不重复下
     """
     opened = open_orders()
     if g.sell_sent_at:
-        waited = (_dt.datetime.now() - g.sell_sent_at).total_seconds()
-        if opened and waited < BUY_WAIT_SECONDS:
+        now = _dt.datetime.now()
+        if opened and (now - g.sell_sent_at).total_seconds() < BUY_WAIT_SECONDS:
+            g.sells_done_at = None
             return
-        if not opened and waited < CASH_SETTLE_SECONDS:
-            return
+        if not opened:
+            g.sells_done_at = g.sells_done_at or now
+            if (now - g.sells_done_at).total_seconds() < CASH_SETTLE_SECONDS:
+                return
         if not DRY_RUN and not ordered_today():
             g.order_check_at = None
             warn_not_routed()
@@ -1104,11 +1111,12 @@ def try_buy(ContextInfo):
         return
     count, value = position_plan(capital)
     holdings = get_holdings(ContextInfo)
-    sells_today = sell_orders_today()
+    sells_today, buys_today = orders_today(True), orders_today(False)
     selling = set(c for c, status in sells_today.items() if status == ORDER_FILLED)
     if DRY_RUN:
         selling |= g.planned_sells                                 # 空跑没有委托，当作已卖出
-    buying = set(c for c, sell in opened if not sell)
+    # 已成交的买单持仓回报可能还没到，也占名额：否则重启落在这几秒内会把同一批再买一遍
+    buying = set(c for c, sell in opened if not sell) | set(c for c, status in buys_today.items() if status == ORDER_FILLED)
     stuck = sorted(c for c, sell in opened if sell and c in holdings)
     if stuck:
         print("[%s] 卖单等到现在还没成交：%s，仍算持仓（持仓不超过 %d 只）" % (STRATEGY_NAME, " ".join(stuck), count))
@@ -1117,7 +1125,7 @@ def try_buy(ContextInfo):
         return
 
     candidates = [c for c in sorted(g.ranks, key=lambda c: g.ranks[c])
-                  if c not in holdings and c not in buying and c not in sells_today and c not in g.planned_sells
+                  if c not in holdings and c not in buys_today and c not in sells_today and c not in g.planned_sells
                   and g.tp_blocked.get(c, 0) <= 0][: need * 5]
     q = ticks(ContextInfo, candidates)
     bought = 0

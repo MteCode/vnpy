@@ -296,7 +296,7 @@ def test_orders_not_routed_stop_buying(monkeypatch: pytest.MonkeyPatch, capsys: 
     q.order(None, "600182.SH", "卖", 1500, 10.9, "止损")
     assert len(sent) == 1 and q.g.order_check_at is not None
 
-    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=q.CASH_SETTLE_SECONDS + 1)
+    q.g.sell_sent_at = q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=q.CASH_SETTLE_SECONDS + 1)
     q.try_buy(None)
     assert q.g.phase == "bought" and len(sent) == 1, "没报到账户：不买"
     assert "委托没有报到账户" in capsys.readouterr().out
@@ -362,7 +362,14 @@ HELD_1106 = ["600182.SH", "002527.SZ", "300777.SZ", "002892.SZ", "301622.SZ", "6
 def _ready_to_buy(ranks, planned=()):
     q.g.ranks = ranks
     q.g.tp_blocked, q.g.planned_sells = {}, set(planned)
-    q.g.phase, q.g.rebalance_today, q.g.order_check_at = "checked", True, None
+    q.g.phase, q.g.rebalance_today, q.g.order_check_at, q.g.sells_done_at = "checked", True, None, None
+
+
+def _settled():
+    """卖单早已全部完结：资金回报的等待已过"""
+    import datetime as dt
+
+    return dt.datetime.now() - dt.timedelta(seconds=q.CASH_SETTLE_SECONDS + 1)
 
 
 NEW_RANKS = dict((f"60{i:04d}.SH", i) for i in range(20))
@@ -386,7 +393,7 @@ def test_try_buy_waits_for_sells_then_stuck_ones_still_count_as_held(monkeypatch
     out = capsys.readouterr().out
     assert len(acct.sent) == 3 and "计划买入 3 只，报出 3 只" in out, "7 只还都在账户里，买 3 只就到 10 只，不能超过"
     assert "卖单等到现在还没成交：002527.SZ 300777.SZ 600182.SH" in out and "仍算持仓" in out
-    assert "最新价 5.00，限价 5.10" in out, "日志同时打印最新价和保护限价"
+    assert "最新价 5.00，限价 5.05" in out, "日志同时打印最新价和保护限价"
 
 
 @pytest.mark.parametrize("refreshed", [True, False], ids=["持仓已刷新", "持仓回报晚几秒"])
@@ -399,9 +406,24 @@ def test_try_buy_after_sells_fill_replays_2026_11_06(monkeypatch: pytest.MonkeyP
     acct = _Account(held, [_Account.order(c, q.ORDER_FILLED, True) for c in HELD_1106[:3]])
     acct.install(monkeypatch)
     _ready_to_buy(NEW_RANKS, HELD_1106[:3])
-    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=180)
+    q.g.sell_sent_at, q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=180), _settled()
     q.try_buy(acct)
     assert len(acct.sent) == 6 and "计划买入 6 只，报出 6 只" in capsys.readouterr().out
+
+
+def test_cash_settle_counts_from_when_sells_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """柜台 3 分钟才成交：看到全部完结后再等一会儿让资金回报到位，不能从发单时算"""
+    import datetime as dt
+
+    acct = _Account(HELD_1106[3:], [_Account.order(c, q.ORDER_FILLED, True) for c in HELD_1106[:3]])
+    acct.install(monkeypatch)
+    _ready_to_buy(NEW_RANKS, HELD_1106[:3])
+    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=180)
+    q.try_buy(acct)
+    assert acct.sent == [] and q.g.phase == "checked" and q.g.sells_done_at is not None
+    q.g.sells_done_at = _settled()
+    q.try_buy(acct)
+    assert len(acct.sent) == 6 and q.g.phase == "bought"
 
 
 def test_rejected_sell_still_counts_as_held(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
@@ -412,7 +434,7 @@ def test_rejected_sell_still_counts_as_held(monkeypatch: pytest.MonkeyPatch, cap
     acct = _Account([HELD_1106[0]] + HELD_1106[3:], orders)
     acct.install(monkeypatch)
     _ready_to_buy(NEW_RANKS, HELD_1106[:3])
-    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=30)
+    q.g.sell_sent_at, q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=30), _settled()
     q.try_buy(acct)
     assert len(acct.sent) == 5, "持仓 5 只（含废单那只），买 5 只到 10 只"
 
@@ -425,10 +447,52 @@ def test_stock_sold_today_is_not_bought_back(monkeypatch: pytest.MonkeyPatch) ->
     acct = _Account(HELD_1106[3:], [_Account.order(sold, q.ORDER_FILLED, True)])
     acct.install(monkeypatch)
     _ready_to_buy(NEW_RANKS, [sold])
-    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=30)
+    q.g.sell_sent_at, q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=30), _settled()
     q.try_buy(acct)
     codes = [a[3] for a in acct.sent]
     assert sold not in codes and codes[0] == "600001.SH" and len(codes) == 6
+
+
+def test_rebalance_with_all_sells_blocked_still_buys_without_false_alarm(monkeypatch: pytest.MonkeyPatch,
+                                                                         capsys: pytest.CaptureFixture) -> None:
+    """调仓日要卖的只有 1 只且跌停，一笔卖单没发出：不能误报"委托没有报到账户"，空位照补"""
+    codes = [f"60{i:04d}.SH" for i in range(9)]
+    blocked = codes[0]
+    acct = _Account(codes, price=10.0)
+    acct.install(monkeypatch)
+    acct.get_instrumentdetail = lambda code: {"DownStopPrice": 10.0} if code == blocked else {}
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261120"])
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    ranks = dict(NEW_RANKS)
+    ranks[blocked] = 100
+    _ready_to_buy(ranks)
+    q.g.stale, q.g.pending_exit, q.g.sell_sent_at, q.g.phase = False, {}, None, "idle"
+    q.daily_check(acct, "20261120")
+    assert acct.sent == [] and q.g.sell_sent_at is None and blocked in q.g.pending_exit
+    q.try_buy(acct)
+    assert "委托没有报到账户" not in capsys.readouterr().out
+    assert [a[3] for a in acct.sent] == ["600009.SH"], "跌停那只仍算持仓，补 1 只到 10 只"
+
+
+def test_restart_does_not_rebuy_orders_filled_but_not_yet_in_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """买单已成交、持仓回报还没到时重启：不能把同一批再买一遍"""
+    bought = [f"60{i:04d}.SH" for i in range(6)]
+    acct = _Account(HELD_1106[3:], [_Account.order(c, q.ORDER_FILLED, False) for c in bought])
+    acct.install(monkeypatch)
+    _ready_to_buy(NEW_RANKS)
+    q.g.sell_sent_at = None
+    q.try_buy(acct)
+    assert acct.sent == []
+
+
+def test_rejected_buy_moves_on_to_next_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """今天买单被拒的股票，重启补仓时顺延下一名，不重复下"""
+    acct = _Account(HELD_1106[3:], [_Account.order("600000.SH", 57, False)])
+    acct.install(monkeypatch)
+    _ready_to_buy(NEW_RANKS)
+    q.g.sell_sent_at = None
+    q.try_buy(acct)
+    assert [a[3] for a in acct.sent] == [f"60{i:04d}.SH" for i in range(1, 7)]
 
 
 def test_drop_limit_and_plan_sells_full_switch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,7 +530,7 @@ def test_full_switch_day_sells_all_old_then_buys_ten(monkeypatch: pytest.MonkeyP
     assert "一次换仓" in capsys.readouterr().out
 
     acct.positions, acct.orders = [], [_Account.order(c, q.ORDER_FILLED, True) for c in HELD_1106]
-    q.g.sell_sent_at = dt.datetime.now() - dt.timedelta(seconds=180)
+    q.g.sell_sent_at, q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=180), _settled()
     q.try_buy(acct)
     buys = [a[3] for a in acct.sent if a[0] == 23]
     assert buys == [f"60{i:04d}.SH" for i in range(10)], "卖完后从榜单第 1 名往下买满 10 只"
@@ -507,15 +571,15 @@ def test_restart_waits_for_sells_still_open(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_protective_prices_stay_inside_price_band() -> None:
-    assert q.buy_limit(10.00, 9.99, 11.0) == 10.18, "卖一低于最新价时按卖一算，10.20 会超出 9.99 的 102%"
-    assert q.buy_limit(5.27, 5.28, 5.79) == 5.38
-    assert q.buy_limit(5.00, 5.00, 0) == 5.10, "浮点误差不能把 5.10 取成 5.09"
-    assert q.buy_limit(10.70, 10.70, 10.90) == 10.90, "不超过涨停价"
-    assert q.buy_limit(10.00, 0.0, 0) == 10.20, "没有卖一用最新价"
-    assert q.sell_limit(10.00, 10.05, 9.0) == 9.85, "买一高于最新价时按买一算，9.80 会低于 10.05 的 98%"
-    assert q.sell_limit(5.00, 5.00, 0) == 4.90, "浮点误差不能把 4.90 取成 4.91"
-    assert q.sell_limit(9.20, 9.20, 9.10) == 9.10, "不低于跌停价"
-    assert q.sell_limit(10.00, 0.0, 0) == 9.80, "没有买一用最新价"
+    assert q.buy_limit(10.00, 9.99, 11.0) == 10.08, "卖一低于最新价时按卖一算"
+    assert q.buy_limit(5.27, 5.28, 5.79) == 5.33
+    assert q.buy_limit(5.00, 5.00, 0) == 5.05, "浮点误差不能把 5.05 取成 5.04"
+    assert q.buy_limit(10.70, 10.70, 10.75) == 10.75, "不超过涨停价"
+    assert q.buy_limit(10.00, 0.0, 0) == 10.10, "没有卖一用最新价"
+    assert q.sell_limit(10.00, 10.05, 9.0) == 9.95, "买一高于最新价时按买一算"
+    assert q.sell_limit(5.00, 5.00, 0) == 4.95, "浮点误差不能把 4.95 取成 4.96"
+    assert q.sell_limit(9.20, 9.20, 9.15) == 9.15, "不低于跌停价"
+    assert q.sell_limit(10.00, 0.0, 0) == 9.90, "没有买一用最新价"
     for cents in range(100, 20000, 7):
         ask = cents / 100
         buy, sell = q.buy_limit(ask, ask, 0), q.sell_limit(ask, ask, 0)
@@ -533,7 +597,7 @@ def test_orders_use_best_ask_and_bid(monkeypatch: pytest.MonkeyPatch) -> None:
     _ready_to_buy(NEW_RANKS)
     q.g.sell_sent_at = None
     q.try_buy(acct)
-    assert acct.sent and all(a[5] == 10.18 for a in acct.sent), "9.99 × 1.02 向下取整"
+    assert acct.sent and all(a[5] == 10.08 for a in acct.sent), "9.99 × 1.01 向下取整"
     acct.get_full_tick = lambda codes: dict((c, {"lastPrice": 10.0, "volume": 1, "askPrice": [], "bidPrice": None}) for c in codes)
     assert q.ticks(acct, ["600000.SH"])["600000.SH"][4:] == (0.0, 0.0)
 

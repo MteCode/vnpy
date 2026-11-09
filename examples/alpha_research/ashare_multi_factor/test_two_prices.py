@@ -190,6 +190,38 @@ def test_open_stop_loss_schedules_refill() -> None:
     assert obj.refill_at == 7
 
 
+@pytest.mark.parametrize("mode,refill_at,bar_count,expected", [
+    (0, 7, 7, 0),       # 不启用
+    (1, 7, 7, 1),       # 止损止盈的第二天补
+    (1, 7, 8, 0),       # 其余日子不补
+    (2, -1, 8, 1),      # 每天都查（execute_buy 持仓满时什么也不做）
+])
+def test_refill_after_exit_modes(mode: int, refill_at: int, bar_count: int, expected: int) -> None:
+    """非调仓日收盘：refill_after_exit 决定要不要补仓"""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    calls = []
+    obj = make_strategy()
+    obj.refill_after_exit, obj.refill_at, obj.bar_count, obj.rebalance_days, obj.pending_buy = mode, refill_at, bar_count, 5, False
+    if bar_count % 5 == 0:
+        raise AssertionError("这个测试只看非调仓日")
+    obj.exit_at_open, obj.opened, obj.exit_symbols, obj.price_add, obj.market_rets = 1, True, set(), 0.02, []
+    obj.pos_data, obj.holding_days, obj.peak_prices = {}, defaultdict(int), {}
+    obj.risk = SimpleNamespace(update=lambda value: None, should_liquidate=lambda: False)
+    obj.get_portfolio_value = lambda: 200_000.0
+    obj.get_signal = lambda: pl.DataFrame({"vt_symbol": ["600519.SSE"], "signal": [1.0]})
+    obj.sync_targets = lambda: None
+    obj.apply_exits = lambda bars: None
+    obj.execute_trading = lambda bars, price_add: None
+    obj.execute_buy = lambda bars, signal: calls.append(1)
+
+    obj.on_bars({})
+    assert len(calls) == expected
+
+
 def test_open_stop_loss_sees_order_sent_through_engine() -> None:
     """
     同上，但卖单真的经回测引擎发出：引擎要在发单时就回报给策略，开盘止损才查得到

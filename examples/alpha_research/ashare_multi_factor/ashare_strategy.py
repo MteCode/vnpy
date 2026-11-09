@@ -83,7 +83,8 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     hold_days: int = 0
     hold_floor: float = -0.05
     # 止损/止盈卖出后次日就用腾出的现金补仓（默认等到下一个调仓日；2024-01 实测止损后
-    # 空仓两天错过反弹、再在调仓日一次满仓买回）。0 为不启用
+    # 空仓两天错过反弹、再在调仓日一次满仓买回）。0 为不启用；1 = 只在止损止盈后的第二天补；
+    # 2 = 每天只要持仓不足目标只数就补（与 QMT 实盘一致：实盘不记昨天卖过什么，开盘按账户持仓数补）
     refill_after_exit: int = 0
     # 止损止盈的判断时点。1 = 用当天开盘价判断、当天开盘卖出，与实盘 09:31 用最新价检查一致
     # （开盘价 09:30 即可知，不是未来函数；需配合 AShareBacktestingEngine 的开盘回调）；
@@ -195,7 +196,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 elif self.pending_buy:
                     # 调仓次日，卖单已撮合、现金确定，此时才买
                     self.execute_buy(bars, signal)
-                elif self.refill_after_exit and self.bar_count == self.refill_at:
+                elif self.refill_after_exit == 2 or (self.refill_after_exit and self.bar_count == self.refill_at):
                     self.execute_buy(bars, signal)
 
                 # 个股止损、止盈每日检查，优先级高于调仓（开盘口径时已在 on_open 里做过）

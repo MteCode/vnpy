@@ -16,7 +16,9 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 交易：每天 09:31 检查一次（与本地实盘相同）：
       - 持仓 ST：当天卖出
       - 止损：最新价 ≤ 成本 × (1 + STOP_LOSS) 卖出
-      - 止盈：最新价 ≥ 成本 × (1 + TAKE_PROFIT) 卖出，REENTRY_DAYS 个交易日内不买回
+      - 止盈：最新价 ≥ 成本 × (1 + TAKE_PROFIT) 卖出
+      - 补仓：非调仓日 09:31 持仓不足目标只数的，按排名补满（止损止盈卖掉的第二天补上；当天新卖出的再过一天补）。
+        当天卖掉的当天不买回，第二天排名还靠前可以再买
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
         卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的仍算持仓，持仓不超过 TOP_K 只）按排名补足到 TOP_K 只，
         单只 = min(资金 × 95% / 10, 资金 × 15%)；FULL_SWITCH_DAY 当天不限 N_DROP（2026-11-13 一次换成两段式选股）
@@ -31,7 +33,7 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 与本地版的差异（没有文件可存状态）
 --------------------------------
 - 调仓日按交易日历推算：从 REBALANCE_ANCHOR 起每 REBALANCE_DAYS 个交易日一次
-- "止盈后不买回"名单、"已触发待卖"名单只存在内存里，重启 QMT 策略会清空
+- "已触发待卖"名单只存在内存里，重启 QMT 策略会清空（第二天按价格重新判断）
 - 账户里的主板、创业板个股都视为本策略持仓（QMT 持仓不区分策略）；ETF、可转债、科创板等持仓不碰
 
 使用
@@ -74,7 +76,6 @@ MAX_WEIGHT = 0.15
 MIN_ORDER_VALUE = 10000.0
 STOP_LOSS = -0.08
 TAKE_PROFIT = 0.25
-REENTRY_DAYS = 10
 PRICE_ADD = 0.01                   # 保护限价：买 = 卖一 +1%、卖 = 买一 -1%。价格笼子是 ±2%，取中间：报单到达时盘口上下变动 1% 以内都在笼子里且能成交。交易所按盘口价成交，不是按限价
 CHECK_TIME = "0931"                # 每天检查时点
 CHECK_DEADLINE = "1000"            # 过了这个时点才启动、今天还没下过单的，当天不再检查（防止盘中重启重复调仓）
@@ -483,6 +484,11 @@ def buy_count(count, holdings, selling, buying):
     return max(0, count - len(kept) - len(pending))
 
 
+def refill_count(capital, held):
+    """非调仓日要补几只：开盘时持仓比目标只数少几只。今天新卖出的不算（第二天再补，与回测一致）"""
+    return max(0, position_plan(capital)[0] - held) if capital > 0 else 0
+
+
 def drop_limit(day):
     """day 这天调仓最多淘汰几只：FULL_SWITCH_DAY 当天不限（None），其余 N_DROP"""
     return None if day and day == FULL_SWITCH_DAY else N_DROP
@@ -647,7 +653,7 @@ def init(ContextInfo):
     g.sell_sent_at = None
     g.sells_done_at = None        # 第一次看到卖单全部完结的时刻
     g.rebalance_today = False
-    g.tp_blocked = {}             # {代码: 剩余交易日}
+    g.refill_limit = None         # 非调仓日补仓最多买几只；None = 不限（调仓日、空仓建仓）
     g.pending_exit = {}           # {代码: 原因}，跌停/停牌没卖掉的，次日继续
     g.planned_sells = set()       # 空跑时当作已卖出，用来算补仓数量
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
@@ -713,13 +719,12 @@ def handlebar(ContextInfo):
 
 
 def new_day(ContextInfo, today):
-    if g.day and today in trading_days(ContextInfo):           # 止盈禁买按交易日数，节假日不减
-        g.tp_blocked = dict((c, n - 1) for c, n in g.tp_blocked.items() if n > 1)
     g.day = today
     g.ranks = {}
     g.phase = "idle"
     g.sell_sent_at = None
     g.sells_done_at = None
+    g.refill_limit = None
     g.planned_sells = set()
     g.signal_tried = ""
     g.order_check_at = None
@@ -1009,7 +1014,7 @@ def preview_rebalance(ContextInfo, ranks, signal_day, title, n_drop=N_DROP):
     for c in sorted(ranks, key=lambda c: ranks[c]):
         if len(buys) >= need:
             break
-        if c not in holdings and g.tp_blocked.get(c, 0) <= 0 and not is_st_name(ContextInfo.get_stock_name(c)):
+        if c not in holdings and not is_st_name(ContextInfo.get_stock_name(c)):
             buys.append(c)
     print("  预计卖出 %d 只，买入 %d 只（停牌、涨停、买不起一手的顺延下一名）：" % (len(sells), len(buys)))
     for c in buys:
@@ -1044,8 +1049,9 @@ def order(ContextInfo, code, side, volume, price, reason, last=0.0):
 
 
 def daily_check(ContextInfo, today):
-    """09:31：ST、止损、止盈每天查；调仓日加上淘汰卖出，卖单成交后再买"""
+    """09:31：ST、止损、止盈每天查；调仓日加上淘汰卖出，卖单成交后再买；其余日子持仓不足目标只数时按排名补满"""
     g.phase = "checked"
+    g.refill_limit = None
     if not g.ranks:
         g.stale = True
         print("[%s] 警告：到 %s 还没算出信号，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, CHECK_TIME))
@@ -1070,8 +1076,6 @@ def daily_check(ContextInfo, today):
             continue
         order(ContextInfo, code, "卖", can_sell, sell_limit(price, bid, down), reason, price)
         g.planned_sells.add(code)
-        if reason == "止盈":
-            g.tp_blocked[code] = REENTRY_DAYS
 
     g.sell_sent_at = _dt.datetime.now() if g.planned_sells else None   # 跌停、停牌的没发单，不用等，也不算"没报到账户"
     if g.rebalance_today:
@@ -1082,13 +1086,18 @@ def daily_check(ContextInfo, today):
         g.rebalance_today = True
         note = "空仓，今天建仓"
     else:
-        note = "今天不调仓，" + rebalance_note(days, today)
+        g.refill_limit = 0 if g.stale else refill_count(get_capital()[0], len(holdings))
+        if g.refill_limit:
+            g.rebalance_today = True
+            note = "今天不调仓，开盘持仓不足，按排名补 %d 只" % g.refill_limit
+        else:
+            note = "今天不调仓，" + rebalance_note(days, today)
     print("[%s] %s：持仓 %d 只，卖出 %d 只。%s" % (STRATEGY_NAME, today, len(holdings), len(sells), note))
 
 
 def try_buy(ContextInfo):
     """
-    调仓日：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只
+    调仓日、非调仓日补仓：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只（非调仓日最多 g.refill_limit 只）
 
     等满还没成交的卖单仍算持仓：那只股票还在账户里，再买就超过 TOP_K 只和资金上限
     （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的不买回，今天下过买单的（含废单）不重复下
@@ -1124,12 +1133,13 @@ def try_buy(ContextInfo):
     if stuck:
         print("[%s] 卖单等到现在还没成交：%s，仍算持仓（持仓不超过 %d 只）" % (STRATEGY_NAME, " ".join(stuck), count))
     need = buy_count(count, holdings, selling, buying)
+    if g.refill_limit is not None:
+        need = min(need, g.refill_limit)                           # 今天新卖出的第二天再补
     if need <= 0:
         return
 
     candidates = [c for c in sorted(g.ranks, key=lambda c: g.ranks[c])
-                  if c not in holdings and c not in buys_today and c not in sells_today and c not in g.planned_sells
-                  and g.tp_blocked.get(c, 0) <= 0][: need * 5]
+                  if c not in holdings and c not in buys_today and c not in sells_today and c not in g.planned_sells][: need * 5]
     q = ticks(ContextInfo, candidates)
     bought = 0
     for code in candidates:

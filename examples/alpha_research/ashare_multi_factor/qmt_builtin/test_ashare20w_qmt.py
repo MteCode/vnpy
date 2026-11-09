@@ -361,7 +361,7 @@ HELD_1106 = ["600182.SH", "002527.SZ", "300777.SZ", "002892.SZ", "301622.SZ", "6
 
 def _ready_to_buy(ranks, planned=()):
     q.g.ranks = ranks
-    q.g.tp_blocked, q.g.planned_sells = {}, set(planned)
+    q.g.refill_limit, q.g.planned_sells = None, set(planned)
     q.g.phase, q.g.rebalance_today, q.g.order_check_at, q.g.sells_done_at = "checked", True, None, None
 
 
@@ -575,7 +575,7 @@ def _handlebar_account(monkeypatch: pytest.MonkeyPatch, now, calendar: list[str]
     calls = []
     monkeypatch.setattr(q, "daily_check", lambda ctx, today: calls.append(today))
     q.g.disabled, q.g.day, q.g.ranks, q.g.signal_tried, q.g.order_check_at = False, "", {"600000.SH": 0}, "", None
-    q.g.phase, q.g.tp_blocked = "idle", {}
+    q.g.phase = "idle"
     return types.SimpleNamespace(acct=acct, calls=calls)
 
 
@@ -605,14 +605,131 @@ def test_trading_day_still_runs_the_check(monkeypatch: pytest.MonkeyPatch) -> No
     assert h.calls == ["20261109"]
 
 
-def test_tp_block_counts_trading_days_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261106", "20261109"])
-    q.g.day, q.g.tp_blocked = "20261106", {"600000.SH": 5}
-    q.new_day(None, "20261102")                                # 不在日历里：不减
-    assert q.g.tp_blocked == {"600000.SH": 5}
-    q.g.day = "20261106"
-    q.new_day(None, "20261109")
-    assert q.g.tp_blocked == {"600000.SH": 4}
+def _refill_account(monkeypatch: pytest.MonkeyPatch, held, today="20261110"):
+    """非调仓日 09:31：持仓 held，成本和现价都是 10 元，不触发止损止盈"""
+    acct = _Account(held, price=10.0)
+    acct.install(monkeypatch)
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: [today])
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: False)
+    _ready_to_buy(NEW_RANKS)
+    q.g.stale, q.g.pending_exit, q.g.sell_sent_at, q.g.phase, q.g.rebalance_today = False, {}, None, "idle", False
+    return acct
+
+
+def _set_prices(acct, prices):
+    """个别股票换现价，其余 10 元"""
+    acct.get_full_tick = lambda codes: dict((c, {"lastPrice": prices.get(c, 10.0), "volume": 1}) for c in codes)
+
+
+FULL_NINE = [f"00{i:04d}.SZ" for i in range(1, 10)]
+
+
+def test_refill_count() -> None:
+    assert q.refill_count(200000.0, 7) == 3
+    assert q.refill_count(200000.0, 10) == 0
+    assert q.refill_count(200000.0, 12) == 0, "多于目标只数：不补，也不能是负数"
+    assert q.refill_count(0.0, 0) == 0, "资金取不到：不补"
+
+
+def test_refill_buys_by_rank_on_ordinary_day(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """非调仓日开盘持仓 7 只：不按排名卖，按排名补 3 只到 10 只"""
+    acct = _refill_account(monkeypatch, HELD_1106)
+    q.daily_check(acct, "20261110")
+    assert acct.sent == [] and q.g.rebalance_today and q.g.refill_limit == 3
+    assert "按排名补 3 只" in capsys.readouterr().out
+    q.try_buy(acct)
+    assert [(a[0], a[3]) for a in acct.sent] == [(23, "600000.SH"), (23, "600001.SH"), (23, "600002.SH")]
+    assert q.g.phase == "bought", "只补一次，后面的 tick 不再进来"
+
+
+def test_no_refill_when_holdings_are_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _refill_account(monkeypatch, FULL_NINE + ["000010.SZ"])
+    q.daily_check(acct, "20261110")
+    assert acct.sent == [] and not q.g.rebalance_today and q.g.refill_limit == 0
+
+
+def test_no_refill_without_valid_signal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """日线不全、信号没算出来：只查止损止盈，不补仓"""
+    acct = _refill_account(monkeypatch, HELD_1106)
+    q.g.stale = True
+    q.daily_check(acct, "20261110")
+    assert acct.sent == [] and not q.g.rebalance_today
+
+    acct = _refill_account(monkeypatch, HELD_1106)
+    q.g.ranks = {}
+    q.daily_check(acct, "20261110")
+    assert acct.sent == [] and not q.g.rebalance_today
+
+
+def test_exit_is_refilled_next_day_and_top_ranked_name_can_come_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """第 1 天开盘 10 只、1 只止损：当天不补。第 2 天开盘 9 只：补 1 只；止损那只排名还在最前，没有禁买，可以买回"""
+    stopped = "600000.SH"
+    acct = _refill_account(monkeypatch, [stopped] + FULL_NINE)
+    _set_prices(acct, {stopped: 9.0})
+    q.daily_check(acct, "20261110")
+    assert [(a[0], a[3]) for a in acct.sent] == [(24, stopped)] and not q.g.rebalance_today, "开盘 10 只，今天不补"
+
+    acct.positions, acct.orders, acct.sent = acct.positions[1:], [], []
+    _set_prices(acct, {})
+    q.new_day(acct, "20261111")
+    _ready_to_buy(NEW_RANKS)
+    q.g.phase, q.g.rebalance_today = "idle", False
+    q.daily_check(acct, "20261111")
+    assert q.g.refill_limit == 1 and q.g.sell_sent_at is None
+    q.try_buy(acct)
+    assert [(a[0], a[3]) for a in acct.sent] == [(23, stopped)]
+
+
+def test_take_profit_has_no_reentry_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    """止盈卖出后不进任何禁买名单"""
+    won = "600000.SH"
+    acct = _refill_account(monkeypatch, [won] + FULL_NINE)
+    _set_prices(acct, {won: 12.6})
+    q.daily_check(acct, "20261110")
+    assert [(a[0], a[3]) for a in acct.sent] == [(24, won)]
+    assert not hasattr(q, "REENTRY_DAYS") and not hasattr(q.g, "tp_blocked")
+
+
+def test_refill_day_new_exit_waits_for_sell_and_is_filled_tomorrow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """开盘 8 只、今天又止损 1 只：先等卖单；只补开盘就空着的 2 只，今天卖的第二天再补，也不买回"""
+    import datetime as dt
+
+    stopped = "600000.SH"
+    acct = _refill_account(monkeypatch, [stopped] + FULL_NINE[:7])
+    _set_prices(acct, {stopped: 9.0})
+    q.daily_check(acct, "20261110")
+    assert [(a[0], a[3]) for a in acct.sent] == [(24, stopped)] and q.g.refill_limit == 2 and q.g.sell_sent_at
+
+    acct.orders = [_Account.order(stopped, 50, True)]
+    q.try_buy(acct)
+    assert len(acct.sent) == 1 and q.g.phase == "checked", "卖单没完结：先不买"
+
+    acct.positions, acct.orders = acct.positions[1:], [_Account.order(stopped, q.ORDER_FILLED, True)]
+    q.g.sell_sent_at, q.g.sells_done_at = dt.datetime.now() - dt.timedelta(seconds=30), _settled()
+    q.try_buy(acct)
+    assert [a[3] for a in acct.sent if a[0] == 23] == ["600001.SH", "600002.SH"]
+
+
+def test_refill_day_sells_not_routed_stops_buying(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """补仓日的卖单没报到账户：报警，今天不再下单"""
+    stopped = "600000.SH"
+    acct = _refill_account(monkeypatch, [stopped] + FULL_NINE[:7])
+    _set_prices(acct, {stopped: 9.0})
+    q.daily_check(acct, "20261110")
+    q.g.sells_done_at = _settled()
+    q.try_buy(acct)
+    assert [a[0] for a in acct.sent] == [24] and q.g.phase == "bought" and "委托没有报到账户" in capsys.readouterr().out
+
+
+def test_refill_limit_does_not_leak_to_next_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    q.g.day, q.g.refill_limit = "20261110", 2
+    q.new_day(None, "20261111")
+    assert q.g.refill_limit is None, "第二天调仓日要能补满，不受昨天的上限限制"
+
+    acct = _full_switch_account(monkeypatch, "20261113")
+    q.g.refill_limit = 2
+    q.daily_check(acct, "20261113")
+    assert q.g.refill_limit is None
 
 
 def test_restart_waits_for_sells_still_open(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -670,7 +787,7 @@ def test_restart_on_rebalance_day_only_buys_shortfall(monkeypatch: pytest.Monkey
     monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261106"])
     monkeypatch.setattr(q, "is_rebalance_day", lambda days, today: True)
     q.g.ranks = dict((f"60{i:04d}.SH", i) for i in range(20))
-    q.g.tp_blocked, q.g.planned_sells, q.g.stale = {}, set(), False
+    q.g.refill_limit, q.g.planned_sells, q.g.stale = None, set(), False
 
     q.resume_today(acct, "20261106", q.CATCHUP_DEADLINE[:2] + "00")
     assert q.g.phase == "checked" and q.g.rebalance_today and q.g.sell_sent_at is None
@@ -722,7 +839,7 @@ def test_preview_rebalance(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     ranks = {"000001.SZ": 0, "000002.SZ": 1, "603977.SH": 2, "600000.SH": 3, "600001.SH": 4,
              "002892.SZ": 30, "300777.SZ": 40, "600182.SH": 5}
     ranks.update((f"60{i:04d}.SH", 10 + i) for i in range(10))
-    q.g.tp_blocked, q.g.ranks = {}, {"keep": 1}
+    q.g.ranks = {"keep": 1}
     q.preview_rebalance(Ctx(), ranks, "20261105", "预览")
     out = capsys.readouterr().out
     assert "600182.SH 名600  名次 6" in out and "卖（止损）" in out

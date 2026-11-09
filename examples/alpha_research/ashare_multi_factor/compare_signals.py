@@ -60,6 +60,10 @@ def parse_args() -> argparse.Namespace:
              "在默认值或 --gui-params 的基础上再覆盖"
     )
     parser.add_argument(
+        "--strategy", choices=["default", "daily_topk"], default="default",
+        help="daily_topk：每天按排名换股，没有固定调仓日（daily_topk_strategy.py）"
+    )
+    parser.add_argument(
         "--gui-params", action="store_true",
         help="用回测界面上次保存的组合与风控参数，而不是策略类默认值。"
              "两边参数不同时结果可以差很多，对不上时先用它核对"
@@ -150,16 +154,16 @@ GUI_PARAM_KEYS: list[str] = [
 ]
 
 
-def parse_overrides(items: list[str]) -> dict:
+def parse_overrides(items: list[str], strategy_class: type = AShareMultiFactorStrategy) -> dict:
     """--set key=value 解析成参数字典，数值按策略类默认值的类型转换"""
     out: dict = {}
 
     for item in items:
         key, _, raw = item.partition("=")
-        if not hasattr(AShareMultiFactorStrategy, key):
+        if not hasattr(strategy_class, key):
             raise SystemExit(f"策略没有参数 {key}")
 
-        default = getattr(AShareMultiFactorStrategy, key)
+        default = getattr(strategy_class, key)
         out[key] = type(default)(float(raw)) if isinstance(default, (int, float)) else raw
 
     return out
@@ -183,6 +187,7 @@ def run_one(
     setting: dict | None = None,
     report_dir: str = "",
     report_params: dict | None = None,
+    strategy_class: type = AShareMultiFactorStrategy,
 ) -> dict:
     """回测一份信号。setting 为空时用策略类默认参数"""
     # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
@@ -197,7 +202,7 @@ def run_one(
         capital=capital,
         annual_days=242,
     )
-    engine.add_strategy(AShareMultiFactorStrategy, setting or {}, signal)
+    engine.add_strategy(strategy_class, setting or {}, signal)
 
     engine.load_data()
     engine.run_backtesting()
@@ -333,9 +338,14 @@ def main() -> int:
         vt_symbols = filter_boards(vt_symbols, exclude)
     logger.info(f"股票池 {len(vt_symbols)} 只")
 
+    strategy_class: type = AShareMultiFactorStrategy
+    if args.strategy == "daily_topk":
+        from daily_topk_strategy import DailyTopKStrategy
+        strategy_class = DailyTopKStrategy
+
     setting: dict = load_gui_params() if args.gui_params else {}
-    setting.update(parse_overrides(args.set))
-    used: dict = {k: setting.get(k, getattr(AShareMultiFactorStrategy, k))
+    setting.update(parse_overrides(args.set, strategy_class))
+    used: dict = {k: setting.get(k, getattr(strategy_class, k))
                   for k in dict.fromkeys(GUI_PARAM_KEYS + list(setting))}
     logger.info(f"策略参数（{'回测界面' if args.gui_params else '策略类默认值'}）：{used}")
 
@@ -349,6 +359,7 @@ def main() -> int:
             report_dir=args.report_dir,
             report_params={"信号": name, "区间": f"{start} ~ {end}", "初始资金": args.capital,
                            "股票池": args.universe, "排除板块": args.exclude_boards, **used},
+            strategy_class=strategy_class,
         ))
 
     bench: dict = load_benchmark(lab, args.benchmark, start, end)

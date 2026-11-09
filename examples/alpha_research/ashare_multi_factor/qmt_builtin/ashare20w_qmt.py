@@ -681,6 +681,8 @@ def handlebar(ContextInfo):
     if g.disabled or not ContextInfo.is_last_bar():
         return
     now = _dt.datetime.now()
+    if now.weekday() >= 5:             # QMT 周末也可能推行情触发 handlebar（2026-11-08 周日 22:00 实测）：不算信号、不检查、不下单
+        return
     today = now.strftime("%Y%m%d")
     hhmm = now.strftime("%H%M")
 
@@ -696,7 +698,10 @@ def handlebar(ContextInfo):
         compute_signal(ContextInfo, today)
 
     if g.phase == "idle" and hhmm >= CHECK_TIME:
-        if ordered_today():
+        if today not in trading_days(ContextInfo):
+            g.phase = "bought"
+            print("[%s] QMT 交易日历里没有今天 %s，按非交易日处理，今天不检查、不下单" % (STRATEGY_NAME, today))
+        elif ordered_today():
             resume_today(ContextInfo, today, hhmm)
         elif hhmm >= CHECK_DEADLINE:
             g.phase = "bought"
@@ -708,7 +713,7 @@ def handlebar(ContextInfo):
 
 
 def new_day(ContextInfo, today):
-    if g.day:
+    if g.day and today in trading_days(ContextInfo):           # 止盈禁买按交易日数，节假日不减
         g.tp_blocked = dict((c, n - 1) for c, n in g.tp_blocked.items() if n > 1)
     g.day = today
     g.ranks = {}
@@ -1045,8 +1050,6 @@ def daily_check(ContextInfo, today):
         g.stale = True
         print("[%s] 警告：到 %s 还没算出信号，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, CHECK_TIME))
     days = trading_days(ContextInfo)
-    if today not in days:
-        print("[%s] 警告：QMT 交易日历里没有今天 %s，判断不了调仓日，今天不调仓" % (STRATEGY_NAME, today))
     scheduled = is_rebalance_day(days, today)
     g.rebalance_today = scheduled and not g.stale
     holdings = get_holdings(ContextInfo)

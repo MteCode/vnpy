@@ -175,6 +175,21 @@ def test_open_stop_loss_skips_volume_already_being_sold() -> None:
     assert sent == [("600519.SSE", 200.0)]
 
 
+def test_open_stop_loss_schedules_refill() -> None:
+    """refill_after_exit：开盘止损后，当天收盘补仓（原来开盘口径下这个开关不生效）"""
+    from collections import defaultdict
+
+    obj = make_strategy()
+    obj.exit_at_open, obj.price_add, obj.refill_after_exit, obj.bar_count, obj.refill_at = 1, 0.02, 1, 7, -1
+    obj.exit_symbols, obj.orders, obj.active_orderids = set(), {}, set()
+    obj.pos_data = defaultdict(float, {"600519.SSE": 600.0})
+    obj.check_stop_loss = lambda bars, field: obj.exit_symbols.add("600519.SSE")
+    obj.check_take_profit = lambda bars, field: None
+    obj.sell = lambda vt, price, volume: None
+    obj.on_open({"600519.SSE": make_bar(REAL_PRICE)})
+    assert obj.refill_at == 7
+
+
 def test_open_stop_loss_sees_order_sent_through_engine() -> None:
     """
     同上，但卖单真的经回测引擎发出：引擎要在发单时就回报给策略，开盘止损才查得到

@@ -556,6 +556,65 @@ def test_other_rebalance_days_keep_the_limit(monkeypatch: pytest.MonkeyPatch) ->
     assert sorted(a[3] for a in acct.sent if a[0] == 24) == sorted(HELD_1106[-2:]), "11-20 起恢复每次最多 2 只，先卖最差的"
 
 
+def _handlebar_account(monkeypatch: pytest.MonkeyPatch, now, calendar: list[str]):
+    """驱动 handlebar：固定当前时间和交易日历，记录有没有进到每日检查"""
+    import datetime as dt
+    import types
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    acct = _Account(HELD_1106, price=10.0)
+    acct.install(monkeypatch)
+    acct.is_last_bar = lambda: True
+    monkeypatch.setattr(q._dt, "datetime", Clock)
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: calendar)
+    monkeypatch.setattr(q, "compute_signal", lambda ctx, today: None)
+    calls = []
+    monkeypatch.setattr(q, "daily_check", lambda ctx, today: calls.append(today))
+    q.g.disabled, q.g.day, q.g.ranks, q.g.signal_tried, q.g.order_check_at = False, "", {"600000.SH": 0}, "", None
+    q.g.phase, q.g.tp_blocked = "idle", {}
+    return types.SimpleNamespace(acct=acct, calls=calls)
+
+
+def test_weekend_tick_does_nothing(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """周日 09:35 QMT 推了行情：不换日、不检查、不下单"""
+    from datetime import datetime
+
+    h = _handlebar_account(monkeypatch, datetime(2026, 11, 8, 9, 35), ["20261106"])
+    q.handlebar(h.acct)
+    assert h.calls == [] and q.g.day == "" and q.g.phase == "idle" and "新交易日" not in capsys.readouterr().out
+
+
+def test_holiday_weekday_skips_the_check(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """工作日但日历里没有今天（节假日）：今天不检查、不下单"""
+    from datetime import datetime
+
+    h = _handlebar_account(monkeypatch, datetime(2026, 10, 2, 9, 35), ["20260930"])
+    q.handlebar(h.acct)
+    assert h.calls == [] and q.g.phase == "bought" and "按非交易日处理" in capsys.readouterr().out
+
+
+def test_trading_day_still_runs_the_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime
+
+    h = _handlebar_account(monkeypatch, datetime(2026, 11, 9, 9, 31, 5), ["20261106", "20261109"])
+    q.handlebar(h.acct)
+    assert h.calls == ["20261109"]
+
+
+def test_tp_block_counts_trading_days_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: ["20261106", "20261109"])
+    q.g.day, q.g.tp_blocked = "20261106", {"600000.SH": 5}
+    q.new_day(None, "20261102")                                # 不在日历里：不减
+    assert q.g.tp_blocked == {"600000.SH": 5}
+    q.g.day = "20261106"
+    q.new_day(None, "20261109")
+    assert q.g.tp_blocked == {"600000.SH": 4}
+
+
 def test_restart_waits_for_sells_still_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """调仓日重启时重启前的卖单还没完结：和正常调仓一样等，不立刻买"""
     acct = _Account(HELD_1106, [_Account.order(HELD_1106[0], 50, True)])

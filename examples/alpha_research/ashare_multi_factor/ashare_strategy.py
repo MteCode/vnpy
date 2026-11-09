@@ -248,6 +248,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             if volume > 1e-6 and bar:
                 self.sell(vt_symbol, bar.open_price * (1 - self.price_add), volume)
 
+        if self.refill_after_exit and self.exit_symbols - before:
+            self.refill_at = self.bar_count        # 开盘卖出，当天收盘用到账现金补仓（on_bars 里判断）
+
     def pending_sell_volume(self, vt_symbol: str) -> float:
         """该股票还没成交的卖单数量"""
         total: float = 0.0

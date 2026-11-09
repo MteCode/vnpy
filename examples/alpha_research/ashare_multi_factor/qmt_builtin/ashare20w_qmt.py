@@ -18,9 +18,10 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 止损：最新价 ≤ 成本 × (1 + STOP_LOSS) 卖出
       - 止盈：最新价 ≥ 成本 × (1 + TAKE_PROFIT) 卖出，REENTRY_DAYS 个交易日内不买回
       - 调仓日（每 REBALANCE_DAYS 个交易日）：卖出已不在股票池的、排名掉出前 15 的最多 N_DROP 只，
-        卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的按已卖出算）按排名补足到 TOP_K 只，
+        卖单成交后（最多等 BUY_WAIT_SECONDS，还没成交的仍算持仓，持仓不超过 TOP_K 只）按排名补足到 TOP_K 只，
         单只 = min(资金 × 95% / 10, 资金 × 15%)
-      - 委托价是保护限价（买 = 最新价 +2%、卖 = 最新价 -2%），交易所按盘口价成交，实际成交价看 QMT「成交」
+      - 委托价是保护限价（买 = 卖一 × 1.02 向下取整到分、卖 = 买一 × 0.98 向上取整到分，不超出交易所价格笼子），
+        交易所按盘口价成交，实际成交价看 QMT「成交」
       - 调仓日盘中重启、今天已下过单的：不再卖，CATCHUP_DEADLINE 前把没买够的补上
       - 策略资金 = min(账户总资产, MAX_CAPITAL)
 预览：每天收盘后补完日线、以及调仓日 09:20，打印预计卖出、买入哪些股票（只打印，不下单）
@@ -73,7 +74,7 @@ MIN_ORDER_VALUE = 10000.0
 STOP_LOSS = -0.08
 TAKE_PROFIT = 0.25
 REENTRY_DAYS = 10
-PRICE_ADD = 0.02                   # 保护限价：买 = 最新价 +2%、卖 = 最新价 -2%，交易所按盘口价成交，不是按限价
+PRICE_ADD = 0.02                   # 保护限价：买 = 卖一 +2%、卖 = 买一 -2%（价格笼子上限），交易所按盘口价成交，不是按限价
 CHECK_TIME = "0931"                # 每天检查时点
 CHECK_DEADLINE = "1000"            # 过了这个时点才启动、今天还没下过单的，当天不再检查（防止盘中重启重复调仓）
 CATCHUP_DEADLINE = "1450"          # 调仓日重启、今天已下过单的：这个时点前把没买够的补上（只买不卖）
@@ -85,6 +86,7 @@ UPDATE_MAX_TRIES = 6               # 同一天最多试几次，之后提示手�
 BUY_WAIT_SECONDS = 600             # 卖单最长等多久再买（2026-11-06 柜台 2.5 分钟才报出、3 分钟才成交）
 CASH_SETTLE_SECONDS = 15           # 卖单成交后等资金刷新
 ACTIVE_ORDER_STATUS = (48, 49, 50, 51, 52, 55)   # 委托未完结：未报、待报、已报、已报待撤、部成待撤、部成
+ORDER_FILLED = 56                  # 委托状态：已成
 ORDER_CHECK_SECONDS = 10           # 下单后隔多久核对委托是否报到了账户
 # 两段式选股（2026-11-06 研究，见 STRATEGY.md）：现行得分排名前 POOL_KEEP、当天成交额够的股票进池子，
 # 池子里按 Amihud 非流动性（大的在前）和 20 日成交额（小的在前）的平均排名选。False 时按现行得分选（11-13 以前的选股方式）
@@ -473,7 +475,7 @@ def buy_count(count, holdings, selling, buying):
     """
     还要买几只：目标只数 -（持仓里不在卖的 + 还没进持仓的买单）
 
-    selling：今天已报卖出的代码（卖单没成交时仍在持仓里，也按卖掉算）；buying：未完结买单的代码
+    selling：今天已全部成交的卖单代码（持仓回报可能比委托回报晚几秒，还在持仓里的也按卖掉算）；buying：未完结买单的代码
     """
     kept = [c for c in holdings if c not in selling]
     pending = [c for c in buying if c not in holdings]
@@ -586,8 +588,23 @@ def bars_target_day(trading_days, today, hhmm, update_time=UPDATE_TIME):
     return past[-1] if past else ""
 
 
-def round_price(p):
-    return float(int(p * 100 + 0.5)) / 100
+def buy_limit(last, ask, up):
+    """
+    买单保护价：卖一 × (1 + PRICE_ADD) 向下取整到分，不超过涨停价；没有卖一时用最新价
+
+    交易所价格笼子：连续竞价的买入价不得高于卖一的 102%（或卖一以上 10 个价位，取高的）。
+    按最新价算的话，卖一低于最新价时会超出笼子，委托成交不了（被拒或挂着不动）
+    """
+    base = ask if ask > 0 else last
+    limit = math.floor(base * (1 + PRICE_ADD) * 100 + 1e-6) / 100
+    return min(limit, up) if up else limit
+
+
+def sell_limit(last, bid, down):
+    """卖单保护价：买一 × (1 - PRICE_ADD) 向上取整到分，不低于跌停价；没有买一时用最新价。原因同 buy_limit"""
+    base = bid if bid > 0 else last
+    limit = math.ceil(base * (1 - PRICE_ADD) * 100 - 1e-6) / 100
+    return max(limit, down) if down else limit
 
 
 # ======================================================================
@@ -725,6 +742,12 @@ def open_orders():
             for o in own_orders() if o.m_nOrderStatus in ACTIVE_ORDER_STATUS]
 
 
+def sell_orders_today():
+    """本策略今天卖单的 {代码: 委托状态}"""
+    return dict(("%s.%s" % (o.m_strInstrumentID, o.m_strExchangeID), o.m_nOrderStatus) for o in own_orders()
+                if getattr(o, "m_nOffsetFlag", None) == 49)
+
+
 def resume_today(ContextInfo, today, hhmm):
     """策略重启时今天已经下过单：不再卖出；调仓日在 CATCHUP_DEADLINE 前把没买够的补上"""
     g.phase = "bought"
@@ -735,7 +758,8 @@ def resume_today(ContextInfo, today, hhmm):
     elif hhmm >= CATCHUP_DEADLINE:
         print("[%s] 今天是调仓日，已经下过单（策略重启）；%s 之后不再补仓" % (STRATEGY_NAME, CATCHUP_DEADLINE))
     else:
-        g.phase, g.rebalance_today, g.sell_sent_at = "checked", True, None
+        waiting = any(sell for _, sell in open_orders())           # 重启前的卖单还没完结：和正常调仓一样等它
+        g.phase, g.rebalance_today, g.sell_sent_at = "checked", True, _dt.datetime.now() if waiting else None
         print("[%s] 今天是调仓日，已经下过单（策略重启）：不再卖出，只把持仓补到目标只数" % STRATEGY_NAME)
 
 
@@ -926,15 +950,24 @@ def get_capital():
     return min(value + available, MAX_CAPITAL), available
 
 
+def _first_level(levels):
+    """五档行情的第一档；没有挂单或取不到时为 0"""
+    try:
+        return float(levels[0] or 0)
+    except (TypeError, IndexError, KeyError, ValueError):
+        return 0.0
+
+
 def ticks(ContextInfo, codes):
-    """{代码: (最新价, 今日有成交, 涨停价, 跌停价)}"""
+    """{代码: (最新价, 今日有成交, 涨停价, 跌停价, 卖一, 买一)}；取不到卖一、买一时为 0"""
     out = {}
     full = ContextInfo.get_full_tick(list(codes)) if codes else {}
     for code in codes:
         t = full.get(code) or {}
         detail = ContextInfo.get_instrumentdetail(code) or {}
         out[code] = (float(t.get("lastPrice") or 0), float(t.get("volume") or 0) > 0,
-                     float(detail.get("UpStopPrice") or 0), float(detail.get("DownStopPrice") or 0))
+                     float(detail.get("UpStopPrice") or 0), float(detail.get("DownStopPrice") or 0),
+                     _first_level(t.get("askPrice")), _first_level(t.get("bidPrice")))
     return out
 
 
@@ -1017,11 +1050,11 @@ def daily_check(ContextInfo, today):
 
     for code, reason in sells.items():
         _, can_sell, _ = holdings[code]
-        price, traded, _, down = q[code]
+        price, traded, _, down, _, bid = q[code]
         if can_sell <= 0 or not traded or not price or (down and price <= down + 0.001):
             g.pending_exit[code] = reason              # 跌停、停牌、T+1：明天再卖
             continue
-        order(ContextInfo, code, "卖", can_sell, round_price(max(price * (1 - PRICE_ADD), down or 0)), reason, price)
+        order(ContextInfo, code, "卖", can_sell, sell_limit(price, bid, down), reason, price)
         g.planned_sells.add(code)
         if reason == "止盈":
             g.tp_blocked[code] = REENTRY_DAYS
@@ -1040,7 +1073,12 @@ def daily_check(ContextInfo, today):
 
 
 def try_buy(ContextInfo):
-    """调仓日：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只；没成交的卖单按已卖出算"""
+    """
+    调仓日：本策略的卖单完结（或等满 BUY_WAIT_SECONDS）后补足到 TOP_K 只
+
+    等满还没成交的卖单仍算持仓：那只股票还在账户里，再买就超过 TOP_K 只和资金上限
+    （账户可用资金远大于策略资金时，光靠可用资金拦不住）。今天卖过的股票今天不买回
+    """
     opened = open_orders()
     if g.sell_sent_at:
         waited = (_dt.datetime.now() - g.sell_sent_at).total_seconds()
@@ -1059,17 +1097,21 @@ def try_buy(ContextInfo):
         return
     count, value = position_plan(capital)
     holdings = get_holdings(ContextInfo)
-    selling = g.planned_sells | set(c for c, sell in opened if sell)
+    sells_today = sell_orders_today()
+    selling = set(c for c, status in sells_today.items() if status == ORDER_FILLED)
+    if DRY_RUN:
+        selling |= g.planned_sells                                 # 空跑没有委托，当作已卖出
     buying = set(c for c, sell in opened if not sell)
-    unfilled = sorted(selling & set(holdings))
-    if unfilled:
-        print("[%s] 卖单还没成交：%s，按已卖出计算补仓只数" % (STRATEGY_NAME, " ".join(unfilled)))
+    stuck = sorted(c for c, sell in opened if sell and c in holdings)
+    if stuck:
+        print("[%s] 卖单等到现在还没成交：%s，仍算持仓（持仓不超过 %d 只）" % (STRATEGY_NAME, " ".join(stuck), count))
     need = buy_count(count, holdings, selling, buying)
     if need <= 0:
         return
 
     candidates = [c for c in sorted(g.ranks, key=lambda c: g.ranks[c])
-                  if c not in holdings and c not in buying and g.tp_blocked.get(c, 0) <= 0][: need * 5]
+                  if c not in holdings and c not in buying and c not in sells_today and c not in g.planned_sells
+                  and g.tp_blocked.get(c, 0) <= 0][: need * 5]
     q = ticks(ContextInfo, candidates)
     bought = 0
     for code in candidates:
@@ -1077,7 +1119,7 @@ def try_buy(ContextInfo):
             break
         if is_st_name(ContextInfo.get_stock_name(code)):
             continue
-        price, traded, up, _ = q[code]
+        price, traded, up, _, ask, _ = q[code]
         if not traded or not price or (up and price >= up - 0.001):
             continue
         budget = min(value, available)
@@ -1086,7 +1128,7 @@ def try_buy(ContextInfo):
         volume = int(budget / price / 100) * 100
         if volume < 100 or price * volume < MIN_ORDER_VALUE:
             continue
-        order(ContextInfo, code, "买", volume, round_price(min(price * (1 + PRICE_ADD), up or 1e9)), "补仓", price)
+        order(ContextInfo, code, "买", volume, buy_limit(price, ask, up), "补仓", price)
         available -= price * volume * 1.0005
         bought += 1
     print("[%s] 计划买入 %d 只，报出 %d 只" % (STRATEGY_NAME, need, bought))

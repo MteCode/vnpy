@@ -19,6 +19,7 @@
 """
 
 import argparse
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -175,7 +176,9 @@ def main() -> None:
     pool: np.ndarray = pool_mask(comp, amount >= args.min_amount, args.keep)
     sig: pl.DataFrame = to_signal(two_stage(comp, pool, mats), dates, vts)
     out: Path = Path(args.lab) / "signal" / f"{args.name}.parquet"
-    sig.write_parquet(out)
+    tmp: Path = out.with_suffix(".parquet.tmp")       # 先写临时文件再改名，读的人不会读到半截
+    sig.write_parquet(tmp)
+    os.replace(tmp, out)
     log(f"信号 {args.name}（{args.source}）：{sig.height:,} 行，"
         f"{sig['datetime'].min():%Y-%m-%d} ~ {sig['datetime'].max():%Y-%m-%d}；{out}")
 

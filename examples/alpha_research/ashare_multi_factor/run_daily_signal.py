@@ -1,8 +1,9 @@
 """
 每日信号生产
 
-收盘后跑一遍：更新行情 -> 重算因子与信号 -> 校验 -> 原子替换实盘读的信号文件。
-由 run_daily_signal.bat 挂在 Windows 计划任务上，每天执行。
+收盘后跑一遍：更新行情 -> 重算因子与信号 -> 校验 -> 原子替换实盘读的信号文件
+-> 两段式信号（<name>_twostage，QMT 实盘 TWO_STAGE 的选股方式，用来与 QMT 日志核对）。
+由 run_daily_signal.bat 挂在 Windows 计划任务 AShareDailySignal 上，交易日 20:30 执行。
 
 为什么要原子替换
 ----------------
@@ -81,6 +82,9 @@ import polars as pl
 
 
 HERE: Path = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "qmt_builtin"))
+
+import ashare20w_qmt as qmt     # noqa: E402  两段式选股参数以 QMT 实盘脚本为准
 
 DEFAULT_LAB: str = r"D:\WorkSpace\alpha_lab\ashare10y_v2"
 DEFAULT_SIGNAL: str = "walkforward"
@@ -416,6 +420,25 @@ def promote(staging: Path, live: Path) -> None:
     staging.replace(live)
 
 
+def two_stage_cmd(lab: Path, signal_name: str) -> list[str]:
+    """
+    两段式信号（QMT 实盘 TWO_STAGE 的选股方式）的命令：在刚替换的信号上排雷、池内按非流动性选
+
+    参数取自 ashare20w_qmt.py（POOL_KEEP、POOL_MIN_AMOUNT、POOL_FACTORS），本地与 QMT 不会各改各的。
+    结果 <signal_name>_twostage 用来与 QMT 日志里的前 20 名核对，实盘不读它
+    """
+    return [
+        sys.executable, "two_stage_signal.py",
+        "--lab", str(lab),
+        "--source", "lab",
+        "--signal", signal_name,
+        "--keep", repr(qmt.POOL_KEEP),
+        "--min-amount", repr(qmt.POOL_MIN_AMOUNT),
+        "--factors", *[f"{name}:{sign:+g}" for name, sign in qmt.POOL_FACTORS],
+        "--name", f"{signal_name}_twostage",
+    ]
+
+
 def write_status(lab: Path, status: dict) -> None:
     """写状态文件，便于事后一眼看出任务有没有正常跑"""
     path: Path = lab / "signal" / STATUS_FILENAME
@@ -436,7 +459,7 @@ def main() -> int:
     log("=" * 60)
     log(f"每日信号生产开始，实验室 {lab}")
     log(f"日志同时写入 {log_path}")
-    log("步骤：行情更新(tushare，约2分钟) -> ST名单刷新(数秒) -> 信号重算(约75分钟) -> 校验 -> 替换")
+    log("步骤：行情更新(tushare，约2分钟) -> ST名单刷新(数秒) -> 信号重算(约75分钟) -> 校验 -> 替换 -> 两段式信号(约1分钟)")
 
     staging_name: str = f"{args.signal_name}_staging"
     staging: Path = lab / "signal" / f"{staging_name}.parquet"
@@ -466,7 +489,17 @@ def main() -> int:
     log(f"目标交易日 {target}（最后一个已收盘的交易日）")
 
     # 2. 已经是最新就不白跑一遍。周末和补跑都会落到这里
+    twostage: Path = lab / "signal" / f"{args.signal_name}_twostage.parquet"
     if live.exists() and describe_signal(live)["last_date"] == target:
+        if qmt.TWO_STAGE and not (twostage.exists() and describe_signal(twostage)["last_date"] == target):
+            log(f"信号已覆盖 {target}，只补两段式信号")
+            try:
+                status["twostage_sec"] = run_step("两段式信号", two_stage_cmd(lab, args.signal_name))
+            except Exception as e:                     # noqa: BLE001
+                status.update(ok=False, error=f"两段式信号：{e}")
+                write_status(lab, status)
+                log(f"失败：{e}")
+                return 1
         status.update(ok=True, skipped=f"信号已覆盖 {target}")
         write_status(lab, status)
         log(f"信号已覆盖 {target}，无需重算")
@@ -531,8 +564,13 @@ def main() -> int:
 
         # 7. 原子替换
         promote(staging, live)
-        status.update(ok=True)
         log(f"已替换 {live.name}，上一份备份为 {live.name}.prev")
+
+        # 8. 两段式信号（QMT 实盘用 TWO_STAGE 时）：供与 QMT 日志核对
+        if qmt.TWO_STAGE:
+            status["twostage_sec"] = run_step("两段式信号", two_stage_cmd(lab, args.signal_name))
+            log(f"两段式信号已写入 {twostage.name}")
+        status.update(ok=True)
 
     except Exception as e:                             # noqa: BLE001
         status.update(ok=False, error=str(e))

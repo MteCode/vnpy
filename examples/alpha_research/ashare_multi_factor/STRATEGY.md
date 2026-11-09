@@ -1,8 +1,9 @@
 # A 股多因子策略说明（ashare20w）
 
-> 最后更新：2026-10-22
+> 最后更新：2026-11-09
 > 代码位置：`examples/alpha_research/ashare_multi_factor/`
-> 实盘：vnpy 组合策略 `ashare20w`（`live_strategy.py`），miniQMT 模拟账户，策略资金上限 20 万
+> 实盘：大 QMT 内置 Python 版 `qmt_builtin/ashare20w_qmt.py`（miniQMT 2026-10-26 起停用），策略资金上限 20 万。
+> **2026-11-13 调仓日起改为两段式选股**（`TWO_STAGE = True`）：43 因子模型只用来排雷，池内按非流动性选，见第九节
 
 ---
 
@@ -180,7 +181,7 @@ S(s, t) = Σ_i IC(i) · r(i, s, t) / Σ_i |IC(i)|
 
 ## 四、每日流程
 
-### 收盘后 20:30 以后（`run_daily_signal.bat`；Windows 定时任务 `AShareDailySignal` 2026-10-28 起停用）
+### 收盘后 20:30（`run_daily_signal.bat`；Windows 定时任务 `AShareDailySignal`，2026-10-28 停用，11-09 起每天 20:30 恢复）
 
 > 2026-11-06 起行情来源由 miniQMT 改为 tushare，本地信号用于研究和核对 QMT 内置版，实盘不读它。
 
@@ -190,6 +191,7 @@ S(s, t) = Σ_i IC(i) · r(i, s, t) / Σ_i |IC(i)|
 4. **信号重算**：计算 43 个因子 → 剔除 ST → 按年滚动打分，约 75~90 分钟。多进程失败时自动改用单进程重试
 5. **校验**：日期是否为目标交易日、股票数 ≥ 3000、覆盖率不低于前一次的 90%、近 120 天没有缺失交易日
 6. **替换**：校验通过后原子替换实盘信号 `signal/walkforward.parquet`（旧版本备份为 `.prev`）；状态写入 `signal/.daily_status.json`
+7. **两段式信号**：`two_stage_signal.py --source lab` 写 `signal/walkforward_twostage.parquet`（参数取自 `ashare20w_qmt.py` 的 `POOL_*`），用来与 QMT 日志里的前 20 名核对，约 1 分钟
 
 ### 交易日 09:31（vnpy 常驻运行，`live_strategy.py`）
 
@@ -386,6 +388,9 @@ python compare_signals.py --signals walkforward --require-no-st walkforward --st
 ---
 
 ## 九、因子研究与两段式选股（2026-11-06）
+
+> 2026-11-09 用户决定实盘切换（`ashare20w_qmt.py` 的 `TWO_STAGE = True`），11-13 调仓日起生效。
+> 每次调仓最多淘汰 2 只（`N_DROP`），原持仓约 3~4 个调仓周期换完。
 
 ### 1. 现行模型是"排雷"模型
 

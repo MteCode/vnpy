@@ -349,3 +349,19 @@ def test_validate_allows_mild_coverage_change(tmp_path: Path) -> None:
 
     assert validate(staging, live, TODAY, [])["symbols_last_day"] == 4550
 
+
+
+def test_two_stage_cmd_uses_qmt_settings() -> None:
+    """两段式信号的参数取自 QMT 实盘脚本，本地核对用的信号与 QMT 选股口径一致"""
+    import ashare20w_qmt as qmt
+    from run_daily_signal import two_stage_cmd
+    from two_stage_signal import LAB_FACTORS, parse_factors
+
+    cmd = two_stage_cmd(Path("lab"), "walkforward")
+    assert cmd[cmd.index("--signal") + 1] == "walkforward"
+    assert cmd[cmd.index("--name") + 1] == "walkforward_twostage"
+    assert float(cmd[cmd.index("--keep") + 1]) == qmt.POOL_KEEP
+    assert float(cmd[cmd.index("--min-amount") + 1]) == qmt.POOL_MIN_AMOUNT
+    specs = cmd[cmd.index("--factors") + 1: cmd.index("--name")]
+    assert parse_factors(specs) == [(n, s) for n, s in qmt.POOL_FACTORS]
+    assert all(n in LAB_FACTORS for n, _ in qmt.POOL_FACTORS), "QMT 用的因子本地都能算"

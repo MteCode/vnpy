@@ -23,10 +23,11 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py", "qmt_download_probe.py"]
+SOURCES = ["ashare20w_qmt.py", "qmt_env_check2.py", "qmt_shm_probe.py", "qmt_download_probe.py", "futures_intraday_qmt.py"]
 PASTE_NOTE = "# 【复制粘贴用】打开本文件全选复制，粘贴进 QMT 策略编辑器；不要用 QMT「导入」导入本文件\n"
 ACCOUNT_SETTING = Path.home() / ".vntrader" / "qmt_link_setting.json"
-BLOCKS = {"SHM": "shm_channel.py", "BARS": "qmt_bars_push.py"}
+BLOCKS = {"SHM": "shm_channel.py", "BARS": "qmt_bars_push.py",
+          "FUTURES_CORE": "../../futures_intraday/shared_core.py"}
 
 
 def block_pattern(name: str) -> re.Pattern:
@@ -71,7 +72,10 @@ def make_copies(name: str) -> None:
     if synced != text:
         src.write_text(synced, encoding="utf-8")
         text = synced
-    gbk_text = live_trading(fill_account(text, local_account())).replace("# coding: utf-8", "# coding: gbk", 1)
+    # Futures account is selected in QMT's Model Trading UI; never inject the
+    # stock account stored by the older A-share strategies.
+    account_id = "" if name == "futures_intraday_qmt.py" else local_account()
+    gbk_text = live_trading(fill_account(text, account_id)).replace("# coding: utf-8", "# coding: gbk", 1)
     (HERE / f"{src.stem}_gbk.py").write_bytes(gbk_text.encode("gbk"))
     first, rest = gbk_text.split("\n", 1)
     (HERE / f"{src.stem}_paste.py").write_text(first + "\n" + PASTE_NOTE + rest, encoding="utf-8")

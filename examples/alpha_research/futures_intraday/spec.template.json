@@ -1,0 +1,20 @@
+{
+  "product": null,
+  "exchange": null,
+  "size": null,
+  "pricetick": null,
+  "margin_rate": null,
+  "open_fixed": null,
+  "open_rate": null,
+  "close_today_fixed": null,
+  "close_today_rate": null,
+  "slippage_ticks": 1,
+  "stop_ticks": null,
+  "sessions": [["09:01", "10:15"], ["10:31", "11:30"], ["13:31", "15:00"]],
+  "flatten_at": "14:55",
+  "max_margin_fraction": 0.30,
+  "risk_fraction": 0.005,
+  "daily_loss_fraction": 0.01,
+  "parameter_source": null,
+  "verified_at": null
+}

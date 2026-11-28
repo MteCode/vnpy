@@ -1,0 +1,13 @@
+{
+  "symbol": "rb2701.SF",
+  "capital": 50000,
+  "contract_size": 10,
+  "price_tick": 1,
+  "margin_rate": 0.20,
+  "open_fee": 12,
+  "close_today_fee": 12,
+  "stop_ticks": 10,
+  "bar_timestamp": "end",
+  "broker_parameters_confirmed": false,
+  "parameter_note": "Research assumptions only. Replace with verified customer fees/margin and confirm QMT bar timestamps before starting."
+}

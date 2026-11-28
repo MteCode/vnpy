@@ -1,0 +1,94 @@
+{
+  "installed_skills": [
+    {
+      "name": "ml4t-continuous-futures",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "data/continuous-futures",
+      "license": "Apache-2.0",
+      "skill_sha256": "36d29e98da813ed648b9510eb0775cb929513e2f7feb07c9736066808abdf653"
+    },
+    {
+      "name": "ml4t-horizon-design",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "features/horizon-design",
+      "license": "Apache-2.0",
+      "skill_sha256": "5e08a141f8d5c06cdff79cca286315fe1c36eaa9070deb43c14bad21c85371b5"
+    },
+    {
+      "name": "ml4t-regime-features",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "features/regime-features",
+      "license": "Apache-2.0",
+      "skill_sha256": "894269ad617eb817a7c2769d116b0bc1e9af024829806fc13d8d3c9a83327fbd"
+    },
+    {
+      "name": "ml4t-walk-forward-cv",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "validation/walk-forward-cv",
+      "license": "Apache-2.0",
+      "skill_sha256": "230a9d26991b4bcf4d3694e02942c5e997ad023783a07b56a956986d1290756c"
+    },
+    {
+      "name": "ml4t-purging-embargo",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "validation/purging-embargo",
+      "license": "Apache-2.0",
+      "skill_sha256": "a6977a7ac0cbe50bf52b7bf60478a96b4b3a6561d0e2bc760bf6367d49b6a916"
+    },
+    {
+      "name": "ml4t-cost-model",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "backtest/cost-model",
+      "license": "Apache-2.0",
+      "skill_sha256": "6fe10bce1b17e7f1b1a551aab0eea63a3e13042718ac43a0cce9fbaa532b129c"
+    },
+    {
+      "name": "ml4t-fetch-data",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "data/fetch-data",
+      "license": "Apache-2.0",
+      "skill_sha256": "f38e76e2e900c231cf9046b3e80470501363aea98c415401c5da121e3e55ed09"
+    },
+    {
+      "name": "ml4t-lookahead-bias",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "concepts/lookahead-bias",
+      "license": "Apache-2.0",
+      "skill_sha256": "26d18ce123aabee4822dc35325a517690c1b03ac6f04de761ff3d3c7aeaf6695"
+    },
+    {
+      "name": "ml4t-transaction-costs",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "concepts/transaction-costs",
+      "license": "Apache-2.0",
+      "skill_sha256": "d05ca6174949ff57f4bae3b99550a5a00c4a065c9946a9f1a34ca1898afe2c1c"
+    },
+    {
+      "name": "ml4t-triple-barrier",
+      "repository": "ml4t/skills",
+      "commit": "691857537a0c8befc11dc2f2ad7a458b7c7e801c",
+      "path": "features/triple-barrier",
+      "license": "Apache-2.0",
+      "skill_sha256": "d3ba460d283f7cb5982ca30dc2e34b5b88ada11c9b9c89c334a1b22d1f9ec970"
+    }
+  ],
+  "reviewed_not_installed": [
+    {
+      "repository": "HKUDS/Vibe-Trading",
+      "commit": "d08b8a4d9858a8c130296a9ecd59a29eea878c59",
+      "path": "agent/src/skills/vnpy-export",
+      "license": "MIT",
+      "reason": "Example stop-order methods and Bollinger return signature differ from the installed vn.py API. Kept only in review output, not activated."
+    }
+  ],
+  "execution": "Instruction-only skills. No third-party skill scripts or hooks executed. Used existing local sklearn, pandas, numpy and vn.py."
+}

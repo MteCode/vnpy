@@ -85,6 +85,17 @@ def common_range(lab: AlphaLab, names: list[str]) -> tuple[str, str]:
     return max(starts), min(ends)
 
 
+def require_signal_coverage(signal: pl.DataFrame, start: datetime, end: datetime, calendar: list[datetime]) -> None:
+    """Do not silently extend a strategy past its actual daily signals."""
+    if not calendar or end.date() > max(calendar).date():
+        raise ValueError("回测终点超过可核对的行情日历覆盖范围")
+    expected = {d.date() for d in calendar if start.date() <= d.date() <= end.date()}
+    observed = {d.date() for d in signal["datetime"].unique().to_list()}
+    missing = sorted(expected-observed)
+    if not expected or missing:
+        raise ValueError(f"信号未完整覆盖回测交易日，缺少 {len(missing)} 日，示例 {missing[:5]}")
+
+
 def count_st_buys(engine: BacktestingEngine, periods: pl.DataFrame) -> tuple[int, int, list]:
     """
     回测里买入 ST 的笔数
@@ -191,7 +202,10 @@ def run_one(
 ) -> dict:
     """回测一份信号。setting 为空时用策略类默认参数"""
     # 成交在下一个交易日：那天戴帽的也要剔除，否则会买进 ST
-    signal: pl.DataFrame = filter_st_next_day(lab.load_signal(name), periods)
+    raw_signal: pl.DataFrame = lab.load_signal(name)
+    calendar = pl.read_parquet(lab.daily_path / "000300.SSE.parquet", columns=["datetime"])["datetime"].to_list()
+    require_signal_coverage(raw_signal, start, end, calendar)
+    signal: pl.DataFrame = filter_st_next_day(raw_signal, periods)
 
     engine = AShareBacktestingEngine(lab, st_periods=periods)
     engine.set_parameters(

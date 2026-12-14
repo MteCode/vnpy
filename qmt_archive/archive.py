@@ -1,0 +1,377 @@
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import sqlite3
+from collections import defaultdict
+from datetime import datetime
+from html import escape
+from pathlib import Path
+
+STOCK = Path("D:/NEW-QMT/Logs/Stock")
+CAPITAL = 200000
+HOME = Path(__file__).resolve().parent / "data"
+
+
+def connect(home=HOME):
+    home.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(home / "history.sqlite3", timeout=60)
+    db.execute("pragma journal_mode=wal")
+    db.executescript("""
+    create table if not exists records(
+        market text, account text, kind text, day text, identity text, stamp text, payload text,
+        primary key(market,account,kind,day,identity)) without rowid;
+    create table if not exists progress(path text primary key, cursor integer);
+    create table if not exists daily(
+        market text, account text, day text, stamp text, equity real, pnl real,
+        ret real, nav real, drawdown real, changes text, note text,
+        primary key(market,account,day));
+    """)
+    return db
+
+
+def save(db, market, account, kind, day, key, stamp, row):
+    db.execute(
+        """insert into records values(?,?,?,?,?,?,?)
+        on conflict do update set stamp=excluded.stamp,payload=excluded.payload
+        where excluded.stamp>=records.stamp and excluded.payload<>records.payload""",
+        (market, account, kind, day, key, stamp, json.dumps(row, ensure_ascii=False)),
+    )
+
+
+def parse(raw):
+    return list(
+        csv.DictReader(io.StringIO(raw.decode("gb18030").replace("\r\r\n", "\n")))
+    )
+
+
+def stock(db, root=STOCK):
+    groups = {}
+    with os.scandir(root) as entries:
+        for e in entries:
+            m = re.fullmatch(
+                r"(Account|PositionStatics|Deal|Order)-(\d{8})_(\d{6})\.csv", e.name
+            )
+            if m:
+                groups.setdefault(m[2], {}).setdefault(m[1], []).append(m[3])
+    if not groups:
+        raise ValueError("No NEW stock exports")
+    for day, data in sorted(groups.items()):
+        for kind in ("Deal", "Order"):
+            source = kind + day
+            cursor = db.execute(
+                "select cursor from progress where path=?", (source,)
+            ).fetchone()
+            previous = None
+            latest = 0
+            for tm in sorted(data.get(kind, [])):
+                if cursor and int(tm) < cursor[0]:
+                    continue
+                raw = (root / f"{kind}-{day}_{tm}.csv").read_bytes()
+                if not raw or not raw.endswith(b"\n"):
+                    continue
+                latest = int(tm)
+                if previous == raw:
+                    continue
+                previous = raw
+                for r in parse(raw):
+                    if (
+                        not hashlib.sha256(r["资金账号"].encode()).hexdigest()[:16]
+                        == "d2571b3a9ae378dd"
+                    ):
+                        continue
+                    date = r.get("成交日期") or r.get("委托日期")
+                    if not date or not re.fullmatch(r"\d{8}", date):
+                        continue
+                    key = "|".join(
+                        [
+                            r["证券代码"],
+                            r["合同编号"],
+                            r.get("成交编号") or r.get("委托时间", ""),
+                        ]
+                    )
+                    keep = "证券代码 证券名称 合同编号 投资备注 成交编号 成交时间 成交价格 成交数量 成交金额 手续费 操作 委托时间 委托价格 委托量 委托状态 废单原因 买卖标记"
+                    save(
+                        db,
+                        "stock",
+                        "1162",
+                        kind,
+                        date,
+                        key,
+                        day + tm,
+                        {k: r[k] for k in keep.split() if k in r},
+                    )
+            if latest:
+                db.execute(
+                    "insert or replace into progress values(?,?)", (source, latest)
+                )
+            db.commit()
+        times = set(data.get("Account", [])) & set(data.get("PositionStatics", []))
+        for tm in sorted(times, reverse=True):
+
+            def read(kind):
+                return [
+                    r
+                    for r in parse((root / f"{kind}-{day}_{tm}.csv").read_bytes())
+                    if hashlib.sha256(r["资金账号"].encode()).hexdigest()[:16]
+                    == "d2571b3a9ae378dd"
+                ]
+
+            accounts, positions = read("Account"), read("PositionStatics")
+            if not accounts or float(accounts[0]["总资产"]) <= 0:
+                continue
+            a = accounts[0]
+            if (
+                abs(sum(float(r["市值"]) for r in positions) - float(a["总市值"]))
+                > 0.02
+            ):
+                continue
+            row = {
+                k: a[k] for k in "总资产 总市值 今日盈亏 手续费 交易日 可用金额".split()
+            }
+            row["positions"] = {
+                r["证券代码"]: {
+                    k: r[k]
+                    for k in "证券名称 当前拥股 市值 最新价 当日盈亏 成本价".split()
+                }
+                for r in positions
+            }
+            save(db, "stock", "1162", "Snapshot", day, "", day + tm, row)
+            db.commit()
+            logging.info("Matched snapshot %s %s", day, tm)
+            break
+
+
+def load(db, market, account, kind):
+    rows = defaultdict(list)
+    for day, key, stamp, payload in db.execute(
+        "select day,identity,stamp,payload from records where market=? and account=? and kind=? order by day",
+        (market, account, kind),
+    ):
+        rows[day].append((key, stamp, json.loads(payload)))
+    return rows
+
+
+def delta(old, new):
+    return {
+        k: new.get(k, 0) - old.get(k, 0)
+        for k in sorted(old.keys() | new.keys())
+        if new.get(k, 0) != old.get(k, 0)
+    }
+
+
+def calculate(db, market, account):
+    snaps = load(db, market, account, "Snapshot")
+    deals = load(db, market, account, "Deal")
+    days = [d for d, v in snaps.items() if v[0][2]["交易日"] == d]
+    db.execute("delete from daily where market=? and account=?", (market, account))
+    peak = nav = 1.0
+    equity = CAPITAL
+    before = {}
+    prev_mv = 0
+    for i, day in enumerate(days):
+        _, stamp, r = snaps[day][0]
+        nxt = snaps[days[i + 1]][0][2] if i + 1 < len(days) else None
+        holdings = {
+            k: int(v["当前拥股"])
+            for k, v in r["positions"].items()
+            if int(v["当前拥股"])
+        }
+        mv = float(r["总市值"])
+        note = "收盘" if stamp[8:] >= "150000" else "盘中"
+        if (
+            note == "盘中"
+            and nxt
+            and not deals.get(days[i + 1])
+            and holdings
+            == {
+                k: int(v["当前拥股"])
+                for k, v in nxt["positions"].items()
+                if int(v["当前拥股"])
+            }
+        ):
+            mv = float(nxt["总市值"]) - float(nxt["今日盈亏"])
+            note = "次日反推"
+        cash = 0
+        expected = before.copy()
+        for _, _, trade in deals[day]:
+            sign = 1 if trade["操作"] == "买入" else -1
+            cash -= sign * float(trade["成交金额"])
+            code = trade["证券代码"]
+            expected[code] = expected.get(code, 0) + sign * int(trade["成交数量"])
+            if trade["投资备注"] != "ashare20w":
+                note += " 非策略成交"
+        if i and delta(expected, holdings):
+            note += " 持仓不符"
+        pnl = (
+            round(mv - prev_mv + cash - (float(r["手续费"]) if deals[day] else 0), 2)
+            if i
+            else 0
+        )
+        prev_mv = mv
+        ret = pnl / equity
+        equity += pnl
+        nav = equity / CAPITAL
+        peak = max(peak, nav)
+        changes = delta(before, holdings) if i else {}
+        before = holdings
+        db.execute(
+            "insert or replace into daily values(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                market,
+                account,
+                day,
+                stamp,
+                equity,
+                pnl,
+                ret,
+                nav,
+                nav / peak - 1,
+                json.dumps(changes),
+                note,
+            ),
+        )
+
+
+def plot(values):
+    low, high = min(values + [1]), max(values + [1])
+
+    def y(v):
+        return 135 - 115 * (v - low) / max(high - low, 0.00001)
+
+    points = " ".join(
+        f"{10 + 880 * i / max(len(values) - 1, 1):.2f},{y(v):.2f}"
+        for i, v in enumerate(values)
+    )
+    return f'<svg viewBox="0 0 900 150"><path d="M10 {y(1)}h880" stroke="#9ab1bb" stroke-dasharray="5 4"/><polyline points="{points}" fill="none" stroke="#00837a" stroke-width="3"/></svg>'
+
+
+def report(db, home=HOME, errors=()):
+    text = """<!doctype html><html lang="zh"><meta charset="utf-8"><title>QMT 每日归档</title>
+    <style>body{max-width:1150px;margin:auto;padding:30px;font:15px/1.7 'Microsoft YaHei',sans-serif;color:#183850;background:#eff4f6}
+    section{background:white;padding:24px;margin:24px 0;border-radius:14px;overflow:auto}
+    table{width:100%;border-collapse:collapse;text-align:right;font-variant-numeric:tabular-nums}
+    td,th{padding:7px;border-bottom:1px solid #dde7ea}th{background:#e6f1ef}
+    b{color:#00746c}small{color:#567}summary{cursor:pointer}svg{width:100%}</style>
+    <h1>QMT · 每日交易归档</h1>"""
+    text += datetime.now().strftime("生成于 %Y-%m-%d %H:%M · 请核对各账户最后日期")
+    text += "".join("<p>更新失败 " + escape(e) + "</p>" for e in errors)
+    for market, account in db.execute(
+        "select distinct market,account from daily order by market desc,account desc"
+    ):
+        rows = db.execute(
+            "select day,stamp,equity,pnl,ret,nav,drawdown,changes,note from daily where market=? and account=? order by day",
+            (market, account),
+        ).fetchall()
+        title = "股票 · ashare20w 组合估算"
+        desc = (
+            "20 万元基准，按全部持股、成交现金及费用估算，未计独立分红。首日收盘归一。"
+        )
+        text += f"<section><h2>{title} · ****{account}</h2>{desc}<p>{rows[0][0]} — {rows[-1][0]}　<b>累计 {rows[-1][5] - 1:+.2%}</b>　最大回撤 {min(r[6] for r in rows):.2%}</p>"
+        text += plot([r[5] for r in rows])
+        text += (
+            "<table><tr>"
+            + "".join(
+                f"<th>{k}</th>"
+                for k in "交易日 快照时间 权益 盈亏 收益率 净值 回撤 持仓变化 口径".split()
+            )
+            + "</tr>"
+        )
+        for day, stamp, equity, pnl, ret, nav, dd, changes, note in reversed(rows):
+            detail = (
+                "<br>".join(
+                    f"{escape(k)} {v:+}" for k, v in json.loads(changes).items()
+                )
+                or "—"
+            )
+            text += f"<tr><td>{day}</td><td>{stamp[4:8]} {stamp[8:10]}:{stamp[10:12]}</td><td>{equity:,.2f}</td><td>{pnl:+,.2f}</td><td>{ret:+.2%}</td><td>{nav:.5f}</td><td>{dd:.2%}</td><td>{detail}</td><td>{escape(note)}</td></tr>"
+        text += "</table>"
+        for kind, label in [
+            ("Deal", "成交"),
+            ("Order", "委托"),
+            ("Snapshot", "账户与持仓"),
+        ]:
+            data = db.execute(
+                "select day,payload from records where market=? and account=? and kind=? order by day desc",
+                (market, account, kind),
+            ).fetchall()
+            if data:
+                text += f"<details><summary>{label} · {len(data)}</summary>"
+                flat = []
+                for day, payload in data:
+                    row = json.loads(payload)
+                    if kind == "Snapshot":
+                        positions = row.pop("positions")
+                        flat.extend(
+                            {"日期": day, "证券代码": code, **v, **row}
+                            for code, v in positions.items()
+                        )
+                        if not positions:
+                            flat.append({"日期": day, **row})
+                    else:
+                        flat.append({"日期": day, **row})
+                cols = list(dict.fromkeys(k for v in flat for k in v))
+                text += (
+                    '<div style="overflow:auto;max-height:450px"><table style="white-space:nowrap"><tr>'
+                    + "".join(f"<th>{escape(k)}</th>" for k in cols)
+                    + "</tr>"
+                )
+                for v in flat:
+                    text += (
+                        "<tr>"
+                        + "".join(
+                            "<td>" + escape(str(v.get(k, ""))) + "</td>" for k in cols
+                        )
+                        + "</tr>"
+                    )
+                text += "</table></div>"
+                text += "</details>"
+        text += "</section>"
+    tmp = home / "latest.tmp"
+    tmp.write_text(text + "</html>", encoding="utf8")
+    tmp.replace(home / "latest.html")
+
+
+def main():
+    db = connect()
+    logging.basicConfig(
+        filename=HOME / "archive.log",
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+    )
+    errors = []
+    try:
+        stock(db)
+    except Exception:
+        db.rollback()
+        logging.exception("NEW stock import")
+        errors.append("NEW")
+    with db:
+        for market, account in db.execute(
+            "select distinct market,account from records where kind='Snapshot'"
+        ).fetchall():
+            calculate(db, market, account)
+    report(db, errors=errors)
+    if db.execute("pragma quick_check").fetchone()[0] != "ok":
+        raise RuntimeError("SQLite integrity check failed")
+    backups = HOME / "backup"
+    backups.mkdir(exist_ok=True)
+    tmp = backups / "copy.tmp"
+    copy = sqlite3.connect(tmp)
+    db.backup(copy)
+    copy.close()
+    tmp.replace(backups / datetime.now().strftime("%A.sqlite3"))
+    logging.info(
+        "records %s errors %s",
+        db.execute("select market,kind,count(*) from records group by 1,2").fetchall(),
+        errors,
+    )
+    db.close()
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

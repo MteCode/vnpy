@@ -1,0 +1,157 @@
+# coding: gbk
+import math
+import re
+import time
+import json
+import struct
+import zlib
+
+try:
+    import mmap
+except Exception:                    # QMT 的导入钩子可能不放行；不影响引用本段的策略加载，打开通道时才报错
+    mmap = None
+
+SHM_MAGIC = b"AS20"
+SHM_VERSION = 1
+SHM_HEADER = struct.Struct("<4sHHQIId")
+SHM_SIZE = 32 * 1024 * 1024          # 每个通道 32MB（全市场 10 天日线约 5MB）
+SHM_Q2X = "Local\\ashare20w_q2x"     # 探测用：QMT -> 外部
+SHM_X2Q = "Local\\ashare20w_x2q"     # 探测用：外部 -> QMT
+SHM_BARS = "Local\\ashare20w_bars"   # QMT 写：收盘后的全市场日线、交易日历、证券简称
+SHM_SIGNAL = "Local\\ashare20w_signal"   # 外部写：全市场信号得分
+SHM_SMALL = 4 * 1024 * 1024          # 下面三个通道的大小（两边必须一致）
+SHM_CONTRACTS = "Local\\ashare20w_contracts"   # QMT 中转写：合约（名称、最小价位、涨跌停价）
+SHM_STATE = "Local\\ashare20w_state"   # QMT 中转写：每秒一份资金、持仓、委托、成交、行情、命令回执
+SHM_CMD = "Local\\ashare20w_cmd"       # vnpy 写：订阅列表和待执行的下单、撤单命令
+
+
+class ShmChannel:
+    """命名共享内存通道：write() 只能由一个进程调用；read() 返回 (序号, 写入时间, 内容) 或 None"""
+
+    def __init__(self, name, size=SHM_SIZE):
+        self.name = name
+        self.size = size
+        if mmap is None:
+            raise RuntimeError("mmap 模块不可用")
+        self.mm = mmap.mmap(-1, size, tagname=name)
+        self.last_seq = 0
+
+    def close(self):
+        self.mm.close()
+
+    def _seq(self):
+        return SHM_HEADER.unpack_from(self.mm, 0)[3]
+
+    def write(self, obj):
+        payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if SHM_HEADER.size + len(payload) > self.size:
+            raise ValueError("消息 %d 字节，超过通道容量 %d" % (len(payload), self.size - SHM_HEADER.size))
+        seq = self._seq()
+        seq += 1 if seq % 2 == 0 else 0          # 上一个写者中途退出留下的奇数，直接接着用
+        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq, 0, 0, 0.0)
+        self.mm[SHM_HEADER.size:SHM_HEADER.size + len(payload)] = payload
+        SHM_HEADER.pack_into(self.mm, 0, SHM_MAGIC, SHM_VERSION, 0, seq + 1, len(payload),
+                             zlib.crc32(payload), time.time())
+        return (seq + 1) // 2
+
+    def read(self, retries=5):
+        for _ in range(retries):
+            magic, version, _, seq1, length, crc, ts = SHM_HEADER.unpack_from(self.mm, 0)
+            if magic != SHM_MAGIC or seq1 == 0:
+                return None                          # 还没人写过
+            if seq1 % 2 or version != SHM_VERSION or length > self.size - SHM_HEADER.size:
+                time.sleep(0.001)
+                continue
+            payload = bytes(self.mm[SHM_HEADER.size:SHM_HEADER.size + length])
+            if self._seq() != seq1 or zlib.crc32(payload) != crc:
+                time.sleep(0.001)
+                continue
+            return seq1 // 2, ts, json.loads(payload.decode("utf-8"))
+        return None
+
+    def read_new(self):
+        """有比上次更新的消息才返回，否则 None"""
+        msg = self.read()
+        if msg is None or msg[0] == self.last_seq:
+            return None
+        self.last_seq = msg[0]
+        return msg
+REQUEST = "Local\\vnpy_qmt_probe_request_v1"
+REPLY = "Local\\vnpy_qmt_probe_reply_v1"
+CAPACITY = 65536
+PROTOCOL = "vnpy-qmt-probe/1"
+MAX_TTL = 20
+
+
+def receipt(request, now):
+    """Validate transport and intent only. No broker or order API is used."""
+    if not isinstance(request, dict) or request.get("protocol") != PROTOCOL:
+        return None
+    request_id = request.get("request_id")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return None
+    created, expires = request.get("created"), request.get("expires")
+    valid_time = all(type(t) in (int, float) and 0 < t < 1e10 for t in (created, expires))
+    order = request.get("order")
+    if not valid_time or not (0 < expires - created <= MAX_TTL and created <= now + 2 and now < expires):
+        status = "EXPIRED_OR_INVALID_TIME"
+    elif request.get("kind") != "order_probe" or not isinstance(order, dict):
+        status = "INVALID_INTENT"
+    else:
+        instrument = order.get("instrument")
+        price, volume = order.get("price"), order.get("volume")
+        valid = (isinstance(instrument, str) and re.fullmatch(r"[A-Za-z0-9]+\.[A-Z]+", instrument)
+                 and order.get("side") in ("LONG", "SHORT")
+                 and order.get("offset") in ("NONE", "OPEN", "CLOSE", "CLOSETODAY", "CLOSEYESTERDAY")
+                 and type(price) in (int, float) and 0 < price <= 1e8 and math.isfinite(price)
+                 and type(volume) is int and 0 < volume <= 10000000)
+        status = "PROBE_ACK" if valid else "INVALID_INTENT"
+    return dict(protocol=PROTOCOL, request_id=request_id, status=status, received_at=now)
+# Globals below are prepended by order_link.py --build.
+# ruff: noqa: F821, N803
+request_box = reply_box = None
+handled = 0
+next_poll = 0.0
+
+
+def init(ContextInfo):
+    global request_box, reply_box, handled, next_poll
+    handled, next_poll = 0, 0.0
+    try:
+        request_box = ShmChannel(REQUEST, CAPACITY)
+        reply_box = ShmChannel(REPLY, CAPACITY)
+    except Exception as exc:
+        print("[ORDER_LINK] OPEN_FAILED", type(exc).__name__, str(exc))
+        return
+    print("[ORDER_LINK] READY", PROTOCOL, "protocol probe only")
+    try:
+        ContextInfo.run_time("poll_link", "1nSecond", "2020-01-01 00:00:00", "SH")
+    except Exception as exc:
+        print("[ORDER_LINK] TIMER_FAILED", str(exc), "using handlebar")
+    poll_link(ContextInfo)
+
+
+def poll_link(ContextInfo):
+    global handled, next_poll
+    if request_box is None or reply_box is None:
+        return
+    now = time.time()
+    if now < next_poll:
+        return
+    next_poll = now + .02
+    try:
+        row = request_box.read_new()
+        if row is None:
+            return
+        response = receipt(row[2], now)
+        if response is not None:
+            reply_box.write(response)
+            handled += 1
+            print("[ORDER_LINK]", response["status"], response["request_id"])
+    except Exception as exc:
+        print("[ORDER_LINK] READ_FAILED", type(exc).__name__, str(exc))
+
+
+def handlebar(ContextInfo):
+    if ContextInfo.is_last_bar():
+        poll_link(ContextInfo)

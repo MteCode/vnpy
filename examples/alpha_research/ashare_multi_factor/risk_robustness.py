@@ -102,6 +102,18 @@ VARIANT_SETS["timing"] = {
     "O0 开盘口径": LIVE,
     "K0 收盘口径": {**LIVE, "exit_at_open": 0},
 }
+# 控回撤（2026-11-09 实盘规则：止损止盈后次日补仓、被止损止盈的那只第二天跳过）
+NOW: dict = {**NO_PORTFOLIO, "stop_loss": -0.08, "take_profit": 0.25, "reentry_days": 0, "refill_after_exit": 2, "skip_exited": 1}
+VARIANT_SETS["drawdown"] = {
+    "O0 实盘规则": NOW,
+    "P1 回撤10减半15清仓": {**NOW, "reduce_drawdown": -0.10, "max_drawdown": -0.15},
+    "G1 回撤8减半12清仓": {**NOW, "reduce_drawdown": -0.08, "max_drawdown": -0.12},
+    "G2 回撤12减半18清仓": {**NOW, "reduce_drawdown": -0.12, "max_drawdown": -0.18},
+    "G3 回撤15减半20清仓": {**NOW, "reduce_drawdown": -0.15, "max_drawdown": -0.20},
+    "H1 回撤15清仓不减半": {**NOW, "max_drawdown": -0.15},
+    "K15 持15只": {**NOW, "top_k": 15},
+    "K15P1 持15只+P1": {**NOW, "top_k": 15, "reduce_drawdown": -0.10, "max_drawdown": -0.15},
+}
 VARIANTS: dict[str, dict] = VARIANT_SETS["portfolio"]
 
 

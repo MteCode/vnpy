@@ -243,6 +243,57 @@ def test_skip_exited_blocks_next_buy(bar_count: int, blocked_until: int) -> None
     assert "000001.SZSE" not in obj.blocked_until, "按排名调出的不挡"
 
 
+@pytest.mark.parametrize("rets,expected", [
+    ([0.01, 0.01, 0.01], 1.0),          # 一路涨，收盘在均线上方
+    ([0.01, -0.02, -0.02], 0.5),        # 跌破均线
+    ([0.01, 0.01], 1.0),                # 天数不够时不降仓
+], ids=["均线上方", "均线下方", "数据不够"])
+def test_regime_factor(rets: list[float], expected: float) -> None:
+    """大盘择时只看到今天为止的等权指数"""
+    obj = make_strategy()
+    obj.regime_ma, obj.regime_scale, obj.market_rets = 3, 0.5, rets
+    assert obj.regime_factor() == expected
+
+
+def test_regime_off_leaves_scale_alone() -> None:
+    """regime_ma = 0（默认）时仓位比例只由组合风控决定"""
+    from types import SimpleNamespace
+
+    obj = make_strategy()
+    obj.market_rets = [-0.05] * 100
+    obj.risk = SimpleNamespace(get_position_scale=lambda: 1.0)
+    assert obj.position_scale() == 1.0
+
+
+def test_trim_sells_lowest_ranked_and_skips_unsellable() -> None:
+    """降仓：排名最靠后的先卖；刚买的（T+1）、已决定卖出的不算，只卖到目标只数"""
+    from collections import defaultdict
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    held = ["A", "B", "C", "D", "E", "F"]
+    obj = make_strategy()
+    obj.top_k, obj.cash_ratio, obj.max_weight, obj.weight_warned = 6, 0.95, 0.5, False
+    obj.regime_ma, obj.regime_scale, obj.market_rets = 2, 0.5, [-0.01, -0.01]
+    obj.risk = SimpleNamespace(get_position_scale=lambda: 1.0)
+    obj.get_portfolio_value = lambda: 200_000.0
+    obj.get_pos_symbols = lambda: held
+    obj.exit_symbols = {"F"}                     # 已决定卖出
+    obj.holding_days = defaultdict(lambda: 3, {"E": 0})    # E 今天刚买，T+1 卖不掉
+    targets = {s: 100.0 for s in held}
+    obj.get_target = lambda s: targets[s]
+    obj.set_target = lambda s, v: targets.__setitem__(s, v)
+    obj.is_suspended = lambda s, bars: False
+    obj.is_limit_down = lambda s, bars: s == "D"
+    signal = pl.DataFrame({"vt_symbol": held, "signal": [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]})
+
+    obj.market_rets = [0.0, -0.01]                # 今天跌破两日均线：目标 6 × 0.5 = 3 只
+    obj.trim_to_scale({}, signal)
+    # 留下 A~E 共 5 只（F 已决定卖出），要卖 2 只：E 不能卖、D 跌停，往上顺延卖 C、B
+    assert {s for s, v in targets.items() if v == 0} == {"C", "B"}
+
+
 def test_open_stop_loss_sees_order_sent_through_engine() -> None:
     """
     同上，但卖单真的经回测引擎发出：引擎要在发单时就回报给策略，开盘止损才查得到

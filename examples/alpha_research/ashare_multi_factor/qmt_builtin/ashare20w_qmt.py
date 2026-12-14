@@ -1,7 +1,7 @@
 # coding: utf-8
 # ruff: noqa: UP009, UP031, E741, F821, N803, B905  （passorder、get_trade_detail_data 等由 QMT 注入）
 """
-ashare20w 多因子策略 —— 大 QMT 内置 Python 版
+ashare20w 多因子策略 —— 大 QMT 内置 Python 版（当前预算 5 万，保留旧策略名兼容委托和净值状态）
 
 选股和交易全部在 QMT 内部完成，运行时不读写任何文件，也不与任何外部进程通信；
 日线由 QMT 自己的 download_history_data 在每天收盘后补到当天。
@@ -25,7 +25,9 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
       - 委托价是保护限价（买 = 卖一 × 1.01 向下取整到分、卖 = 买一 × 0.99 向上取整到分，在交易所 ±2% 价格笼子的中间），
         交易所按盘口价成交，实际成交价看 QMT「成交」
       - 调仓日盘中重启、今天已下过单的：不再卖，CATCHUP_DEADLINE 前把没买够的补上
-      - 策略资金 = min(账户总资产, MAX_CAPITAL)
+      - 策略资金 = min(管理股票市值 + 账户可用现金, MAX_CAPITAL)，当前上限 5 万
+      - 组合回撤：每个交易日收盘后算一次策略净值，从最高点回撤 DD_LIMIT 的，下一个交易日 09:31 全部卖出，
+        空仓 DD_COOLDOWN_DAYS 个交易日，之后按当时的净值重算最高点、按排名买回（与回测 RiskManager 逐日一致）
 预览：每天收盘后补完日线、以及调仓日 09:20，打印预计卖出、买入哪些股票（只打印，不下单）
 数据：每天 UPDATE_TIME（15:35）后用 QMT 定时器把股票池日线补到当天（约 4 分钟），不全时每 10 分钟再试；
       盘中（08:30 到 UPDATE_TIME）不补，以免拖慢 09:31 的检查
@@ -36,6 +38,8 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版
 - "已触发待卖"名单只存在内存里，重启 QMT 策略会清空（第二天按价格重新判断）
 - "上一交易日止损止盈卖掉的"名单也只存在内存里：卖出当晚或第二天 09:31 前重启的话，第二天排名靠前的可能买回
 - 账户里的主板、创业板个股都视为本策略持仓（QMT 持仓不区分策略）；ETF、可转债、科创板等持仓不碰
+- 组合净值、最高点、清仓触发日每天收盘用 QMT 自带的 save_py_key 存到 QMT 服务器，启动时用 get_py_key 读回来接着算（2026-11-10 实测重启后还在），
+  不读写本地文件。读不到记录、账户又空仓的，不知道是否在清仓期，先等 DD_COOLDOWN_DAYS 个交易日再买
 
 使用
 ----
@@ -65,7 +69,7 @@ DRY_RUN = False                    # 一律实盘下单。True 只打印不下�
 # 只打印，不影响交易；核对完改回 ""
 VERIFY_SIGNAL_DAY = ""
 
-MAX_CAPITAL = 200000.0             # 策略资金上限（硬约束 20 万）
+MAX_CAPITAL = 50000.0              # 用户资金预算 5 万；限制新增买入，不自动卖出旧持仓
 TOP_K = 10                         # 持仓数
 N_DROP = 2                         # 每次调仓最多淘汰数
 FULL_SWITCH_DAY = "20261113"       # 只在这一天调仓时不限淘汰只数：排名前 15 以外的全卖、补满 10 只（一次换成两段式选股）；其余调仓日照常
@@ -74,9 +78,20 @@ REBALANCE_DAYS = 5                 # 调仓周期（交易日）
 REBALANCE_ANCHOR = "20261106"      # 调仓锚点，此后每 5 个交易日一次（原 20261022；11-05 运行模式选错没报单，改 11-06 补调）
 CASH_RATIO = 0.95
 MAX_WEIGHT = 0.15
-MIN_ORDER_VALUE = 10000.0
+MIN_ORDER_VALUE = 2000.0            # 5 万/10 只时每只约 4750；最低委托须低于单票预算
+BUY_FEE_RATE = 0.0005              # 仅作买单预算预留，非已核实客户费率
+BUY_MIN_FEE = 5.0
+BUY_TRANSFER_RATE = 0.00001
 STOP_LOSS = -0.08
 TAKE_PROFIT = 0.25
+DD_LIMIT = -0.15                   # 组合回撤清仓线：策略净值从最高点回撤这么多，下一个交易日 09:31 全部卖出
+DD_COOLDOWN_DAYS = 10              # 清仓后空仓多少个交易日，之后按当时的净值重算最高点、买回
+DD_SNAPSHOT_TIME = "1505"          # 每个交易日收盘后从这个时点起记一次策略净值（只看收盘价判断，与回测一致）
+DD_MAX_DAY_MOVE = 0.25             # 一天盈亏超过这么多当作数据错误，按 0 算（宁可不清仓，不能因为错数据清仓）
+DD_SELL_REASON = "组合回撤清仓"
+DD_STATE_KEY = "ashare20w_dd_state"   # 组合回撤的状态用 QMT 自带的 save_py_key 存到 QMT 服务器，重启后读回来接着算（QMT 策略不能读写本地文件）
+DD_STATE_IGNORE_UP_TO = ""         # 要清掉存的状态时填一个日期（如 "20261120"）：这天及以前存的不用，之后存的照常用，不用改回来
+DD_EMPTY_START_BUILD = False       # 读不到存的状态、账户又空仓时：False 先等 DD_COOLDOWN_DAYS 个交易日再买（可能正在清仓期），True 当天建仓
 PRICE_ADD = 0.01                   # 保护限价：买 = 卖一 +1%、卖 = 买一 -1%。价格笼子是 ±2%，取中间：报单到达时盘口上下变动 1% 以内都在笼子里且能成交。交易所按盘口价成交，不是按限价
 CHECK_TIME = "0931"                # 每天检查时点
 CHECK_DEADLINE = "1000"            # 过了这个时点才启动、今天还没下过单的，当天不再检查（防止盘中重启重复调仓）
@@ -464,14 +479,54 @@ def is_strategy_stock(code):
 # 交易规则（纯函数，可在本地测试）
 # ======================================================================
 def position_plan(capital):
-    """(目标持仓数, 单只金额)"""
+    """(目标持仓数, 含费用的单只买入预算)；不为最低委托突破单股上限"""
+    if _bad(capital) or capital <= 0:
+        return 0, 0.0
+    capital = min(capital, MAX_CAPITAL)
     budget = capital * CASH_RATIO
     count = max(1, min(TOP_K, int(budget / MIN_ORDER_VALUE)))
-    value = budget / count
-    capped = capital * MAX_WEIGHT
-    if capped >= MIN_ORDER_VALUE:
-        value = min(value, capped)
+    value = min(budget / count, capital * MAX_WEIGHT)
+    if value < MIN_ORDER_VALUE:
+        return 0, 0.0
     return count, value
+
+
+def buy_cash_needed(price, volume):
+    """按保护限价预留成交金额及估算买入费用"""
+    amount = price * volume
+    return amount + max(amount * BUY_FEE_RATE, BUY_MIN_FEE) + amount * BUY_TRANSFER_RATE
+
+
+def buy_volume(price, budget):
+    """按申报限价和费用算 100 股整数手；买不起则顺延，不强行突破预算"""
+    if _bad(price) or _bad(budget) or price <= 0 or budget <= 0:
+        return 0
+    volume = int(budget / price / 100) * 100
+    while volume > 0 and buy_cash_needed(price, volume) > budget:
+        volume -= 100
+    return volume if volume >= 100 and price * volume >= MIN_ORDER_VALUE else 0
+
+
+def pending_buy_reserve(orders, holdings):
+    """未完结买单及已成交但持仓未到的买单，保守预留整笔金额；字段不足返回 None"""
+    reserve = 0.0
+    for item in orders:
+        if getattr(item, "m_nOffsetFlag", None) != 48:
+            continue
+        code = "%s.%s" % (item.m_strInstrumentID, item.m_strExchangeID)
+        status = item.m_nOrderStatus
+        if status == ORDER_FILLED and code in holdings:
+            continue
+        active = status in ACTIVE_ORDER_STATUS or status == ORDER_FILLED
+        traded = getattr(item, "m_nVolumeTraded", None)
+        if not active and (code in holdings or traded == 0 or status == 57):
+            continue
+        volume = getattr(item, "m_nVolumeTotalOriginal", None) if active else traded
+        price = getattr(item, "m_dLimitPrice", None)
+        if volume is None or price is None or _bad(float(price)) or volume <= 0 or price <= 0:
+            return None
+        reserve += buy_cash_needed(price, volume)
+    return reserve
 
 
 def buy_count(count, holdings, selling, buying):
@@ -493,6 +548,74 @@ def refill_count(capital, held):
 def just_exited(exited, signal_day):
     """上一个交易日（信号日）止损止盈卖掉的股票，今天买入时跳过。exited：{代码: 卖出日期}"""
     return set(c for c, d in exited.items() if d == signal_day)
+
+
+def halt_elapsed(trading_days, today, fire_day):
+    """today 是组合回撤清仓触发日之后第几个交易日；没有触发或日期不在日历里返回 None"""
+    if not fire_day or fire_day not in trading_days or today not in trading_days:
+        return None
+    return trading_days.index(today) - trading_days.index(fire_day)
+
+
+def in_drawdown_halt(trading_days, today, fire_day):
+    """今天开盘是否在清仓期：触发日之后第 1 ~ DD_COOLDOWN_DAYS 个交易日全部卖出、不买入"""
+    elapsed = halt_elapsed(trading_days, today, fire_day)
+    return elapsed is not None and 0 < elapsed <= DD_COOLDOWN_DAYS
+
+
+def encode_dd_state(index, peak, fire_day, last):
+    """存到 QMT 服务器的文本：版本|净值|最高点|清仓触发日|上次收盘日期|持仓市值|策略资金|代码:数量,代码:数量"""
+    day, value, capital, volumes = last
+    return "1|%.10f|%.10f|%s|%s|%.2f|%.2f|%s" % (index, peak, fire_day, day, value, capital,
+                                                  ",".join("%s:%d" % (c, volumes[c]) for c in sorted(volumes)))
+
+
+def decode_dd_state(text):
+    """encode_dd_state 的反函数：(净值, 最高点, 清仓触发日, (日期, 持仓市值, 策略资金, {代码: 数量}))；格式不对返回 None"""
+    try:
+        version, index, peak, fire_day, day, value, capital, items = text.split("|")
+        index, peak, value, capital = float(index), float(peak), float(value), float(capital)
+        volumes = dict((c, int(v)) for c, v in (x.split(":") for x in items.split(",") if x))
+    except ValueError:
+        return None
+    if version != "1" or index <= 0 or peak <= 0 or len(day) != 8 or not day.isdigit() or (fire_day and not fire_day.isdigit()):
+        return None
+    return index, peak, fire_day, (day, value, capital, volumes)
+
+
+def update_drawdown(index, peak, fire_day, day, rate, elapsed):
+    """
+    收盘后更新策略净值：(净值, 最高点, 清仓触发日)。与回测 RiskManager.update 同一规则
+
+    elapsed：halt_elapsed 的结果。清仓期内不判断回撤；清仓期最后一天收盘按当时净值重算最高点
+    """
+    index *= 1 + rate
+    if fire_day and elapsed is not None and elapsed < DD_COOLDOWN_DAYS:
+        return index, peak, fire_day
+    if fire_day:
+        peak, fire_day = index, ""
+    peak = max(peak, index)
+    if index / peak - 1 <= DD_LIMIT:
+        fire_day = day
+    return index, peak, fire_day
+
+
+def deals_net_cash(deals):
+    """今天成交的现金净流入：卖出额 - 买入额 - 手续费。deals：[(代码, 是否卖出, 数量, 成交额, 手续费)]"""
+    return sum((amount if sell else -amount) - fee for _, sell, _, amount, fee in deals)
+
+
+def day_return(last_value, last_capital, value, net_cash):
+    """当天策略收益率：(今天收盘市值 + 今天成交净流入 - 昨天收盘市值) / 昨天的策略资金"""
+    return (value + net_cash - last_value) / last_capital
+
+
+def volumes_match(last_volumes, deals, volumes):
+    """昨天的持仓数量加减今天的成交，是否等于今天的持仓数量。对不上时当天盈亏算不准（送转股、手工划转、回报没到）"""
+    expected = dict(last_volumes)
+    for code, sell, volume, _, _ in deals:
+        expected[code] = expected.get(code, 0) + (-volume if sell else volume)
+    return all(expected.get(c, 0) == volumes.get(c, 0) for c in set(expected) | set(volumes))
 
 
 def drop_limit(day):
@@ -633,6 +756,10 @@ class G:
 
 
 g = G()
+g.dd_fire_day = ""                # 组合回撤清仓触发日；空 = 不在清仓期
+g.dd_empty_wait = ""              # 重启时账户空仓、状态不明：从这天之后等 DD_COOLDOWN_DAYS 个交易日再买（只不买，不卖）
+g.dd_state_known = True           # 重启前的状态是否已知（读到存的状态，或第一次检查之后为真）
+g.dd_loaded = True                # 是否已成功读过 QMT 服务器（init 里置假）；读成功之前不保存，免得盖掉原来的记录
 
 
 def injected_account():
@@ -671,6 +798,14 @@ def init(ContextInfo):
     g.bars_tried_at = None
     g.order_check_at = None       # 到这个时刻核对委托是否报到了账户
     g.preview_day = ""            # 收盘后调仓预览已按哪天的日线打过
+    g.dd_index = 1.0              # 策略净值：起点 1，按"当天盈亏 / 策略资金"累乘
+    g.dd_peak = 1.0               # 净值最高点
+    g.dd_fire_day = ""
+    g.dd_empty_wait = ""
+    g.dd_state_known = False
+    g.dd_loaded = False
+    g.dd_day = ""                 # 净值已记到哪天
+    g.dd_last = None              # 上次收盘：(日期, 持仓市值, 策略资金, {代码: 数量})
     if sys.version_info < (3, 12):
         print("[%s] 当前是 Python %s，本策略需要 QMT 的 Python 3.12 环境" % (STRATEGY_NAME, sys.version.split()[0]))
     if not WEIGHTS:
@@ -682,6 +817,8 @@ def init(ContextInfo):
     except Exception as e:
         print("[%s] 注册定时器失败（%s: %s），日线要在「数据管理」手动补" % (STRATEGY_NAME, type(e).__name__, e))
     days = trading_days(ContextInfo)
+    print("[%s] 组合回撤清仓：回撤 %.0f%% 全部卖出、空仓 %d 个交易日" % (STRATEGY_NAME, DD_LIMIT * 100, DD_COOLDOWN_DAYS))
+    load_dd_state()
     print("[%s] 调仓：从 %s 起每 %d 个交易日一次，%s" % (STRATEGY_NAME, REBALANCE_ANCHOR, REBALANCE_DAYS,
                                                rebalance_note(days, _dt.datetime.now().strftime("%Y%m%d"))))
     if VERIFY_SIGNAL_DAY:
@@ -777,7 +914,10 @@ def orders_today(sell):
 def resume_today(ContextInfo, today, hhmm):
     """策略重启时今天已经下过单：不再卖出；调仓日在 CATCHUP_DEADLINE 前把没买够的补上"""
     g.phase = "bought"
-    if not is_rebalance_day(trading_days(ContextInfo), today):
+    check_empty_restart(ContextInfo, today)
+    if in_drawdown_halt(trading_days(ContextInfo), today, g.dd_fire_day) or in_drawdown_halt(trading_days(ContextInfo), today, g.dd_empty_wait):
+        print("[%s] 今天已经下过单（策略重启），组合回撤清仓期或空仓等待期不买入" % STRATEGY_NAME)
+    elif not is_rebalance_day(trading_days(ContextInfo), today):
         print("[%s] 今天已经下过单（策略重启），不再重复检查" % STRATEGY_NAME)
     elif not g.ranks or g.stale:
         print("[%s] 今天是调仓日，已经下过单（策略重启）；信号没准备好，不补仓" % STRATEGY_NAME)
@@ -817,6 +957,11 @@ def update_bars(ContextInfo):
     if g.disabled:
         return
     now = _dt.datetime.now()
+    try:
+        drawdown_close(ContextInfo, now)
+    except Exception as e:
+        g.dd_day = now.strftime("%Y%m%d")          # 今天不再重试，明天从当天重新接着算
+        print("[%s] 警告：记录组合净值出错（%s: %s），今天不更新组合回撤" % (STRATEGY_NAME, type(e).__name__, e))
     target = bars_target_day(trading_days(ContextInfo), now.strftime("%Y%m%d"), now.strftime("%H%M"))
     if not target or target == g.bars_day:
         return
@@ -978,6 +1123,141 @@ def get_capital():
     return min(value + available, MAX_CAPITAL), available
 
 
+def load_dd_state():
+    """
+    读回 QMT 服务器上存的组合回撤状态，读成功一次就不再读
+
+    读失败的（比如 QMT 还没连上服务器）下次检查、收盘时再试；读成功之前不保存，免得盖掉原来的记录
+    """
+    if g.dd_loaded:
+        return
+    try:
+        text, errid, errmsg = get_py_key(DD_STATE_KEY)
+    except Exception as e:
+        text, errid, errmsg = "", -1, "%s: %s" % (type(e).__name__, e)
+    if errid:
+        print("[%s] 警告：读 QMT 里存的组合回撤状态失败（%s），稍后再试" % (STRATEGY_NAME, errmsg or errid))
+        return
+    g.dd_loaded = True
+    state = decode_dd_state(text) if text else None
+    if text and not state:
+        print("[%s] 警告：QMT 里存的组合回撤状态格式不对，按没有记录算：%s" % (STRATEGY_NAME, text[:60]))
+    elif state and state[3][0] <= DD_STATE_IGNORE_UP_TO:
+        print("[%s] QMT 里存的组合回撤状态是 %s 的，按 DD_STATE_IGNORE_UP_TO 不用，从头算" % (STRATEGY_NAME, state[3][0]))
+        state = None
+    if not state:
+        print("[%s] QMT 里没有可用的组合回撤状态，回撤从今天收盘开始算" % STRATEGY_NAME)
+        return
+    g.dd_index, g.dd_peak, g.dd_fire_day, g.dd_last = state
+    g.dd_day, g.dd_empty_wait, g.dd_state_known = g.dd_last[0], "", True
+    print("[%s] 接着 %s 收盘的组合回撤算：净值 %.4f，最高 %.4f，回撤 %.2f%%%s"
+          % (STRATEGY_NAME, g.dd_day, g.dd_index, g.dd_peak, (g.dd_index / g.dd_peak - 1) * 100,
+             "，清仓触发日 %s" % g.dd_fire_day if g.dd_fire_day else ""))
+
+
+def save_dd_state():
+    """收盘后把组合回撤的状态存到 QMT 服务器，存完读回来核对。返回写进日志的说明；存不上只报警，内存里照常算"""
+    if not g.dd_loaded:
+        return "还没读到 QMT 里存的状态，今天不保存，免得盖掉原来的记录"
+    text = encode_dd_state(g.dd_index, g.dd_peak, g.dd_fire_day, g.dd_last)
+    try:
+        errid, errmsg = save_py_key(DD_STATE_KEY, text)
+        if errid:
+            return "警告：状态没存上（%s %s），重启会丢" % (errid, errmsg)
+        if get_py_key(DD_STATE_KEY)[0] != text:
+            return "警告：状态存上后读回来不一样，重启会丢"
+    except Exception as e:
+        return "警告：状态没存上（%s: %s），重启会丢" % (type(e).__name__, e)
+    return "状态已存"
+
+
+def check_empty_restart(ContextInfo, today):
+    """
+    重启后第一次检查：读不到存的状态、账户又空仓，可能正在清仓期，先等 DD_COOLDOWN_DAYS 个交易日再买
+
+    只是不买，不会卖出：持仓查询偶尔返回空时，第二天看到持仓就取消等待
+    """
+    load_dd_state()
+    if g.dd_state_known:
+        return
+    g.dd_state_known = True
+    if DD_EMPTY_START_BUILD or g.dd_fire_day or get_holdings(ContextInfo):
+        return
+    earlier = [d for d in trading_days(ContextInfo) if d < today]
+    if earlier:
+        g.dd_empty_wait = earlier[-1]
+        print("[%s] 警告：账户空仓，又读不到 QMT 里存的组合回撤状态，不知道是否在清仓期，%d 个交易日内不买入。确认要马上建仓的，把 DD_EMPTY_START_BUILD 改成 True 重新粘贴"
+              % (STRATEGY_NAME, DD_COOLDOWN_DAYS))
+
+
+def today_deals():
+    """今天本策略品种的成交 [(代码, 是否卖出, 数量, 成交额, 手续费)]。m_nOffsetFlag：48 买、49 卖"""
+    out = []
+    for d in get_trade_detail_data(ACCOUNT, "stock", "deal"):
+        code = "%s.%s" % (d.m_strInstrumentID, d.m_strExchangeID)
+        if is_strategy_stock(code):
+            amount = float(getattr(d, "m_dTradeAmount", 0) or 0) or d.m_dPrice * d.m_nVolume
+            out.append((code, d.m_nOffsetFlag == 49, d.m_nVolume, amount, float(getattr(d, "m_dComssion", 0) or 0)))
+    return out
+
+
+def drawdown_close(ContextInfo, now):
+    """
+    每个交易日收盘后记一次策略净值，判断组合回撤清仓。只改内存里的状态，不下单（清仓在下一个交易日的 daily_check 里做）
+
+    净值按"当天盈亏 / 策略资金"累乘，只看本策略品种的持仓和成交：闲置资金、出入金、其他品种不算。
+    缩减预算而旧仓尚未减下来的过渡期，策略资金至少按实际管理股票市值计算。
+    盈亏算不准的日子按 0 算并在日志里写明，宁可少清仓，不能因为错数据清仓
+    """
+    today, hhmm = now.strftime("%Y%m%d"), now.strftime("%H%M")
+    if hhmm < DD_SNAPSHOT_TIME or g.dd_day == today:
+        return
+    load_dd_state()
+    if g.dd_day == today:                          # 刚读回来的记录就是今天的
+        return
+    days = trading_days(ContextInfo)
+    if today not in days:
+        return
+    capital, _ = get_capital()
+    positions = own_positions()
+    if capital <= 0 or any(p.m_dMarketValue <= 0 for _, p in positions):
+        return                                     # 资金或市值还没回报：下一分钟再试
+    g.dd_day = today
+    value = sum(p.m_dMarketValue for _, p in positions)
+    volumes = dict((c, p.m_nVolume) for c, p in positions)
+
+    rate, note = 0.0, ""
+    earlier = [d for d in days if d < today]
+    if g.dd_last is None:
+        note = "（开始记录）"
+    elif not earlier or g.dd_last[0] != earlier[-1]:
+        note = "（上次记录是 %s，中间漏了，今天盈亏按 0 算）" % g.dd_last[0]
+    else:
+        deals = today_deals()
+        if not volumes_match(g.dd_last[3], deals, volumes):
+            note = "（持仓和今天的成交对不上，可能是送转股、手工划转或回报没到，今天盈亏按 0 算）"
+        else:
+            rate = day_return(g.dd_last[1], g.dd_last[2], value, deals_net_cash(deals))
+            if abs(rate) > DD_MAX_DAY_MOVE:
+                rate, note = 0.0, "（算出今天盈亏 %+.1f%%，超过 %.0f%% 当作数据错误，按 0 算）" % (rate * 100, DD_MAX_DAY_MOVE * 100)
+
+    was_halted = g.dd_fire_day
+    g.dd_index, g.dd_peak, g.dd_fire_day = update_drawdown(g.dd_index, g.dd_peak, g.dd_fire_day, today, rate,
+                                                           halt_elapsed(days, today, g.dd_fire_day))
+    # 缩减预算不会自动卖出旧仓。过渡期分母至少覆盖仍在管理的股票市值，
+    # 不能把 20 万旧仓的盈亏当成只投入 5 万的收益率。
+    capital = max(capital, value)
+    g.dd_last = (today, value, capital, volumes)
+    drawdown = g.dd_index / g.dd_peak - 1
+    print("[%s] 组合净值 %s：今天 %+.2f%%，净值 %.4f，最高 %.4f，回撤 %.2f%%（清仓线 %.0f%%）%s，%s"
+          % (STRATEGY_NAME, today, rate * 100, g.dd_index, g.dd_peak, drawdown * 100, DD_LIMIT * 100, note, save_dd_state()))
+    if g.dd_fire_day == today:
+        print("[%s] 警告：组合回撤 %.2f%%，触发清仓：下一个交易日 %s:%s 全部卖出，之后空仓 %d 个交易日"
+              % (STRATEGY_NAME, drawdown * 100, CHECK_TIME[:2], CHECK_TIME[2:], DD_COOLDOWN_DAYS))
+    elif was_halted and not g.dd_fire_day:
+        print("[%s] 组合回撤清仓期结束：最高点按今天净值重算，下一个交易日 %s:%s 按排名买回" % (STRATEGY_NAME, CHECK_TIME[:2], CHECK_TIME[2:]))
+
+
 def _first_level(levels):
     """五档行情的第一档；没有挂单或取不到时为 0"""
     try:
@@ -1001,6 +1281,9 @@ def ticks(ContextInfo, codes):
 
 def preview_rebalance(ContextInfo, ranks, signal_day, title, n_drop=N_DROP):
     """按 ranks 调仓预计卖出、买入哪些股票。只打印，不下单、不改策略状态"""
+    if g.dd_fire_day or g.dd_empty_wait:
+        print("[%s] %s：%s，不调仓、不买入" % (STRATEGY_NAME, title, "组合回撤清仓期（%s 触发）" % g.dd_fire_day if g.dd_fire_day else "重启时账户空仓，等待中"))
+        return
     holdings = get_holdings(ContextInfo)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)
     q = ticks(ContextInfo, holdings)
@@ -1064,9 +1347,14 @@ def daily_check(ContextInfo, today):
         g.stale = True
         print("[%s] 警告：到 %s 还没算出信号，今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, CHECK_TIME))
     days = trading_days(ContextInfo)
-    scheduled = is_rebalance_day(days, today)
-    g.rebalance_today = scheduled and not g.stale
     holdings = get_holdings(ContextInfo)
+    check_empty_restart(ContextInfo, today)
+    halted = in_drawdown_halt(days, today, g.dd_fire_day)
+    waiting = not holdings and in_drawdown_halt(days, today, g.dd_empty_wait)
+    if not waiting:
+        g.dd_empty_wait = ""
+    scheduled = is_rebalance_day(days, today)
+    g.rebalance_today = scheduled and not g.stale and not halted and not waiting
     names = dict((c, ContextInfo.get_stock_name(c)) for c in holdings)
     held_st = set(c for c in holdings if is_st_name(names[c]))
     q = ticks(ContextInfo, holdings)
@@ -1075,6 +1363,9 @@ def daily_check(ContextInfo, today):
     sells = plan_sells(view, g.ranks, held_st, g.rebalance_today or not holdings, drop_limit(today))
     sells.update(dict((c, r) for c, r in g.pending_exit.items() if c in holdings and c not in sells))
     g.pending_exit = {}
+    if halted:
+        for code in holdings:
+            sells.setdefault(code, DD_SELL_REASON)
 
     for code, reason in sells.items():
         _, can_sell, _ = holdings[code]
@@ -1088,7 +1379,13 @@ def daily_check(ContextInfo, today):
             g.exited[code] = today
 
     g.sell_sent_at = _dt.datetime.now() if g.planned_sells else None   # 跌停、停牌的没发单，不用等，也不算"没报到账户"
-    if g.rebalance_today:
+    if halted:
+        g.refill_limit = 0
+        note = "组合回撤清仓期（%s 触发，第 %d / %d 个交易日），全部卖出、不买入" % (g.dd_fire_day, halt_elapsed(days, today, g.dd_fire_day), DD_COOLDOWN_DAYS)
+    elif waiting:
+        g.refill_limit = 0
+        note = "重启时账户空仓，等待第 %d / %d 个交易日，不买入" % (halt_elapsed(days, today, g.dd_empty_wait), DD_COOLDOWN_DAYS)
+    elif g.rebalance_today:
         note = "今天是调仓日" + ("（一次换仓：不限淘汰只数）" if drop_limit(today) is None else "")
     elif scheduled:
         note = "今天是调仓日，但信号没准备好（见上面的警告），不调仓"
@@ -1148,6 +1445,21 @@ def try_buy(ContextInfo):
     if need <= 0:
         return
 
+    reserved = pending_buy_reserve(own_orders(), holdings)
+    if reserved is None:
+        g.phase = "checked"
+        if not getattr(g, "budget_waiting", False):
+            print("[%s] 买单或成交持仓回报未齐，暂不新增买单，避免超出 %.0f 元预算" % (STRATEGY_NAME, MAX_CAPITAL))
+        g.budget_waiting = True
+        return
+    g.budget_waiting = False
+    held_value = sum(p.m_dMarketValue for code, p in own_positions() if code not in selling)
+    remaining = max(0.0, capital * CASH_RATIO - held_value - reserved)
+    if remaining < MIN_ORDER_VALUE:
+        print("[%s] 新买预算不足：资金 %.0f，持仓市值 %.0f，在途买单预留 %.0f，剩余 %.0f；不新增买单"
+              % (STRATEGY_NAME, capital, held_value, reserved, remaining))
+        return
+
     skip = just_exited(g.exited, g.signal_day)
     if skip:
         print("[%s] 上一交易日止损止盈卖掉的今天不买，排名往下顺延：%s" % (STRATEGY_NAME, " ".join(sorted(skip))))
@@ -1164,13 +1476,14 @@ def try_buy(ContextInfo):
         price, traded, up, _, ask, _ = q[code]
         if not traded or not price or (up and price >= up - 0.001):
             continue
-        budget = min(value, available)
-        if price * 100 > budget:
+        limit_price = buy_limit(price, ask, up)
+        budget = min(value, available, remaining)
+        volume = buy_volume(limit_price, budget)
+        if not volume:
             continue
-        volume = int(budget / price / 100) * 100
-        if volume < 100 or price * volume < MIN_ORDER_VALUE:
-            continue
-        order(ContextInfo, code, "买", volume, buy_limit(price, ask, up), "补仓", price)
-        available -= price * volume * 1.0005
+        order(ContextInfo, code, "买", volume, limit_price, "补仓", price)
+        used = buy_cash_needed(limit_price, volume)
+        available -= used
+        remaining -= used
         bought += 1
     print("[%s] 计划买入 %d 只，报出 %d 只" % (STRATEGY_NAME, need, bought))

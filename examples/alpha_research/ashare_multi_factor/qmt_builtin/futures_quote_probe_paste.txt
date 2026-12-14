@@ -1,0 +1,130 @@
+# coding: gbk
+"""Read-only QMT futures quote probe. Paste into a built-in Python model."""
+import json
+import math
+import time
+from datetime import datetime
+
+CODES = (
+    "PK612.ZF", "b2701.DF", "j2701.DF", "m2701.DF", "pp2701.DF",
+    "y2705.DF", "ag2612.SF", "ru2705.SF", "sn2701.SF",
+)
+POLL_SECONDS = 5
+MAX_AGE_SECONDS = 30
+
+
+def emit(event, **fields):
+    print("[FUT_QUOTE] " + json.dumps(dict(event=event, **fields), ensure_ascii=True))
+
+
+def quote_epoch(row):
+    raw = row.get("time")
+    try:
+        value = float(raw)
+        if math.isfinite(value) and 1e12 <= value < 1e13:
+            return value / 1000
+        if math.isfinite(value) and 1e9 <= value < 1e10:
+            return value
+    except (TypeError, ValueError):
+        pass
+    for name in ("stime", "timetag"):
+        value = str(row.get(name, ""))
+        for fmt in ("%Y%m%d %H:%M:%S", "%Y%m%d%H%M%S", "%Y%m%d%H%M%S.%f"):
+            try:
+                return datetime.strptime(value, fmt).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def number(value):
+    try:
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) and parsed > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def first_level(row, key):
+    try:
+        return number(row[key][0])
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def describe(row, now):
+    if not isinstance(row, dict) or not row:
+        return {"state": "NO_DATA"}
+    stamp = quote_epoch(row)
+    age = round(now - stamp, 2) if stamp is not None else None
+    bid = first_level(row, "bidPrice")
+    ask = first_level(row, "askPrice")
+    if age is None:
+        state = "NO_TIMESTAMP"
+    elif age < -2:
+        state = "FUTURE_TIMESTAMP"
+    elif age > MAX_AGE_SECONDS:
+        state = "STALE"
+    elif bid is None or ask is None:
+        state = "FRESH_NO_BOOK"
+    else:
+        state = "FRESH"
+    return dict(state=state, time=row.get("time"), stime=row.get("stime"),
+                timetag=row.get("timetag"), age_s=age, bid1=bid, ask1=ask,
+                last=number(row.get("lastPrice")))
+
+
+def quote_push(data):
+    if not isinstance(data, dict):
+        return
+    received = time.time()
+    for code, row in data.items():
+        key = str(code).upper()
+        if key in symbols:
+            previous = pushes.get(key)
+            count = previous[2] + 1 if previous else 1
+            pushes[key] = (row, received, count)
+
+
+def init(ContextInfo):
+    global symbols, pushes, next_poll
+    symbols = {code.upper() for code in CODES}
+    pushes = {}
+    next_poll = 0
+    emit("READY", codes=CODES, poll_seconds=POLL_SECONDS)
+    try:
+        sub_id = ContextInfo.subscribe_whole_quote(list(CODES), callback=quote_push)
+        emit("SUBSCRIBED" if int(sub_id) > 0 else "SUBSCRIPTION_FAILED", id=sub_id)
+    except Exception as exc:
+        emit("SUBSCRIPTION_FAILED", error=str(exc))
+    try:
+        ContextInfo.run_time("poll_quotes", f"{POLL_SECONDS}nSecond", "2020-01-01 00:00:00")
+    except Exception as exc:
+        emit("TIMER_FAILED", error=str(exc), fallback="handlebar")
+    poll_quotes(ContextInfo)
+
+
+def poll_quotes(ContextInfo):
+    global next_poll
+    now = time.time()
+    if now < next_poll:
+        return
+    next_poll = now + POLL_SECONDS
+    try:
+        quotes = ContextInfo.get_full_tick(list(CODES)) or {}
+        snapshots = {str(code).upper(): row for code, row in quotes.items()}
+    except Exception as exc:
+        emit("SNAPSHOT_ERROR", error=str(exc))
+        snapshots = {}
+    for code in CODES:
+        key = code.upper()
+        push = pushes.get(key)
+        emit("TICK", code=code, snapshot=describe(snapshots.get(key), now),
+             push=describe(push[0] if push else None, now),
+             push_count=push[2] if push else 0,
+             push_received_age_s=round(now - push[1], 2) if push else None)
+
+
+def handlebar(ContextInfo):
+    if ContextInfo.is_last_bar():
+        poll_quotes(ContextInfo)

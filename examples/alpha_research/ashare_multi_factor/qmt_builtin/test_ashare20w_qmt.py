@@ -17,6 +17,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 import ashare20w_qmt as q   # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def historical_20w_profile(monkeypatch):
+    """这些是 20 万旧实例的回放用例；5 万默认值单独在 test_ashare5w_qmt.py 验证。"""
+    monkeypatch.setattr(q, "MAX_CAPITAL", 200000.0)
+    monkeypatch.setattr(q, "MIN_ORDER_VALUE", 10000.0)
+
+
 def test_score_rank_normalized_and_weighted() -> None:
     nan = float("nan")
     f = {"X": {"a": 1.0, "b": 3.0}, "Y": {"a": 2.0, "b": nan}, "Z": {"a": 3.0, "b": 1.0}}
@@ -353,7 +360,9 @@ class _Account:
         import types
 
         return types.SimpleNamespace(m_strRemark=q.STRATEGY_NAME, m_nOrderStatus=status, m_nOffsetFlag=49 if sell else 48,
-                                     m_strInstrumentID=code[:6], m_strExchangeID=code[7:])
+                                     m_strInstrumentID=code[:6], m_strExchangeID=code[7:],
+                                     m_nVolumeTotalOriginal=3800, m_nVolumeTraded=3800 if status == 56 else 0,
+                                     m_dLimitPrice=5.05)
 
 
 HELD_1106 = ["600182.SH", "002527.SZ", "300777.SZ", "002892.SZ", "301622.SZ", "603135.SH", "603977.SH"]
@@ -930,3 +939,466 @@ def test_two_stage_factors_match_lab_definition() -> None:
     assert f["amihud_20"] == pytest.approx(lab["amihud_20"][-1], rel=1e-12)
     short = q.stock_factors(o[:20], h[:20], l_[:20], c[:20], v[:20], a[:20], [0.0] * 20)
     assert math.isnan(short["amihud_20"]), "不足 21 根K线（20 个日收益）为空，与本地 rolling_sum 一致"
+
+
+# ======================================================================
+# 组合回撤清仓（状态存 QMT 服务器，不读写本地文件）
+# ======================================================================
+def test_strategy_reads_no_files_and_imports_nothing_extra() -> None:
+    """QMT 内置策略运行时不能读文件：源文件里不能出现 open，也不能多 import"""
+    import ast
+
+    tree = ast.parse(Path(q.__file__).read_text(encoding="utf-8"))
+    calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert "open" not in calls
+    imports = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    imports |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    assert imports == {"datetime", "math", "sys"}
+
+
+def test_drawdown_same_days_as_backtest_risk_manager() -> None:
+    """随机净值路径：QMT 每个交易日开盘是否在清仓期，与回测前一天收盘的风控档位完全一致"""
+    import random
+
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from risk_manager import RiskLevel, RiskManager
+
+    fires = 0
+    random.seed(7)
+    days = [str(20200000 + i) for i in range(500)]
+    for _ in range(30):
+        risk = RiskManager(max_drawdown=q.DD_LIMIT, reduce_drawdown=-1.0, cooldown_days=q.DD_COOLDOWN_DAYS)
+        nav = 200000.0
+        risk.update(nav)
+        index, peak, fire = 1.0, 1.0, ""
+        for i in range(1, len(days) - 1):
+            rate = random.gauss(0.0005, 0.03)
+            nav *= 1 + rate
+            before = risk.halt_count
+            risk.update(nav)
+            index, peak, fire = q.update_drawdown(index, peak, fire, days[i], rate, q.halt_elapsed(days, days[i], fire))
+            assert (fire == days[i]) == (risk.halt_count > before)
+            assert q.in_drawdown_halt(days, days[i + 1], fire) == (risk.level == RiskLevel.HALT)
+            fires += risk.halt_count > before
+    assert fires > 30, "随机路径要真的触发过清仓，这个对照才有意义"
+
+
+def test_in_drawdown_halt_covers_ten_trading_days() -> None:
+    days = [f"2026{i:04d}" for i in range(1, 16)]
+    assert not q.in_drawdown_halt(days, days[1], ""), "没有触发"
+    assert not q.in_drawdown_halt(days, days[0], days[0]), "触发是收盘后的事，当天开盘不算"
+    assert all(q.in_drawdown_halt(days, days[i], days[0]) for i in range(1, 11))
+    assert not q.in_drawdown_halt(days, days[11], days[0]), "第 11 个交易日开盘买回"
+    assert not q.in_drawdown_halt(days, days[3], "20990101"), "触发日不在日历里：不算清仓期"
+
+
+def test_day_return_counts_trades_and_fees() -> None:
+    deals = [("600000.SH", True, 1000, 19000.0, 30.0), ("600001.SH", False, 1000, 20000.0, 5.0)]
+    assert q.deals_net_cash(deals) == pytest.approx(-1035.0)
+    assert q.day_return(190000.0, 200000.0, 191035.0, -1035.0) == pytest.approx(0.0), "换股本身不是盈亏，只有手续费和涨跌才是"
+    assert q.day_return(190000.0, 200000.0, 186000.0, 0.0) == pytest.approx(-0.02)
+
+
+def test_volumes_match() -> None:
+    last = {"600000.SH": 1000, "600001.SH": 500}
+    deals = [("600000.SH", True, 1000, 1.0, 0.0), ("600002.SH", False, 300, 1.0, 0.0)]
+    assert q.volumes_match(last, deals, {"600001.SH": 500, "600002.SH": 300})
+    assert not q.volumes_match(last, deals, {"600001.SH": 500}), "买的没进持仓"
+    assert not q.volumes_match(last, [], {}), "持仓查询突然返回空，不能当成全亏了"
+    assert not q.volumes_match({"600000.SH": 1000}, [], {"600000.SH": 1300}), "送转股"
+
+
+def _deal(code, sell, volume, amount, fee=0.0):
+    import types
+
+    return types.SimpleNamespace(m_strInstrumentID=code[:6], m_strExchangeID=code[7:], m_nOffsetFlag=49 if sell else 48,
+                                 m_nVolume=volume, m_dPrice=amount / volume, m_dTradeAmount=amount, m_dComssion=fee)
+
+
+DD_DAYS = [f"202611{i:02d}" for i in range(1, 21)]
+
+
+def _close_account(monkeypatch: pytest.MonkeyPatch, held):
+    """收盘记净值用的假账户：10 只，每只市值 19000，账户可用资金 1000 万"""
+    acct = _Account(held, price=10.0)
+    acct.install(monkeypatch)
+    acct.deals = []
+    detail = acct.detail
+    monkeypatch.setattr(q, "get_trade_detail_data", lambda a, k, w: acct.deals if w == "deal" else detail(a, k, w), raising=False)
+    monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: DD_DAYS)
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: False)
+    for name, value in (("dd_index", 1.0), ("dd_peak", 1.0), ("dd_fire_day", ""), ("dd_day", ""), ("dd_last", None),
+                        ("dd_empty_wait", ""), ("dd_state_known", True), ("dd_loaded", True)):
+        monkeypatch.setattr(q.g, name, value, raising=False)
+    acct.store = {}
+    monkeypatch.setattr(q, "get_py_key", lambda key: (acct.store.get(key, ""), 0, ""), raising=False)
+    monkeypatch.setattr(q, "save_py_key", lambda key, value: (acct.store.__setitem__(key, value), (0, ""))[1], raising=False)
+    _ready_to_buy(NEW_RANKS)
+    q.g.stale, q.g.pending_exit, q.g.sell_sent_at, q.g.phase, q.g.rebalance_today = False, {}, None, "idle", False
+    return acct
+
+
+def _close(acct, day, each=None):
+    import datetime as dt
+
+    if each is not None:
+        for p in acct.positions:
+            p.m_dMarketValue = each
+    q.drawdown_close(acct, dt.datetime.strptime(day + "1505", "%Y%m%d%H%M"))
+
+
+FULL_TEN = FULL_NINE + ["000010.SZ"]
+
+
+def test_drawdown_waits_for_the_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    acct = _close_account(monkeypatch, FULL_TEN)
+    q.drawdown_close(acct, dt.datetime(2026, 11, 1, 15, 4))
+    assert q.g.dd_last is None, "15:05 之前不记"
+    _close(acct, DD_DAYS[0])
+    assert q.g.dd_last[0] == DD_DAYS[0] and q.g.dd_index == 1.0, "第一天只记基准"
+
+
+def test_drawdown_halt_sells_all_waits_ten_days_then_buys_back(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 19000.0 - 3200.0)          # 10 只共亏 3.2 万 = 20 万的 -16%
+    assert q.g.dd_fire_day == DD_DAYS[1] and q.g.dd_index == pytest.approx(0.84)
+    assert "触发清仓" in capsys.readouterr().out
+    assert acct.sent == [], "触发当天收盘不下单"
+
+    # 第二天 09:31：全部卖出，调仓日也不买
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    q.daily_check(acct, DD_DAYS[2])
+    assert sorted(a[3] for a in acct.sent) == sorted(FULL_TEN) and {a[0] for a in acct.sent} == {24}
+    assert not q.g.rebalance_today and "全部卖出、不买入" in capsys.readouterr().out
+    q.g.sell_sent_at = None
+
+    # 成交后空仓
+    acct.deals = [_deal(c, True, 1000, 15800.0, 30.0) for c in FULL_TEN]
+    acct.positions = []
+    _close(acct, DD_DAYS[2])
+    acct.deals = []
+
+    # 空仓期每天都不买；第 10 个交易日收盘后最高点重算
+    sent = len(acct.sent)
+    for k in range(3, 12):
+        q.new_day(acct, DD_DAYS[k])
+        q.g.ranks = NEW_RANKS
+        q.daily_check(acct, DD_DAYS[k])
+        assert not q.g.rebalance_today and len(acct.sent) == sent, DD_DAYS[k]
+        _close(acct, DD_DAYS[k])
+    assert q.g.dd_fire_day == "" and q.g.dd_peak == q.g.dd_index
+    assert "清仓期结束" in capsys.readouterr().out
+
+    # 第 11 个交易日买回 10 只，不再清仓
+    q.new_day(acct, DD_DAYS[12])
+    q.g.ranks = NEW_RANKS
+    q.daily_check(acct, DD_DAYS[12])
+    assert q.g.rebalance_today
+    q.g.sell_sent_at = None
+    q.try_buy(acct)
+    assert len(acct.sent) == sent + 10 and {a[0] for a in acct.sent[sent:]} == {23}
+
+
+def test_halt_keeps_trying_limit_down_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """跌停卖不掉的留到第二天接着卖"""
+    acct = _close_account(monkeypatch, FULL_TEN)
+    q.g.dd_fire_day = DD_DAYS[1]
+    blocked = FULL_TEN[0]
+    real = acct.get_instrumentdetail
+    acct.get_instrumentdetail = lambda code: {"DownStopPrice": 10.0} if code == blocked else real(code)
+    q.daily_check(acct, DD_DAYS[2])
+    assert blocked not in [a[3] for a in acct.sent] and q.g.pending_exit == {blocked: q.DD_SELL_REASON}
+
+
+def test_restart_during_halt_does_not_buy(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _close_account(monkeypatch, [])
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    q.g.dd_fire_day = DD_DAYS[1]
+    q.resume_today(acct, DD_DAYS[3], "1000")
+    assert q.g.phase == "bought" and "不买入" in capsys.readouterr().out
+
+
+def test_preview_says_no_trades_during_halt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    q.g.dd_fire_day = DD_DAYS[1]
+    q.preview_rebalance(acct, NEW_RANKS, DD_DAYS[1], "预览")
+    assert "不调仓、不买入" in capsys.readouterr().out
+
+
+def test_cash_flows_do_not_look_like_losses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """账户出入金：可用资金变了，但持仓和成交没变，净值不动"""
+    import types
+
+    acct = _close_account(monkeypatch, FULL_TEN)
+    detail = q.get_trade_detail_data
+    cash = {"now": 1e7}
+    monkeypatch.setattr(q, "get_trade_detail_data",
+                        lambda a, k, w: [types.SimpleNamespace(m_dAvailable=cash["now"])] if w == "account" else detail(a, k, w), raising=False)
+    _close(acct, DD_DAYS[0], 19000.0)
+    cash["now"] = 5e6
+    _close(acct, DD_DAYS[1], 19000.0)
+    assert q.g.dd_index == pytest.approx(1.0) and q.g.dd_fire_day == ""
+
+
+@pytest.mark.parametrize("case", ["持仓突然查不到", "送转股", "漏了一天", "盈亏离谱"])
+def test_bad_data_never_triggers_a_sell(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, case: str) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    day = DD_DAYS[1]
+    if case == "持仓突然查不到":
+        acct.positions = []
+    elif case == "送转股":
+        acct.positions[0].m_nVolume = 1300
+        acct.positions[0].m_dMarketValue = 10000.0
+    elif case == "漏了一天":
+        day = DD_DAYS[3]
+        for p in acct.positions:
+            p.m_dMarketValue = 10000.0
+    else:
+        for p in acct.positions:
+            p.m_dMarketValue = 5000.0
+    _close(acct, day)
+    assert q.g.dd_index == pytest.approx(1.0) and q.g.dd_fire_day == ""
+    assert "按 0 算" in capsys.readouterr().out
+    assert q.g.dd_last[0] == day, "基准换成今天，明天接着算"
+
+
+def test_missing_market_value_retries_next_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    acct.positions[0].m_dMarketValue = 0.0
+    _close(acct, DD_DAYS[1])
+    assert q.g.dd_day == DD_DAYS[0] and q.g.dd_index == 1.0, "市值还没回报：今天还没算，下一分钟再试"
+
+
+def test_error_in_drawdown_does_not_stop_bars_update(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """记净值出错只报警，收盘补日线照常"""
+    acct = _close_account(monkeypatch, FULL_TEN)
+    monkeypatch.setattr(q.g, "disabled", False, raising=False)
+    monkeypatch.setattr(q, "drawdown_close", lambda ctx, now: 1 / 0)
+    monkeypatch.setattr(q, "bars_target_day", lambda *a: "")
+    q.update_bars(acct)
+    assert "记录组合净值出错" in capsys.readouterr().out
+
+
+def _empty_restart(monkeypatch: pytest.MonkeyPatch, held=()):
+    """刚重启（内存里什么都没有）"""
+    acct = _close_account(monkeypatch, list(held))
+    monkeypatch.setattr(q.g, "dd_empty_wait", "", raising=False)
+    monkeypatch.setattr(q.g, "dd_state_known", False, raising=False)
+    return acct
+
+
+def test_empty_restart_waits_ten_trading_days_then_builds(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    """清仓期内重启：账户空仓、内存里没有触发日，不能马上买回"""
+    acct = _empty_restart(monkeypatch)
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    for k in range(5, 15):
+        q.new_day(acct, DD_DAYS[k])
+        q.g.ranks = NEW_RANKS
+        q.daily_check(acct, DD_DAYS[k])
+        assert not q.g.rebalance_today and acct.sent == [], DD_DAYS[k]
+    assert "不买入" in capsys.readouterr().out
+    q.new_day(acct, DD_DAYS[15])
+    q.g.ranks = NEW_RANKS
+    q.daily_check(acct, DD_DAYS[15])
+    assert q.g.rebalance_today, "等满 10 个交易日后建仓"
+    q.try_buy(acct)
+    assert len(acct.sent) == 10
+
+
+def test_empty_at_restart_is_never_a_reason_to_sell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """持仓查询在重启后第一次偶尔返回空：第二天看到持仓就取消等待，不卖、照常补仓"""
+    acct = _empty_restart(monkeypatch)
+    q.daily_check(acct, DD_DAYS[5])
+    assert q.g.dd_empty_wait == DD_DAYS[4] and acct.sent == []
+
+    real = _Account(HELD_1106, price=10.0)
+    acct.positions = real.positions
+    q.new_day(acct, DD_DAYS[6])
+    q.g.ranks = NEW_RANKS
+    q.daily_check(acct, DD_DAYS[6])
+    assert q.g.dd_empty_wait == "" and acct.sent == [] and q.g.refill_limit == 3
+
+
+def test_restart_with_holdings_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _empty_restart(monkeypatch, FULL_TEN)
+    q.daily_check(acct, DD_DAYS[5])
+    assert q.g.dd_empty_wait == "" and q.g.dd_state_known
+
+
+def test_empty_restart_build_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _empty_restart(monkeypatch)
+    monkeypatch.setattr(q, "DD_EMPTY_START_BUILD", True)
+    q.daily_check(acct, DD_DAYS[5])
+    assert q.g.rebalance_today, "用户确认要马上建仓"
+
+
+def test_empty_after_known_halt_buys_back_on_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """粘贴时带了清仓触发日：清仓期满当天建仓，不再多等"""
+    acct = _empty_restart(monkeypatch)
+    q.g.dd_fire_day = DD_DAYS[0]
+    q.daily_check(acct, DD_DAYS[11])
+    assert q.g.rebalance_today and q.g.dd_empty_wait == ""
+
+
+def test_restart_during_empty_wait_does_not_buy(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _empty_restart(monkeypatch)
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    q.resume_today(acct, DD_DAYS[5], "1000")
+    assert q.g.phase == "bought" and q.g.dd_empty_wait == DD_DAYS[4] and "不买入" in capsys.readouterr().out
+
+
+def _restart():
+    """模拟重启：内存清空，只有 QMT 服务器上的记录还在"""
+    q.g.dd_index, q.g.dd_peak, q.g.dd_fire_day, q.g.dd_empty_wait = 1.0, 1.0, "", ""
+    q.g.dd_state_known, q.g.dd_loaded, q.g.dd_day, q.g.dd_last = False, False, "", None
+    q.g.pending_exit = {}
+    q.load_dd_state()
+
+
+def test_dd_state_round_trip() -> None:
+    last = ("20261110", 132090.0, 200000.0, {"600000.SH": 1000, "300001.SZ": 500})
+    assert q.decode_dd_state(q.encode_dd_state(0.9163, 1.0, "20261109", last)) == (0.9163, 1.0, "20261109", last)
+    empty = ("20261110", 0.0, 200000.0, {})
+    assert q.decode_dd_state(q.encode_dd_state(1.0, 1.0, "", empty)) == (1.0, 1.0, "", empty)
+
+
+@pytest.mark.parametrize("bad", ["乱码", "2|1|1||20261110|1|1|", "1|x|1||20261110|1|1|", "1|-1|1||20261110|1|1|", "1|1|1||abc|1|1|",
+                                 "1|1|1||20261110|1|1|600000.SH:abc", "20261110-120418|-0.0837|20261110|0.9163|1.0000"])
+def test_bad_state_is_rejected(bad: str) -> None:
+    assert q.decode_dd_state(bad) is None
+
+
+def test_restart_gives_same_drawdown_as_no_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """重启后第二天的盈亏也照常算，和没重启完全一样"""
+    def run(restart):
+        acct = _close_account(monkeypatch, FULL_TEN)
+        _close(acct, DD_DAYS[0], 19000.0)
+        _close(acct, DD_DAYS[1], 18000.0)
+        if restart:
+            _restart()
+        _close(acct, DD_DAYS[2], 17500.0)
+        return q.g.dd_index, q.g.dd_peak, q.g.dd_last[0]
+
+    assert run(True) == run(False) == (pytest.approx(0.92625), 1.0, DD_DAYS[2])
+
+
+def test_restart_after_close_does_not_count_the_day_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 18000.0)
+    _restart()
+    _close(acct, DD_DAYS[1], 18000.0)
+    assert q.g.dd_index == pytest.approx(0.95) and q.g.dd_day == DD_DAYS[1]
+
+
+def test_restart_during_halt_keeps_selling_and_not_buying(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 15800.0)
+    _restart()
+    assert q.g.dd_fire_day == DD_DAYS[1]
+
+    monkeypatch.setattr(q, "is_rebalance_day", lambda days, day: True)
+    q.daily_check(acct, DD_DAYS[2])
+    assert sorted(a[3] for a in acct.sent) == sorted(FULL_TEN) and not q.g.rebalance_today
+
+    acct.deals = [_deal(c, True, 1000, 15800.0, 30.0) for c in FULL_TEN]
+    acct.positions = []
+    _close(acct, DD_DAYS[2])
+    acct.deals = []
+    _restart()
+    sent = len(acct.sent)
+    q.daily_check(acct, DD_DAYS[3])
+    assert not q.g.rebalance_today and len(acct.sent) == sent, "空仓期内重启不买回"
+    assert q.g.dd_empty_wait == "", "状态读到了，不用再多等"
+
+
+def test_empty_account_with_a_record_builds_without_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """读到了状态、不在清仓期：空仓就是真的该建仓"""
+    acct = _close_account(monkeypatch, [])
+    _close(acct, DD_DAYS[4])
+    _restart()
+    q.daily_check(acct, DD_DAYS[5])
+    assert q.g.rebalance_today and q.g.dd_empty_wait == ""
+
+
+@pytest.mark.parametrize("fail", ["返回错误", "抛异常"])
+def test_read_failure_never_overwrites_the_record_and_retries(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, fail: str) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 18000.0)
+    good, saved = q.get_py_key, dict(acct.store)
+
+    def broken(key):
+        if fail == "抛异常":
+            raise RuntimeError("no server")
+        return "", -1, "no server"
+
+    monkeypatch.setattr(q, "get_py_key", broken, raising=False)
+    _restart()
+    assert not q.g.dd_loaded and "读 QMT 里存的组合回撤状态失败" in capsys.readouterr().out
+    _close(acct, DD_DAYS[2], 17500.0)
+    assert acct.store == saved and "今天不保存" in capsys.readouterr().out
+
+    monkeypatch.setattr(q, "get_py_key", good, raising=False)
+    _close(acct, DD_DAYS[3], 17500.0)
+    assert q.g.dd_loaded and q.g.dd_index == pytest.approx(0.95) and q.g.dd_last[0] == DD_DAYS[3], "恢复后接着原来的回撤算"
+    assert "状态已存" in capsys.readouterr().out and acct.store != saved
+
+
+@pytest.mark.parametrize("fail", ["存失败", "读回来不一样", "抛异常"])
+def test_save_failure_only_warns(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, fail: str) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+
+    def broken_save(key, value):
+        if fail == "抛异常":
+            raise RuntimeError("no server")
+        return (1, "full") if fail == "存失败" else (0, "")
+
+    monkeypatch.setattr(q, "save_py_key", broken_save, raising=False)
+    _close(acct, DD_DAYS[0], 19000.0)
+    assert q.g.dd_last[0] == DD_DAYS[0] and "重启会丢" in capsys.readouterr().out
+
+
+def test_saved_message_is_in_the_daily_line(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    out = capsys.readouterr().out
+    assert "组合净值" in out and "状态已存" in out and acct.store[q.DD_STATE_KEY].startswith("1|")
+
+
+def test_ignore_up_to_clears_old_state_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 18000.0)
+    monkeypatch.setattr(q, "DD_STATE_IGNORE_UP_TO", DD_DAYS[1])
+    _restart()
+    assert q.g.dd_index == 1.0 and q.g.dd_last is None and not q.g.dd_state_known
+
+    _close(acct, DD_DAYS[2], 18000.0)
+    _restart()
+    assert q.g.dd_last[0] == DD_DAYS[2], "之后存的照常用，常量不用改回来"
+
+
+def test_bad_record_counts_as_no_record(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    acct = _close_account(monkeypatch, FULL_TEN)
+    acct.store[q.DD_STATE_KEY] = "乱码"
+    _restart()
+    assert q.g.dd_loaded and not q.g.dd_state_known and q.g.dd_index == 1.0 and "格式不对" in capsys.readouterr().out
+
+
+def test_init_reads_state_from_qmt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    acct = _close_account(monkeypatch, FULL_TEN)
+    _close(acct, DD_DAYS[0], 19000.0)
+    _close(acct, DD_DAYS[1], 18000.0)
+    monkeypatch.setattr(q, "ACCOUNT", "acct")
+    monkeypatch.setattr(q, "rebalance_note", lambda *a: "")
+    q.init(types.SimpleNamespace(set_account=lambda a: None, schedule_run=lambda *a: None))
+    assert q.g.dd_loaded and q.g.dd_index == pytest.approx(0.95) and q.g.dd_last[0] == DD_DAYS[1] and q.g.dd_day == DD_DAYS[1]

@@ -1,0 +1,24 @@
+{
+  "strategy_name": "ashare20w",
+  "capital": 50000.0,
+  "signal": "twostage_qmt",
+  "setting": {
+    "top_k": 10,
+    "n_drop": 2,
+    "buffer_ratio": 1.5,
+    "rebalance_days": 5,
+    "cash_ratio": 0.95,
+    "max_weight": 0.15,
+    "min_order_value": 2000.0,
+    "stop_loss": -0.08,
+    "take_profit": 0.25,
+    "max_drawdown": -0.15,
+    "reduce_drawdown": -1.0,
+    "reentry_days": 0,
+    "refill_after_exit": 2,
+    "skip_exited": 1
+  },
+  "qmt_source": "ashare20w_qmt.py",
+  "activation": "User replaces and starts exactly one live instance in QMT Model Trading.",
+  "budget_change_does_not_liquidate_existing_positions": true
+}

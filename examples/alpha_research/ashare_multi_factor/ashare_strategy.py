@@ -88,6 +88,11 @@ class AShareMultiFactorStrategy(AlphaStrategy):
     refill_after_exit: int = 0
     # 1 = 止损止盈卖掉的股票，卖出当天和第二天都不买，排名往下顺延（与 QMT 实盘一致）
     skip_exited: int = 0
+    # 大盘转弱时降仓：全市场个股日收益中位数累乘成等权指数，收盘低于 regime_ma 日均线时，
+    # 持仓只数降到 top_k × regime_scale（排名靠后的先卖，次日开盘卖），站回均线后按排名补回。
+    # 0 为不启用
+    regime_ma: int = 0
+    regime_scale: float = 0.5
     # 止损止盈的判断时点。1 = 用当天开盘价判断、当天开盘卖出，与实盘 09:31 用最新价检查一致
     # （开盘价 09:30 即可知，不是未来函数；需配合 AShareBacktestingEngine 的开盘回调）；
     # 0 = 用收盘价判断、次日开盘卖出（旧口径，隔夜跳空要晚一天才卖）
@@ -214,6 +219,9 @@ class AShareMultiFactorStrategy(AlphaStrategy):
                 if self.refill_after_exit and len(self.exit_symbols) > before:
                     # 卖单次日开盘成交，再下一根K线用到账现金补仓（与调仓"先卖后买"一致）
                     self.refill_at = self.bar_count + 1
+
+                if self.regime_ma:
+                    self.trim_to_scale(bars, signal)
 
             self.bar_count += 1
 
@@ -412,7 +420,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
             return
 
         portfolio_value: float = self.get_portfolio_value()
-        scale: float = self.risk.get_position_scale()
+        scale: float = self.position_scale()
 
         target_count, target_value = self.calculate_position_plan(portfolio_value, scale)
 
@@ -473,6 +481,41 @@ class AShareMultiFactorStrategy(AlphaStrategy):
 
         return False
 
+    def regime_factor(self) -> float:
+        """大盘择时的仓位比例：等权指数今天收盘在 regime_ma 日均线之下时为 regime_scale，否则为 1"""
+        if not self.regime_ma or len(self.market_rets) < self.regime_ma:
+            return 1.0
+
+        level: np.ndarray = np.cumprod(1 + np.array(self.market_rets[-self.regime_ma:]))
+        return self.regime_scale if level[-1] < level.mean() else 1.0
+
+    def position_scale(self) -> float:
+        """当前的仓位比例：组合风控档位 × 大盘择时"""
+        return self.risk.get_position_scale() * self.regime_factor()
+
+    def trim_to_scale(self, bars: dict[str, BarData], signal: pl.DataFrame) -> None:
+        """
+        持仓只数超过当前目标时，把排名最靠后的卖到目标以内
+
+        这是降风险的卖出，不受 n_drop 和最短持有期限制；T+1、跌停、停牌卖不掉的跳过，下一根K线再看。
+        已经决定卖出的（止损止盈、调仓淘汰）不重复算。
+        """
+        target_count, _ = self.calculate_position_plan(self.get_portfolio_value(), self.position_scale())
+        keep: list[str] = [s for s in self.get_pos_symbols() if s not in self.exit_symbols and self.get_target(s) > 0]
+        extra: int = len(keep) - target_count
+        if extra <= 0:
+            return
+
+        ranks: dict[str, int] = {s: i for i, s in enumerate(signal["vt_symbol"])}
+        keep.sort(key=lambda s: ranks.get(s, len(ranks)), reverse=True)
+        for vt_symbol in keep:
+            if extra <= 0:
+                break
+            if self.holding_days[vt_symbol] < 1 or self.is_suspended(vt_symbol, bars) or self.is_limit_down(vt_symbol, bars):
+                continue
+            self.set_target(vt_symbol, 0)
+            extra -= 1
+
     def calculate_position_plan(self, portfolio_value: float, scale: float = 1.0) -> tuple[int, float]:
         """
         计算目标持仓数与单票目标金额
@@ -525,7 +568,7 @@ class AShareMultiFactorStrategy(AlphaStrategy):
         """获取当前风控档位下的目标持仓数"""
         count, _ = self.calculate_position_plan(
             self.get_portfolio_value(),
-            self.risk.get_position_scale()
+            self.position_scale()
         )
         return count
 

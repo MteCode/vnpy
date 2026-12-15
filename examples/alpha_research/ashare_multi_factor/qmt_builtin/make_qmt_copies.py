@@ -83,7 +83,26 @@ def make_copies(name: str) -> None:
     (HERE / f"{src.stem}_paste.py").write_text(first + "\n" + PASTE_NOTE + rest, encoding="utf-8")
 
 
+def make_new_stock(repair=None):
+    """NEW 保持原预算及最低委托，资金账号由模型交易注入。"""
+    src = HERE / "ashare20w_qmt.py"
+    text = live_trading(src.read_text(encoding="utf8"))
+    text = re.sub(r"^MAX_CAPITAL = .*", "MAX_CAPITAL = 200000.0", text, count=1, flags=re.M)
+    text = re.sub(r"^MIN_ORDER_VALUE = .*", "MIN_ORDER_VALUE = 10000.0", text, count=1, flags=re.M)
+    text = text.replace("当前上限 5 万", "当前上限 20 万").replace("# coding: utf-8", "# coding: gbk", 1)
+    if 'ACCOUNT = ""' not in text or 'MAX_CAPITAL = 200000.0' not in text:
+        raise ValueError("NEW 参数生成失败")
+    stem = "new_stock_20w"
+    if repair:
+        text = text.replace("DD_REPAIR = None", "DD_REPAIR = " + repr(repair), 1)
+        stem += "_restore"
+    (HERE / f"{stem}_gbk.py").write_bytes(text.encode("gbk"))
+    first, rest = text.split("\n", 1)
+    (HERE / f"{stem}_paste.py").write_text(first+"\n"+PASTE_NOTE+rest, encoding="utf8")
+
+
 def main() -> None:
+    make_new_stock()
     for name in SOURCES:
         make_copies(name)
         print(f"已生成 {name} 的 _gbk.py（导入用）与 _paste.py（复制粘贴用）")

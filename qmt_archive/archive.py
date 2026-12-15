@@ -11,6 +11,12 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
+if __package__:
+    from . import positions as stock_report, research
+else:
+    import positions as stock_report
+    import research
+
 STOCK = Path("D:/NEW-QMT/Logs/Stock")
 CAPITAL = 200000
 HOME = Path(__file__).resolve().parent / "data"
@@ -30,6 +36,7 @@ def connect(home=HOME):
         ret real, nav real, drawdown real, changes text, note text,
         primary key(market,account,day));
     """)
+    research.schema(db)
     return db
 
 
@@ -37,7 +44,7 @@ def save(db, market, account, kind, day, key, stamp, row):
     db.execute(
         """insert into records values(?,?,?,?,?,?,?)
         on conflict do update set stamp=excluded.stamp,payload=excluded.payload
-        where excluded.stamp>=records.stamp and excluded.payload<>records.payload""",
+        where excluded.stamp>=records.stamp and (excluded.payload<>records.payload or (excluded.kind='Snapshot' and excluded.stamp>records.stamp))""",
         (market, account, kind, day, key, stamp, json.dumps(row, ensure_ascii=False)),
     )
 
@@ -112,7 +119,7 @@ def stock(db, root=STOCK):
         times = set(data.get("Account", [])) & set(data.get("PositionStatics", []))
         for tm in sorted(times, reverse=True):
 
-            def read(kind):
+            def read(kind, day=day, tm=tm):
                 return [
                     r
                     for r in parse((root / f"{kind}-{day}_{tm}.csv").read_bytes())
@@ -135,7 +142,8 @@ def stock(db, root=STOCK):
             row["positions"] = {
                 r["证券代码"]: {
                     k: r[k]
-                    for k in "证券名称 当前拥股 市值 最新价 当日盈亏 成本价".split()
+                    for k in "证券名称 当前拥股 市值 最新价 当日盈亏 成本价 持仓成本 盈亏 盈亏比例".split()
+                    if k in r
                 }
                 for r in positions
             }
@@ -172,6 +180,8 @@ def calculate(db, market, account):
     equity = CAPITAL
     before = {}
     prev_mv = 0
+    previous = {}
+    db.execute("delete from attribution")
     for i, day in enumerate(days):
         _, stamp, r = snaps[day][0]
         nxt = snaps[days[i + 1]][0][2] if i + 1 < len(days) else None
@@ -179,6 +189,9 @@ def calculate(db, market, account):
             k: int(v["当前拥股"])
             for k, v in r["positions"].items()
             if int(v["当前拥股"])
+        }
+        values = {
+            k: float(r["positions"][k].get("市值", r["总市值"])) for k in holdings
         }
         mv = float(r["总市值"])
         note = "收盘" if stamp[8:] >= "150000" else "盘中"
@@ -194,7 +207,21 @@ def calculate(db, market, account):
             }
         ):
             mv = float(nxt["总市值"]) - float(nxt["今日盈亏"])
+            values = {
+                k: float(nxt["positions"][k].get("市值", nxt["总市值"]))
+                - float(nxt["positions"][k].get("当日盈亏", nxt["今日盈亏"]))
+                for k in holdings
+            }
             note = "次日反推"
+        if stamp[8:] < "150000" and nxt:
+            closing = research.close_positions(day, holdings)
+            if (
+                closing
+                and note == "次日反推"
+                and abs(sum(closing.values()) - mv) <= 0.02
+            ):
+                values = closing
+                note = "日线复核"
         cash = 0
         expected = before.copy()
         for _, _, trade in deals[day]:
@@ -211,6 +238,10 @@ def calculate(db, market, account):
             if i
             else 0
         )
+        research.attribute(
+            db, day, previous if i else values, values, deals[day] if i else [], pnl
+        )
+        previous = values
         prev_mv = mv
         ret = pnl / equity
         equity += pnl
@@ -236,27 +267,15 @@ def calculate(db, market, account):
         )
 
 
-def plot(values):
-    low, high = min(values + [1]), max(values + [1])
-
-    def y(v):
-        return 135 - 115 * (v - low) / max(high - low, 0.00001)
-
-    points = " ".join(
-        f"{10 + 880 * i / max(len(values) - 1, 1):.2f},{y(v):.2f}"
-        for i, v in enumerate(values)
-    )
-    return f'<svg viewBox="0 0 900 150"><path d="M10 {y(1)}h880" stroke="#9ab1bb" stroke-dasharray="5 4"/><polyline points="{points}" fill="none" stroke="#00837a" stroke-width="3"/></svg>'
-
-
 def report(db, home=HOME, errors=()):
-    text = """<!doctype html><html lang="zh"><meta charset="utf-8"><title>QMT 每日归档</title>
+    research.export_scores(db, home)
+    text = """<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NEW 股票收益报告</title>
     <style>body{max-width:1150px;margin:auto;padding:30px;font:15px/1.7 'Microsoft YaHei',sans-serif;color:#183850;background:#eff4f6}
     section{background:white;padding:24px;margin:24px 0;border-radius:14px;overflow:auto}
     table{width:100%;border-collapse:collapse;text-align:right;font-variant-numeric:tabular-nums}
     td,th{padding:7px;border-bottom:1px solid #dde7ea}th{background:#e6f1ef}
     b{color:#00746c}small{color:#567}summary{cursor:pointer}svg{width:100%}</style>
-    <h1>QMT · 每日交易归档</h1>"""
+    <h1>NEW · 股票收益报告</h1>"""
     text += datetime.now().strftime("生成于 %Y-%m-%d %H:%M · 请核对各账户最后日期")
     text += "".join("<p>更新失败 " + escape(e) + "</p>" for e in errors)
     for market, account in db.execute(
@@ -266,12 +285,18 @@ def report(db, home=HOME, errors=()):
             "select day,stamp,equity,pnl,ret,nav,drawdown,changes,note from daily where market=? and account=? order by day",
             (market, account),
         ).fetchall()
-        title = "股票 · ashare20w 组合估算"
-        desc = (
-            "20 万元基准，按全部持股、成交现金及费用估算，未计独立分红。首日收盘归一。"
+        text += stock_report.dashboard(
+            db,
+            home,
+            rows,
+            load(db, market, account, "Snapshot"),
+            load(db, market, account, "Deal"),
+            CAPITAL,
+            account,
         )
-        text += f"<section><h2>{title} · ****{account}</h2>{desc}<p>{rows[0][0]} — {rows[-1][0]}　<b>累计 {rows[-1][5] - 1:+.2%}</b>　最大回撤 {min(r[6] for r in rows):.2%}</p>"
-        text += plot([r[5] for r in rows])
+        text += (
+            research.panels(db, rows) + '<section id="daily"><h2>每日账本与成交</h2>'
+        )
         text += (
             "<table><tr>"
             + "".join(
@@ -349,6 +374,29 @@ def main():
         db.rollback()
         logging.exception("NEW stock import")
         errors.append("NEW")
+    try:
+        days = [
+            d
+            for d, v in load(db, "stock", "1162", "Snapshot").items()
+            if v[0][2]["交易日"] == d
+        ]
+        with db:
+            research.refresh(db, days)
+            research.ingest(db, days)
+        missing = [
+            d
+            for d in days[-10:]
+            if not db.execute("select 1 from scores where day=?", (d,)).fetchone()
+        ]
+        if missing:
+            if __package__:
+                from .replay import replay
+            else:
+                from replay import replay
+            replay(db, missing)
+    except Exception:
+        logging.exception("research")
+        errors.append("行业、指数或因子")
     with db:
         for market, account in db.execute(
             "select distinct market,account from records where kind='Snapshot'"

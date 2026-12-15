@@ -9,6 +9,16 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import ashare20w_qmt as q  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def legacy_order_fixture(monkeypatch):
+    # 旧组合回放使用无日期、无柜台的历史快照。实盘门控单独用完整回报测试。
+    monkeypatch.setattr(q, "prepare_order", lambda *args: True)
+    monkeypatch.setattr(q, "account_ready", lambda day: True)
+    monkeypatch.setattr(q, "dated_details", lambda kind, field, day: q.get_trade_detail_data(q.ACCOUNT,"stock",kind))
+    monkeypatch.setattr(q.g, "day", "", raising=False)
+    monkeypatch.setattr(q.g, "dd_dirty", False, raising=False)
+
+
 
 def setup_client(monkeypatch, held_value=0.0, orders=(), price=5.0):
     positions = ([SimpleNamespace(m_strInstrumentID="600999", m_strExchangeID="SH", m_nVolume=1000,
@@ -19,7 +29,7 @@ def setup_client(monkeypatch, held_value=0.0, orders=(), price=5.0):
     monkeypatch.setattr(q, "get_trade_detail_data", lambda a, k, what: {
         "position": positions, "order": list(orders), "account": [account]}.get(what, []), raising=False)
     monkeypatch.setattr(q, "passorder", lambda *args: sent.append(args), raising=False)
-    monkeypatch.setattr(q, "g", SimpleNamespace(sell_sent_at=None, phase="checked", order_check_at=None,
+    monkeypatch.setattr(q, "g", SimpleNamespace(day="", sell_sent_at=None, phase="checked", order_check_at=None,
                         ranks={f"600{i:03d}.SH": i for i in range(60)}, planned_sells=set(),
                         refill_limit=None, exited={}, signal_day="20261127"))
     ctx = SimpleNamespace(get_stock_name=lambda code: "股票",
@@ -108,7 +118,7 @@ def test_budget_reduction_does_not_multiply_legacy_book_drawdown(monkeypatch):
     q.g.dd_fire_day = q.g.dd_empty_wait = ""
     q.g.dd_last = ("20261127", 200000.0, 200000.0, {"600999.SH": 1000})
     monkeypatch.setattr(q, "trading_days", lambda ctx: ["20261127", "20261130", "20261201"])
-    monkeypatch.setattr(q, "today_deals", lambda: [])
+    monkeypatch.setattr(q, "today_deals", lambda day: [])
     monkeypatch.setattr(q, "save_dd_state", lambda: "测试内存状态")
     q.drawdown_close(ctx, datetime(2026, 11, 30, 15, 5))
     assert q.g.dd_last[2] == 200000

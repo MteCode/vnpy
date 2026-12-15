@@ -16,6 +16,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import ashare20w_qmt as q   # noqa: E402
 
+@pytest.fixture(autouse=True)
+def legacy_order_fixture(monkeypatch):
+    # 旧组合回放使用无日期、无柜台的历史快照。实盘门控单独用完整回报测试。
+    monkeypatch.setattr(q, "prepare_order", lambda *args: True)
+    monkeypatch.setattr(q, "account_ready", lambda day: True)
+    monkeypatch.setattr(q, "dated_details", lambda kind, field, day: q.get_trade_detail_data(q.ACCOUNT,"stock",kind))
+    monkeypatch.setattr(q.g, "day", "", raising=False)
+    monkeypatch.setattr(q.g, "dd_dirty", False, raising=False)
+
+
 
 @pytest.fixture(autouse=True)
 def historical_20w_profile(monkeypatch):
@@ -580,9 +590,12 @@ def _handlebar_account(monkeypatch: pytest.MonkeyPatch, now, calendar: list[str]
     acct.is_last_bar = lambda: True
     monkeypatch.setattr(q._dt, "datetime", Clock)
     monkeypatch.setattr(q, "trading_days", lambda ctx, count=400: calendar)
+    monkeypatch.setattr(q, "get_py_key", lambda k: ("", 0, ""), raising=False)
     monkeypatch.setattr(q, "compute_signal", lambda ctx, today: None)
     calls = []
     monkeypatch.setattr(q, "daily_check", lambda ctx, today: calls.append(today))
+    monkeypatch.setattr(q.g, "dd_day", "", raising=False)
+    monkeypatch.setattr(q.g, "dd_last", None, raising=False)
     q.g.disabled, q.g.day, q.g.ranks, q.g.signal_tried, q.g.order_check_at = False, "", {"600000.SH": 0}, "", None
     q.g.phase = "idle"
     return types.SimpleNamespace(acct=acct, calls=calls)
@@ -953,7 +966,7 @@ def test_strategy_reads_no_files_and_imports_nothing_extra() -> None:
     assert "open" not in calls
     imports = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     imports |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-    assert imports == {"datetime", "math", "sys"}
+    assert imports == {"datetime", "math", "sys", "json"}
 
 
 def test_drawdown_same_days_as_backtest_risk_manager() -> None:
@@ -1012,7 +1025,7 @@ def _deal(code, sell, volume, amount, fee=0.0):
     import types
 
     return types.SimpleNamespace(m_strInstrumentID=code[:6], m_strExchangeID=code[7:], m_nOffsetFlag=49 if sell else 48,
-                                 m_nVolume=volume, m_dPrice=amount / volume, m_dTradeAmount=amount, m_dComssion=fee)
+                                 m_strTradeID=str(id(code)), m_strOrderSysID=code, m_nVolume=volume, m_dPrice=amount / volume, m_dTradeAmount=amount, m_dComssion=fee)
 
 
 DD_DAYS = [f"202611{i:02d}" for i in range(1, 21)]
@@ -1162,8 +1175,8 @@ def test_bad_data_never_triggers_a_sell(monkeypatch: pytest.MonkeyPatch, capsys:
             p.m_dMarketValue = 5000.0
     _close(acct, day)
     assert q.g.dd_index == pytest.approx(1.0) and q.g.dd_fire_day == ""
-    assert "按 0 算" in capsys.readouterr().out
-    assert q.g.dd_last[0] == day, "基准换成今天，明天接着算"
+    assert "净值待核" in capsys.readouterr().out
+    assert q.g.dd_last[0] == DD_DAYS[0], "保留最后有效断点"
 
 
 def test_missing_market_value_retries_next_minute(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1178,6 +1191,12 @@ def test_error_in_drawdown_does_not_stop_bars_update(monkeypatch: pytest.MonkeyP
     """记净值出错只报警，收盘补日线照常"""
     acct = _close_account(monkeypatch, FULL_TEN)
     monkeypatch.setattr(q.g, "disabled", False, raising=False)
+    import datetime as dt
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026,11,2,15,10)
+    monkeypatch.setattr(q._dt, "datetime", Clock)
     monkeypatch.setattr(q, "drawdown_close", lambda ctx, now: 1 / 0)
     monkeypatch.setattr(q, "bars_target_day", lambda *a: "")
     q.update_bars(acct)
@@ -1346,8 +1365,8 @@ def test_read_failure_never_overwrites_the_record_and_retries(monkeypatch: pytes
     assert acct.store == saved and "今天不保存" in capsys.readouterr().out
 
     monkeypatch.setattr(q, "get_py_key", good, raising=False)
-    _close(acct, DD_DAYS[3], 17500.0)
-    assert q.g.dd_loaded and q.g.dd_index == pytest.approx(0.95) and q.g.dd_last[0] == DD_DAYS[3], "恢复后接着原来的回撤算"
+    _close(acct, DD_DAYS[2], 17500.0)
+    assert q.g.dd_loaded and q.g.dd_index == pytest.approx(0.95*0.975) and q.g.dd_last[0] == DD_DAYS[2], "恢复后接着原来的回撤算"
     assert "状态已存" in capsys.readouterr().out and acct.store != saved
 
 
@@ -1385,11 +1404,11 @@ def test_ignore_up_to_clears_old_state_only(monkeypatch: pytest.MonkeyPatch) -> 
     assert q.g.dd_last[0] == DD_DAYS[2], "之后存的照常用，常量不用改回来"
 
 
-def test_bad_record_counts_as_no_record(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+def test_bad_record_blocks_overwrite(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     acct = _close_account(monkeypatch, FULL_TEN)
     acct.store[q.DD_STATE_KEY] = "乱码"
     _restart()
-    assert q.g.dd_loaded and not q.g.dd_state_known and q.g.dd_index == 1.0 and "格式不对" in capsys.readouterr().out
+    assert not q.g.dd_loaded and not q.g.dd_state_known and q.g.dd_index == 1.0 and "格式不对" in capsys.readouterr().out
 
 
 def test_init_reads_state_from_qmt(monkeypatch: pytest.MonkeyPatch) -> None:

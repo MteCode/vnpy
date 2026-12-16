@@ -34,12 +34,17 @@ class Verify(CtaTemplate):
                 self.cover(bar.close_price * 1.03, 1)
 
 
-def verify(root, x, factors):
+def verify(root, x, factors, reader=read_contract):
     checked = 0
     for sym, g in x.groupby("symbol"):
         meta = g.iloc[0]
-        exchange = Exchange.CFFEX if meta.market == "IF" else Exchange.SHFE
-        d = read_contract(root / meta.market / "300" / (sym + ".DAT"))
+        exchange = {
+            "IF": Exchange.CFFEX,
+            "SF": Exchange.SHFE,
+            "DF": Exchange.DCE,
+            "ZF": Exchange.CZCE,
+        }[meta.market]
+        d = reader(root / meta.market / "300" / (sym + ".DAT"))
         d = d[d.index.normalize().isin(g.day)].between_time("10:05", "14:55")
         bars = [
             BarData(

@@ -185,13 +185,23 @@ def liquid(d, cal):
     return v[0] & v[1]
 
 
-def build(root):
+def build(root, *, writer=save, extra_session=None):
     frames, leaders = archives()
     hist = BASE / "data" / "shfe_history"
-    ref = schedule(
-        pd.read_parquet(hist / "daily.parquet"),
-        pd.read_csv(hist / "calendar.csv", dtype=str),
-    )
+    daily = pd.read_parquet(hist / "daily.parquet")
+    calendar = pd.read_csv(hist / "calendar.csv", dtype=str)
+    if extra_session and extra_session > calendar.cal_date.max():
+        previous = calendar.cal_date.max()
+        if previous != daily.trade_date.max():
+            raise ValueError("Daily archive does not cover the previous session")
+        calendar = pd.concat(
+            [
+                calendar,
+                pd.DataFrame([dict(cal_date=extra_session, pretrade_date=previous)]),
+            ],
+            ignore_index=True,
+        )
+    ref = schedule(daily, calendar)
     ref["day"] = pd.to_datetime(ref.cal_date)
     cal = pd.DatetimeIndex(ref.day.unique()).sort_values()
     cal = cal[cal >= "2025-12-01"]
@@ -274,13 +284,13 @@ def build(root):
     x["gross"] = (x.exit - x.entry) * x.unit
     x["cost"] = (2 * x.tick + 0.0001 * (x.entry + x.exit)) * x.unit
     x["target"] = ((x.exit - x.entry) * 10000 / x.mark).where(x.filled)
-    save(x, "before_liquidity")
+    writer(x, "before_liquidity")
     x = x[x.liquid].copy()
     cov = pd.DataFrame(coverage)
     cov["used"] = cov["product"].map(x["product"].value_counts()).fillna(0).astype(int)
-    save(cov, "coverage")
-    save(x, "samples")
-    save(pd.DataFrame({"day": cal}), "calendar")
+    writer(cov, "coverage")
+    writer(x, "samples")
+    writer(pd.DataFrame({"day": cal}), "calendar")
     print(
         x.groupby("market").agg(
             products=("product", "nunique"),

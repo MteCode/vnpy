@@ -173,9 +173,13 @@ def forecast(panel, cal, exclude=False):
 
 
 def orders(g, model, available):
+    return choose_rows(g.itertuples(), model, available)
+
+
+def choose_rows(rows, model, available):
     chosen = []
     sectors = set()
-    for r in g.itertuples():
+    for r in rows:
         if r.sector in sectors or r.margin > available:
             continue
         chosen.append((r, 1 if getattr(r, model) > 0 else -1))

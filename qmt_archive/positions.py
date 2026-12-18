@@ -297,7 +297,7 @@ tr:hover td{background:#f1f7f8}.gain{color:#b34036;font-weight:600}.loss{color:#
 .tabs input{position:absolute;opacity:0}.tabs label{display:inline-block;padding:6px 14px;color:#426173;background:#edf3f6;cursor:pointer;border-radius:6px}
 .tabs input:checked+label{background:#183e55;color:white}.tabs input:focus-visible+label{outline:2px solid orange}
 .tabs .view{display:none;overflow:auto;margin-top:10px}
-#r:checked~.r,#p:checked~.p,#dd:checked~.dd{display:block}
+#inc:checked~.inc,#money:checked~.money,#r:checked~.r,#p:checked~.p,#dd:checked~.dd{display:block}
 @media print{.tabs .view{display:block}body{padding:0}section{break-inside:avoid}.scroll{font-size:10px}td,th{padding:3px}}
 </style>"""
 
@@ -310,6 +310,15 @@ def cards(items):
     )
 
 
+def opening_gain(snapshot):
+    positions = [p for p in snapshot["positions"].values() if int(p["当前拥股"])]
+    costs = [basis(p) for p in positions]
+    mv = total(positions, "市值") if positions else ZERO
+    if mv is None or mv != num(snapshot.get("总市值")) or any(c is None for c in costs):
+        return None
+    return money(mv - sum(costs, ZERO))
+
+
 def dashboard(db, home, rows, snaps, deals, capital, account):
     attrs = db.execute(
         "select day,code,pnl from attribution order by day,code"
@@ -318,6 +327,7 @@ def dashboard(db, home, rows, snaps, deals, capital, account):
     date, stamp, equity, pnl, ret, nav, dd, _, note = rows[-1]
     intraday = note.startswith("盘中")
     days = [r[0] for r in rows]
+    opening = opening_gain(snaps[days[0]][0][2])
     curves = [
         {
             "日期": r[0],
@@ -325,6 +335,13 @@ def dashboard(db, home, rows, snaps, deals, capital, account):
             "权益": round(r[2], 2),
             "每日盈亏": r[3],
             "日收益率": f"{r[4]:.4%}",
+            "期初持仓浮盈": opening,
+            "含期初盈亏": money(opening + num(r[2]) - capital)
+            if opening is not None
+            else None,
+            "含期初预算收益率": ratio(opening + num(r[2]) - capital, capital)
+            if opening is not None
+            else None,
             "累计盈亏": round(r[2] - capital, 2),
             "累计收益率": f"{r[5] - 1:.4%}",
             "净值": round(r[5], 7),
@@ -342,27 +359,42 @@ def dashboard(db, home, rows, snaps, deals, capital, account):
     out = (
         STYLE
         + """<nav><a href="#curve">组合曲线</a><a href="#holdings">持仓收益</a><a href="#sold">卖出收益</a>
-    <a href="#bridge">盈亏核对</a><a href="#stocks">个股曲线</a><a href="#index">基准与归因</a><a href="#daily">每日账本与成交</a></nav>"""
+    <a href="#decisions">决策审计</a><a href="#bridge">盈亏核对</a><a href="#stocks">个股曲线</a><a href="#index">基准与归因</a><a href="#daily">每日账本与成交</a></nav>"""
     )
     out += f'<section id="curve"><h2>组合收益曲线　<small>ashare20w · ****{escape(account)}</small></h2>'
-    out += f"{days[0]} — {date}　{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}　{escape(note)}　·　起始权益 {capital:,.0f} 元　·　{charts}"
+    out += f"{days[0]} — {date}　{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}　{escape(note)}　·　策略预算 {capital:,.0f} 元　·　{charts}"
+    if opening is not None:
+        out += cards(
+            [
+                ("含期初预算收益率", curves[-1]["含期初预算收益率"]),
+                ("含期初盈亏 · 元", f"{curves[-1]['含期初盈亏']:+,.2f}"),
+                ("首日持仓浮盈 · 元", f"{opening:+,.2f}"),
+            ]
+        )
+        out += "<p>含期初盈亏 = 首日持仓市值减持仓成本 + 首日快照之后的区间盈亏。收益率以策略预算为分母。未包括首日之前已清仓股票的损益，无法代表完整成立以来业绩。</p>"
     out += cards(
         [
-            ("估算权益 · 元", f"{equity:,.2f}"),
-            ("累计收益率", f"{nav - 1:+.2%}"),
-            ("累计盈亏 · 元", f"{equity - capital:+,.2f}"),
+            ("区间模拟权益 · 元", f"{equity:,.2f}"),
+            ("区间收益率", f"{nav - 1:+.2%}"),
+            ("区间新增盈亏 · 元", f"{equity - capital:+,.2f}"),
             ("最新日盈亏 · 元", f"{pnl:+,.2f}"),
-            ("最大回撤", f"{min(r[6] for r in rows):.2%}"),
+            ("区间最大回撤", f"{min(r[6] for r in rows):.2%}"),
         ]
     )
     views = [
-        ("r", "累计收益率", [100 * (r[5] - 1) for r in rows], "%"),
-        ("p", "累计盈亏（元）", [r[2] - capital for r in rows], "元"),
+        ("r", "区间收益率", [100 * (r[5] - 1) for r in rows], "%"),
+        ("p", "区间盈亏（元）", [r[2] - capital for r in rows], "元"),
         ("dd", "回撤", [100 * r[6] for r in rows], "回撤"),
     ]
+    if opening is not None:
+        vals = [float(c["含期初盈亏"]) for c in curves]
+        views[:0] = [
+            ("inc", "含期初预算收益率", [v * 100 / capital for v in vals], "%"),
+            ("money", "含期初盈亏（元）", vals, "元"),
+        ]
     out += '<div class="tabs">'
     for k, label, _, _ in views:
-        out += f'<input type="radio" name="series" id="{k}" {"checked" if k == "r" else ""}><label for="{k}">{label}</label> '
+        out += f'<input type="radio" name="series" id="{k}" {"checked" if k == views[0][0] else ""}><label for="{k}">{label}</label> '
     for k, _, vals, unit in views:
         out += f'<div class="view {k}">' + curve(days, vals, unit, intraday) + "</div>"
     out += "</div><p>以首日快照为起点，按持仓市值变化和成交现金流计算。假定全部股票由本策略管理，未单列分红、送转和资金划转。</p>"
@@ -371,7 +403,10 @@ def dashboard(db, home, rows, snaps, deals, capital, account):
         closed = [r for r in rows if not r[-1].startswith("盘中")]
         if closed:
             r = closed[-1]
-            out += f"截至 {r[0]} 收盘，累计盈亏 <b>{r[2] - capital:+,.2f} 元</b>，收益率 <b>{r[5] - 1:+.2%}</b>。"
+            out += f"截至 {r[0]} 收盘，区间新增盈亏 <b>{r[2] - capital:+,.2f} 元</b>，收益率 <b>{r[5] - 1:+.2%}</b>。"
+            if opening is not None:
+                carried = money(opening + num(r[2]) - capital)
+                out += f" 含期初盈亏 <b>{carried:+,.2f} 元</b>，占预算 <b>{ratio(carried, capital)}</b>。"
         out += "</p>"
     warnings = [
         r[0] + " " + r[-1] for r in rows if "不符" in r[-1] or "非策略" in r[-1]
@@ -433,6 +468,66 @@ def dashboard(db, home, rows, snaps, deals, capital, account):
         out += "<p>QMT 盈亏取清仓日零股记录。QMT 减复算列展示差异，不把差异自动当作费用。部分卖出只展示分摊估算，缺成本、数量不符或同日又买入时不推算。清仓后的盈亏比例字段不参与计算。</p>"
     out += '</section><section id="bridge"><h2>个股盈亏如何与曲线核对</h2>'
     out += "每只股票的归档贡献 = 最新市值 − 起点市值 + 区间卖出额 − 区间买入额 − 逐笔费用。首日持有的股票从首日快照市值算起，已清仓的最新市值为零。"
+    if opening is not None and unreal is not None:
+        realized = total(sold, "复算盈亏") if sold else ZERO
+        if realized is not None:
+            residual = curves[-1]["含期初盈亏"] - unreal - realized
+            out += f"<p>按成本核对，当前持仓盈亏 {unreal:+,.2f} 元，卖出复算盈亏 {realized:+,.2f} 元，两者合计 {unreal + realized:+,.2f} 元。含期初曲线减此合计为 {residual:+,.2f} 元，持仓成本与成交金额、费用口径需单独核对。</p>"
+            differences = []
+            fee_gap = ZERO
+            for prev, day in zip(days[:-1], days[1:], strict=True):
+                tickets = [t for _, _, t in deals.get(day, [])]
+                if not tickets or total(tickets, "手续费") is None:
+                    continue
+                snapshot = snaps[day][0][2]
+                fee_gap += num(snapshot["手续费"]) - total(tickets, "手续费")
+                for code in sorted(
+                    {t["证券代码"] for t in tickets if t["操作"] == "买入"}
+                ):
+                    group = [t for t in tickets if t["证券代码"] == code]
+                    if any(t["操作"] != "买入" for t in group) or int(
+                        snaps[prev][0][2]["positions"].get(code, {}).get("当前拥股", 0)
+                    ):
+                        continue
+                    cur = snapshot["positions"].get(code, {})
+                    if basis(cur) is None or int(cur.get("当前拥股", 0)) != sum(
+                        int(t["成交数量"]) for t in group
+                    ):
+                        continue
+                    original = basis(cur)
+                    asof = day
+                    for later in days[days.index(day) + 1 :]:
+                        if any(
+                            t["证券代码"] == code for _, _, t in deals.get(later, [])
+                        ):
+                            break
+                        mark = snaps[later][0][2]["positions"].get(code, {})
+                        if (
+                            mark.get("当前拥股") != cur["当前拥股"]
+                            or basis(mark) is None
+                        ):
+                            break
+                        cur, asof = mark, later
+                    paid = total(group, "成交金额") + total(group, "手续费")
+                    differences.append(
+                        {
+                            "买入日": day,
+                            "代码": code_label(code),
+                            "名称": cur.get("证券名称", ""),
+                            "买入日成本": original,
+                            "成本日期": asof,
+                            "最新持仓或卖前成本": basis(cur),
+                            "成交额加费用": paid,
+                            "差额": basis(cur) - paid,
+                        }
+                    )
+            if differences:
+                extra = total(differences, "差额")
+                out += (
+                    f"<details><summary>新开仓成本差额 {extra:+,.2f} 元，减账户与逐笔费用差额 {fee_gap:+,.2f} 元，仍待核对 {residual - extra + fee_gap:+,.2f} 元</summary>仅统计上日无持仓、当日纯买入且数量相符的记录。成本差额的性质尚未核实。"
+                    + grid(differences)
+                    + "</details>"
+                )
     active = {r["代码"] for r in held}
     h = sum(
         (g[-1]["累计贡献"] for g in series.values() if g[-1]["代码"] in active), ZERO

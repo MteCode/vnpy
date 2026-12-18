@@ -1,5 +1,7 @@
 # NEW 股票归档
 
+[全部路径与留存规则](./归档与报告路径说明.md) · [历史档案首页](./data/history/index.html) · [最新整体报告](./data/latest.html)
+
 在项目根目录执行 `.venv\Scripts\python.exe qmt_archive\archive.py` 可立即补录。运行 `.\qmt_archive\install.ps1` 注册或更新当前用户的 Windows 任务 vnpy-NEW-Stock-Archive。每天 15:45 和当前用户登录时运行，错过计划时间后可补跑。电脑需开机并有当前用户会话。脚本只读 NEW 的股票快照、行情与策略输出，不调用下单接口。移动项目后需重装任务。
 
 打开 data/latest.html 查看净值和每日明细。data/history.sqlite3 的 records 表保存去重成交、委托最终状态和每日最后一组市值核对一致的账户及持仓，daily 表为按交易日重算的收益，progress 为增量读取位置。旧导出删除不会删除已归档记录。不保存逐秒行情或每次委托状态。若手动补回早于游标的文件，可在停止归档任务后备份数据库，清空 progress 表再重跑。运行记录见 data/archive.log。
@@ -38,3 +40,16 @@
 2026 年 12 月 15 日修订支持国金 QMT 的“登录成功”状态，仍严格核对账号、柜台日期和资金数据。交易日 09:31 后，定时器每十分钟及检查结果变化时打印 `HEARTBEAT`。其中 `account=OK` 表示账户检查通过，`stopped=1` 表示当日报单已停，`nav_day` 为内存里最后核算的日期，`unsaved=1` 表示状态尚未确认保存。心跳不能证明委托成交。
 
 若换版跨过 12 月 15 日且缺少该日服务器断点，修复副本可使用经核对的 12 月 15 日无交易收盘快照。生成时要求持仓和可用现金未变、费用为零、无归档成交或委托。运行时还须核对上日净值记录、当日不复权日线市值和最新持仓。日线不齐或服务器读取出错时不补算。该规则仅适用于本次指定日期，不外推到其他日期。
+
+## 交易采集与每日核查
+
+安装脚本同时注册 vnpy-NEW-Stock-Collect。工作日 09:00 至 15:35 每 5 分钟读取 Order.csv 和 Deal.csv，交易日期取自行内，限定指定账户。盘中只更新交易记录，净值与报告由完整归档刷新。trade_events 保存观察到的委托和成交版本，快速变化可能在两次采集间消失。旧日期文件补齐缺失费用前须通过成交量价、金额和方向核对。归档逐笔费用用于核查，组合按账户合计计费一次。
+
+完整归档将 Formula、FormulaOutput 日志与磁盘上的衡序量化精选.py 按 SHA-256 去重，用 zlib 压缩存入 evidence。observations 关联日期、文件名、采集时间与哈希。原始日志与代码可能含私人信息，数据库及备份只限本地授权访问。磁盘版本无法证明当时加载的版本。可通过以下 SQL 读取某日采集物，用 Python zlib.decompress 还原 compressed 并核验 SHA-256。
+
+~~~sql
+select day,name,stamp,hash,compressed from observations join evidence using(hash)
+where day=? order by stamp desc;
+~~~
+
+data/alerts.txt 与报告末尾列出缺项和费用差异，按本机浦发银行日线自 20261106 起辅助核查，行情中断或停牌可能漏掉交易日。工作日未见当日快照需排除节假日。告警保存在本地，数据质量提示不代表任务执行失败。缺少交割单、分红送转及出入金流水时无法完成结算核对。

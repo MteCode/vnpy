@@ -12,10 +12,13 @@ from html import escape
 from pathlib import Path
 
 if __package__:
-    from . import positions as stock_report, research
+    from . import positions as stock_report, research, evidence, decisions, retention
 else:
     import positions as stock_report
     import research
+    import evidence
+    import decisions
+    import retention
 
 STOCK = Path("D:/NEW-QMT/Logs/Stock")
 CAPITAL = 200000
@@ -37,6 +40,7 @@ def connect(home=HOME):
         primary key(market,account,day));
     """)
     research.schema(db)
+    evidence.schema(db)
     return db
 
 
@@ -56,6 +60,7 @@ def parse(raw):
 
 
 def stock(db, root=STOCK):
+    errors = evidence.fixed(db, root, parse, save)
     groups = {}
     with os.scandir(root) as entries:
         for e in entries:
@@ -80,37 +85,16 @@ def stock(db, root=STOCK):
                 raw = (root / f"{kind}-{day}_{tm}.csv").read_bytes()
                 if not raw or not raw.endswith(b"\n"):
                     continue
+                if previous != raw:
+                    try:
+                        for r in parse(raw):
+                            evidence.record(db, save, kind, r, day + tm)
+                    except (ValueError, KeyError, ArithmeticError, TypeError):
+                        logging.exception("Invalid %s %s %s", kind, day, tm)
+                        errors.append(kind + day + "_" + tm)
+                        break
+                    previous = raw
                 latest = int(tm)
-                if previous == raw:
-                    continue
-                previous = raw
-                for r in parse(raw):
-                    if (
-                        not hashlib.sha256(r["资金账号"].encode()).hexdigest()[:16]
-                        == "d2571b3a9ae378dd"
-                    ):
-                        continue
-                    date = r.get("成交日期") or r.get("委托日期")
-                    if not date or not re.fullmatch(r"\d{8}", date):
-                        continue
-                    key = "|".join(
-                        [
-                            r["证券代码"],
-                            r["合同编号"],
-                            r.get("成交编号") or r.get("委托时间", ""),
-                        ]
-                    )
-                    keep = "证券代码 证券名称 合同编号 投资备注 成交编号 成交时间 成交价格 成交数量 成交金额 手续费 操作 委托时间 委托价格 委托量 委托状态 废单原因 买卖标记"
-                    save(
-                        db,
-                        "stock",
-                        "1162",
-                        kind,
-                        date,
-                        key,
-                        day + tm,
-                        {k: r[k] for k in keep.split() if k in r},
-                    )
             if latest:
                 db.execute(
                     "insert or replace into progress values(?,?)", (source, latest)
@@ -124,7 +108,7 @@ def stock(db, root=STOCK):
                     r
                     for r in parse((root / f"{kind}-{day}_{tm}.csv").read_bytes())
                     if hashlib.sha256(r["资金账号"].encode()).hexdigest()[:16]
-                    == "d2571b3a9ae378dd"
+                    == evidence.ACCOUNT_HASH
                 ]
 
             accounts, positions = read("Account"), read("PositionStatics")
@@ -151,6 +135,7 @@ def stock(db, root=STOCK):
             db.commit()
             logging.info("Matched snapshot %s %s", day, tm)
             break
+    return errors
 
 
 def load(db, market, account, kind):
@@ -276,6 +261,9 @@ def report(db, home=HOME, errors=()):
     td,th{padding:7px;border-bottom:1px solid #dde7ea}th{background:#e6f1ef}
     b{color:#00746c}small{color:#567}summary{cursor:pointer}svg{width:100%}</style>
     <h1>NEW · 股票收益报告</h1>"""
+    text += (
+        '<p><a href="history/index.html">历史日报、周报、月报、整体报告与日志</a></p>'
+    )
     text += datetime.now().strftime("生成于 %Y-%m-%d %H:%M · 请核对各账户最后日期")
     text += "".join("<p>更新失败 " + escape(e) + "</p>" for e in errors)
     for market, account in db.execute(
@@ -293,6 +281,14 @@ def report(db, home=HOME, errors=()):
             load(db, market, account, "Deal"),
             CAPITAL,
             account,
+        )
+        text += decisions.panel(
+            db,
+            home,
+            load(db, market, account, "Snapshot"),
+            load(db, market, account, "Order"),
+            load(db, market, account, "Deal"),
+            [r[0] for r in rows],
         )
         text += (
             research.panels(db, rows) + '<section id="daily"><h2>每日账本与成交</h2>'
@@ -355,6 +351,14 @@ def report(db, home=HOME, errors=()):
                 text += "</table></div>"
                 text += "</details>"
         text += "</section>"
+    today = datetime.now().strftime("%Y%m%d")
+    path = next(research.ROOT.glob("*/datadir/SH/86400/600000.DAT"), None)
+    calendar = (
+        [day for day in research.daily_prices(path, 0) if "20261106" <= day <= today]
+        if path
+        else []
+    )
+    text += evidence.audit(db, home, calendar, errors, today)
     tmp = home / "latest.tmp"
     tmp.write_text(text + "</html>", encoding="utf8")
     tmp.replace(home / "latest.html")
@@ -369,11 +373,19 @@ def main():
     )
     errors = []
     try:
-        stock(db)
+        errors.extend(stock(db))
     except Exception:
         db.rollback()
         logging.exception("NEW stock import")
         errors.append("NEW")
+    try:
+        with db:
+            client = next(research.ROOT.glob("*/userdata/log")).parent.parent
+            evidence.capture(db, client, datetime.now().strftime("%Y%m%d"))
+    except Exception:
+        db.rollback()
+        logging.exception("log capture")
+        errors.append("运行日志")
     try:
         days = [
             d
@@ -403,6 +415,7 @@ def main():
         ).fetchall():
             calculate(db, market, account)
     report(db, errors=errors)
+    retention.publish(db, HOME, load)
     if db.execute("pragma quick_check").fetchone()[0] != "ok":
         raise RuntimeError("SQLite integrity check failed")
     backups = HOME / "backup"
@@ -422,4 +435,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(retention.tracked(HOME, "archive", main))

@@ -24,13 +24,13 @@ ashare20w 多因子策略 —— 大 QMT 内置 Python 版（当前预算 5 万�
         单只 = min(资金 × 95% / 10, 资金 × 15%)；FULL_SWITCH_DAY 当天不限 N_DROP（2026-11-13 一次换成两段式选股）
       - 委托价是保护限价（买 = 卖一 × 1.01 向下取整到分、卖 = 买一 × 0.99 向上取整到分，在交易所 ±2% 价格笼子的中间），
         交易所按盘口价成交，实际成交价看 QMT「成交」
-      - 10:00 前重启须逐笔确认后才补买，10:00 后启动只检查风险，不补做调仓
+      - 调仓日启动后在首个可交易回调执行，已有委托须逐笔确认后只补买；非调仓日 10:00 后启动只检查风险
       - 策略资金 = min(管理股票市值 + 账户可用现金, MAX_CAPITAL)，当前上限 5 万
       - 组合回撤：每个交易日收盘后算一次策略净值，从最高点回撤 DD_LIMIT 的，下一个交易日 09:31 全部卖出，
         空仓 DD_COOLDOWN_DAYS 个交易日，之后按当时的净值重算最高点、按排名买回（与回测 RiskManager 逐日一致）
 预览：每天收盘后补完日线、以及调仓日 09:20，打印预计卖出、买入哪些股票（只打印，不下单）
-数据：每天 UPDATE_TIME（15:35）后用 QMT 定时器把股票池日线补到当天（约 4 分钟），不全时每 10 分钟再试；
-      盘中（08:30 到 UPDATE_TIME）不补，以免拖慢 09:31 的检查
+数据：交易日 15:35 后强制下载近 15 天，08:00 独立复核上个交易日及之前的日线，缺失则补；
+      每次按沪深分别检查最近 5 个交易日。盘中仅在调仓日缺信号时分批补历史，先做风险检查
 
 与本地版的差异（没有文件可存状态）
 --------------------------------
@@ -92,17 +92,21 @@ DD_MAX_DAY_MOVE = 0.25             # 日收益异常则保留上次有效断点
 DD_SELL_REASON = "组合回撤清仓"
 DD_STATE_KEY = "ashare20w_dd_state"   # 组合回撤的状态用 QMT 自带的 save_py_key 存到 QMT 服务器，重启后读回来接着算（QMT 策略不能读写本地文件）
 DD_REPAIR = None                 # 仅由本地核账工具在单独的 NEW 副本注入
+PERF_HISTORY = None              # 仅用于收益展示，NEW 副本由本地归档注入已核对的收盘基准
 DD_STATE_IGNORE_UP_TO = ""         # 要清掉存的状态时填一个日期（如 "20261120"）：这天及以前存的不用，之后存的照常用，不用改回来
 DD_EMPTY_START_BUILD = False       # 读不到存的状态、账户又空仓时：False 先等 DD_COOLDOWN_DAYS 个交易日再买（可能正在清仓期），True 当天建仓
 PRICE_ADD = 0.01                   # 保护限价：买 = 卖一 +1%、卖 = 买一 -1%。价格笼子是 ±2%，取中间：报单到达时盘口上下变动 1% 以内都在笼子里且能成交。交易所按盘口价成交，不是按限价
 CHECK_TIME = "0931"                # 每天检查时点
-CHECK_DEADLINE = "1000"            # 晚启动只做风险卖出，不补做调仓
-CATCHUP_DEADLINE = "1450"          # 调仓日重启、今天已下过单的：这个时点前把没买够的补上（只买不卖）
+CHECK_DEADLINE = "1000"            # 仅限制非调仓日的晚启动
+CATCHUP_DEADLINE = "1457"          # 与策略连续交易时段结束一致，午休和收盘集合竞价不报单
+STARTUP_HISTORY_BATCH = 20         # 每次行情回调最多下载的股票数
 SIGNAL_TIME = "0920"               # 每天开盘前算信号的时点（用到前一交易日收盘）
 UPDATE_TIME = "1535"               # 收盘后从这个时点起自动补日线（交易日 08:30 到这个时点之间不补）
+UPDATE_RECHECK_TIME = "0800"       # 独立复核，不沿用昨晚的成功标记
+UPDATE_CHECK_SESSIONS = 5          # 按交易日历逐日核对两市覆盖率
 UPDATE_DAYS_BACK = 15              # 补最近多少个自然日（覆盖长假和漏补的几天）
 UPDATE_RETRY_MINUTES = 10          # 补完还不全时，隔多久再试
-UPDATE_MAX_TRIES = 6               # 同一天最多试几次，之后提示手动补
+UPDATE_MAX_TRIES = 6               # 每个补数窗口的尝试上限
 BUY_WAIT_SECONDS = 600             # 卖单最长等多久再买（2026-11-06 柜台 2.5 分钟才报出、3 分钟才成交）
 CASH_SETTLE_SECONDS = 30           # 卖单全部完结后再等这么久，让资金和持仓回报到位
 ACTIVE_ORDER_STATUS = (48, 49, 50, 51, 52, 55)   # 委托未完结：未报、待报、已报、已报待撤、部成待撤、部成
@@ -788,6 +792,8 @@ def init(ContextInfo):
     print("[%s] 资金账号 ****%s" % (STRATEGY_NAME, ACCOUNT[-4:]))
     ContextInfo.set_account(ACCOUNT)
     g.dd_dirty = False
+    g.perf = None
+    g.perf_dirty = False
     g.repair_done = False
     g.account_check = None
     g.last_heartbeat = None
@@ -805,7 +811,7 @@ def init(ContextInfo):
     g.stale = False               # 信号日不是上一个交易日：数据没补全，不调仓
     g.signal_tried = ""           # 上次尝试算信号的时分：失败时每 5 分钟重试一次
     g.bars_day = ""               # 日线已补到哪天
-    g.bars_target = ""            # 正在补哪天
+    g.bars_target = None          # (目标日, 核对窗口)，盘前不能复用盘后结果
     g.bars_tries = 0
     g.bars_tried_at = None
     g.order_check_at = None       # 到这个时刻核对委托是否报到了账户
@@ -825,14 +831,19 @@ def init(ContextInfo):
     print("[%s] 启动：资金上限 %.0f，%s" % (STRATEGY_NAME, MAX_CAPITAL, "只打印不下单" if DRY_RUN else "实盘下单"))
     try:
         ContextInfo.schedule_run(update_bars, _dt.datetime.now(), -1, _dt.timedelta(minutes=1), STRATEGY_NAME)
-        print("[%s] 收盘后自动补日线：每天 %s:%s 起" % (STRATEGY_NAME, UPDATE_TIME[:2], UPDATE_TIME[2:]))
+        print("[%s] 日线补数 V2：15:35 强制下载，08:00 独立复核，逐日核对最近 %d 个交易日"
+              % (STRATEGY_NAME, UPDATE_CHECK_SESSIONS))
     except Exception as e:
         print("[%s] 注册定时器失败（%s: %s），日线要在「数据管理」手动补" % (STRATEGY_NAME, type(e).__name__, e))
     days = trading_days(ContextInfo)
     print("[%s] 组合回撤清仓：回撤 %.0f%% 全部卖出、空仓 %d 个交易日" % (STRATEGY_NAME, DD_LIMIT * 100, DD_COOLDOWN_DAYS))
     load_dd_state()
-    print("[%s] 调仓：从 %s 起每 %d 个交易日一次，%s" % (STRATEGY_NAME, REBALANCE_ANCHOR, REBALANCE_DAYS,
-                                               rebalance_note(days, _dt.datetime.now().strftime("%Y%m%d"))))
+    print_performance(_dt.datetime.now(), days, "启动", True)
+    today = _dt.datetime.now().strftime("%Y%m%d")
+    print("[%s] 启动调仓 V3：从 %s 起每 %d 个交易日一次，%s" %
+          (STRATEGY_NAME, REBALANCE_ANCHOR, REBALANCE_DAYS, rebalance_note(days, today)))
+    if is_rebalance_day(days, today):
+        print("[%s] 等待可交易回调，核对账户、日线、持仓和当日委托后执行" % STRATEGY_NAME)
     if VERIFY_SIGNAL_DAY:
         later = [d for d in days if d > VERIFY_SIGNAL_DAY]
         print("[%s] 核对：用 %s 及以前的日线算信号" % (STRATEGY_NAME, VERIFY_SIGNAL_DAY))
@@ -874,7 +885,7 @@ def account_ready(today):
     return not reason
 
 
-def heartbeat(now, ready):
+def heartbeat(now, ready, days=None):
     """交易日每十分钟输出一次状态。定时器运行不等于允许报单。"""
     slot = now.strftime("%Y%m%d%H%M")[:-1]
     state = (slot, ready, getattr(g, "stopped", False), getattr(g, "dd_day", ""),
@@ -885,10 +896,12 @@ def heartbeat(now, ready):
     print("[%s] HEARTBEAT account=%s stopped=%d nav_day=%s unsaved=%d phase=%s ranks=%d" %
           (STRATEGY_NAME, "OK" if ready else "BLOCKED", state[2], state[3] or "-", state[4],
            getattr(g, "phase", "-"), len(getattr(g, "ranks", {}))))
+    if ready and days and now.strftime("%H%M") < DD_SNAPSHOT_TIME:
+        print_performance(now, days, "盘中", True)
 
 
 def during_session(hhmm):
-    return CHECK_TIME <= hhmm < "1130" or "1300" <= hhmm < "1457"
+    return CHECK_TIME <= hhmm < "1130" or "1300" <= hhmm < CATCHUP_DEADLINE
 
 
 def checked_write(key, value):
@@ -1004,7 +1017,12 @@ def audit_orders(ctx, now):
             ready = False
             if status == 57 and not related:
                 rejected.append((code, item, o))
-    if not g.stopped and g.nav_ok and len(orders) == sum(item[4]+1 for item in g.journal.values()):
+    expected_orders = sum(item[4]+1 for item in g.journal.values())
+    if len(orders) > expected_orders:
+        print("[%s] 当日策略委托多于本地记录，停止自动续单" % STRATEGY_NAME)
+        g.stopped = True
+        return False
+    if not g.stopped and g.nav_ok and len(orders) == expected_orders:
         for code, item, o in rejected:
             if retry_reject(ctx, code, item, o, now, orders):
                 break   # 先等这笔在途资金回报
@@ -1036,7 +1054,8 @@ def handlebar(ContextInfo):
 
     if today != g.day:
         new_day(ContextInfo, today)
-    if not g.ranks and hhmm >= SIGNAL_TIME and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5):
+    if (not g.ranks and hhmm >= SIGNAL_TIME and g.phase == "idle"
+            and (not g.signal_tried or minutes_between(g.signal_tried, hhmm) >= 5)):
         g.signal_tried = hhmm
         try:
             compute_signal(ContextInfo, today)
@@ -1045,7 +1064,7 @@ def handlebar(ContextInfo):
     if hhmm < CHECK_TIME or g.stopped:
         return
     try:
-        if g.phase == "idle":
+        if g.phase in ("idle", "history"):
             days = trading_days(ContextInfo)
             if today not in days:
                 g.phase = "bought"
@@ -1058,17 +1077,32 @@ def handlebar(ContextInfo):
         confirmed = audit_orders(ContextInfo, now)
         if g.stopped or not during_session(hhmm):
             return
+        if g.phase == "history":
+            if confirmed and not g.journal and is_rebalance_day(days, today):
+                startup_history(ContextInfo, now, days)
+            return
         if g.phase == "idle":
+            scheduled = is_rebalance_day(days, today)
             if not g.nav_ok:
                 print("[%s] 净值断点待核，禁止新增买入" % STRATEGY_NAME)
-            if hhmm >= CHECK_DEADLINE or not g.nav_ok:
+            if not g.nav_ok or (not scheduled and hhmm >= CHECK_DEADLINE):
                 daily_check(ContextInfo, today, risk_only=True)
             elif ordered_today() or g.journal:
                 if confirmed and g.journal:
                     resume_today(ContextInfo, today, hhmm)
                 elif not g.journal:
                     daily_check(ContextInfo, today, risk_only=True)
+            elif scheduled and (g.stale or not g.ranks):
+                # 先检查风险，不在有未决卖单或回撤限制时重新发起一轮调仓。
+                daily_check(ContextInfo, today, risk_only=True)
+                if (not g.journal and not g.planned_sells and not g.pending_exit
+                        and not in_drawdown_halt(days, today, g.dd_fire_day)
+                        and not in_drawdown_halt(days, today, g.dd_empty_wait)):
+                    g.phase = "history"
+                    print("[%s] 调仓日缺日线，分批补历史，复核通过后重算，暂不调仓" % STRATEGY_NAME)
             else:
+                if scheduled:
+                    print("[%s] %s 调仓日，未发现当日策略委托，执行调仓检查" % (STRATEGY_NAME, today))
                 daily_check(ContextInfo, today)
         elif g.phase == "checked" and g.rebalance_today and confirmed and hhmm < CATCHUP_DEADLINE:
             try_buy(ContextInfo)
@@ -1085,7 +1119,13 @@ def new_day(ContextInfo, today):
     g.nav_ok = False
     g.day = today
     g.ranks = {}
+    g.signal_day = ""
+    g.stale = False
     g.phase = "idle"
+    g.rebalance_today = False
+    g.startup_batch = None
+    g.startup_tries = 0
+    g.startup_retry_at = None
     g.sell_sent_at = None
     g.sells_done_at = None
     g.refill_limit = None
@@ -1159,17 +1199,35 @@ def stock_pool(ContextInfo):
     return [c for c in ContextInfo.get_stock_list_in_sector(MARKET_SECTOR) if not is_excluded_board(c)]
 
 
-def bars_shortfall(ContextInfo, codes, day):
-    """本地日线到 day 的股票不够的交易所，见 coverage_shortfall；取数出错当作全缺"""
+def recent_sessions(days, target):
+    return sorted({d for d in days if d <= target})[-UPDATE_CHECK_SESSIONS:]
+
+
+def missing_sessions(codes, bars, expected):
+    """按股票池内的不同代码计数，任一市场任一天缺失都不通过。"""
+    short = ["%s %s %d/%d" % (day, ex, k, n)
+             for day in expected for ex, n, k in coverage_shortfall(codes, bars, day)]
+    for ex in (".SH", ".SZ"):
+        if not any(c.endswith(ex) for c in codes):
+            short.append(ex + " 股票池为空")
+    return short
+
+
+def bars_shortfall(ContextInfo, codes, expected):
+    """按目标日截断查询。盘后可能读到当日临时行情，所以仍须强制下载、隔日复核。"""
     try:
-        data = ContextInfo.get_market_data_ex(["close"], codes, period="1d", count=1,
+        data = ContextInfo.get_market_data_ex(["close", "volume"], codes, period="1d",
+                                              end_time=expected[-1] + "235959", count=len(expected),
                                               dividend_type="none", fill_data=False, subscribe=False)
+        bars = {}
+        for c, df in data.items():
+            if df is not None and len(df):
+                bars[c] = {"dates": [str(d).replace("-", "")[:8]
+                                     for d, p, v in zip(df.index, df["close"], df["volume"])
+                                     if float(p) > 0 and float(v) > 0]}
+        return missing_sessions(codes, bars, expected)
     except Exception as e:
-        print("[%s] 核对日线出错（%s: %s）" % (STRATEGY_NAME, type(e).__name__, e))
-        data = {}
-    last = dict((c, {"dates": [str(df.index[-1]).replace("-", "")[:8]]})
-                for c, df in data.items() if df is not None and len(df))
-    return coverage_shortfall(codes, last, day)
+        return ["回读失败 %s: %s" % (type(e).__name__, e)]
 
 
 def update_bars(ContextInfo):
@@ -1177,6 +1235,7 @@ def update_bars(ContextInfo):
     if g.disabled:
         return
     now = _dt.datetime.now()
+    days = []
     monitor = ready = False
     try:
         day = now.strftime("%Y%m%d")
@@ -1197,48 +1256,139 @@ def update_bars(ContextInfo):
     except Exception as e:
         print("[%s] 警告：记录组合净值出错（%s: %s），下次重试" % (STRATEGY_NAME, type(e).__name__, e))
     if monitor:
-        heartbeat(now, ready)
-    target = bars_target_day(trading_days(ContextInfo), now.strftime("%Y%m%d"), now.strftime("%H%M"))
-    if not target or target == g.bars_day:
+        heartbeat(now, ready, days)
+    if getattr(g, "perf_dirty", False) and not getattr(g, "dd_dirty", False):
+        save_performance()
+    try:
+        refresh_daily_history(ContextInfo, now, days)
+    except Exception as exc:
+        print("[%s] 日线补数异常 %s: %s" % (STRATEGY_NAME, type(exc).__name__, exc))
+
+
+def startup_history(ctx, now, days):
+    """仅调仓日、风险检查后分批追补前一交易日及以前的缺口。本回调不报单。"""
+    if g.startup_retry_at and now < g.startup_retry_at:
         return
-    if target != g.bars_target:
-        g.bars_target, g.bars_tries, g.bars_tried_at = target, 0, None
-    if g.bars_tries >= UPDATE_MAX_TRIES:
+    if g.startup_batch is None:
+        if g.startup_tries >= UPDATE_MAX_TRIES:
+            g.phase = "bought"
+            print("[%s] 盘中补数已达上限，信号未通过，今天不再调仓" % STRATEGY_NAME)
+            return
+        past = [d for d in days if d < g.day]
+        codes = stock_pool(ctx)
+        if len(past) < UPDATE_CHECK_SESSIONS or not codes or ordered_today():
+            g.phase = "bought"
+            print("[%s] 盘中补数取消，检查交易日历、股票池及今日委托" % STRATEGY_NAME)
+            return
+        g.startup_tries += 1
+        start = min(past[-UPDATE_CHECK_SESSIONS], (now - _dt.timedelta(days=UPDATE_DAYS_BACK)).strftime("%Y%m%d"))
+        g.startup_batch = dict(codes=codes, start=start, target=past[-1], index=0, failed=0)
+        print("[%s] 调仓前补日线到 %s，共 %d 只，第 %d 次" % (STRATEGY_NAME, past[-1], len(codes), g.startup_tries))
+    batch = g.startup_batch
+    codes = batch["codes"]
+    for _ in range(STARTUP_HISTORY_BATCH):
+        current = _dt.datetime.now()
+        if current.date() != now.date() or not during_session(current.strftime("%H%M")):
+            return
+        code = codes[batch["index"]]
+        try:
+            if download_history_data(code, "1d", batch["start"], batch["target"] + "235959") is False:
+                batch["failed"] += 1
+        except Exception as exc:
+            if not batch["failed"]:
+                print("[%s] 盘中补数异常 %s %s" % (STRATEGY_NAME, code, type(exc).__name__))
+            batch["failed"] += 1
+        batch["index"] += 1
+        if batch["index"] == len(codes):
+            break
+        if batch["index"] % 500 == 0:
+            print("[%s] 调仓前补数进度 %d/%d" % (STRATEGY_NAME, batch["index"], len(codes)))
+        if (_dt.datetime.now() - now).total_seconds() >= 2:
+            return
+    if batch["index"] < len(codes):
+        return
+    g.startup_batch = None
+    print("[%s] 盘中补数请求 %d，失败 %d，重新核对因子日线" % (STRATEGY_NAME, len(codes), batch["failed"]))
+    g.ranks, g.signal_day, g.stale = {}, "", True
+    try:
+        compute_signal(ctx, g.day)
+    except Exception as exc:
+        print("[%s] 盘中复核失败 %s" % (STRATEGY_NAME, type(exc).__name__))
+    if not batch["failed"] and g.ranks and not g.stale and g.signal_day == batch["target"]:
+        # 下一次实时回调重新核对交易时段、账户、净值、当日委托和持仓。
+        g.phase = "idle"
+        print("[%s] 盘中复核通过，信号日 %s，等待下一次交易检查" % (STRATEGY_NAME, g.signal_day))
+    else:
+        g.ranks, g.stale = {}, True
+        g.startup_retry_at = _dt.datetime.now() + _dt.timedelta(minutes=UPDATE_RETRY_MINUTES)
+        print("[%s] 信号仍不完整，暂停调仓，%d 分钟后重试" % (STRATEGY_NAME, UPDATE_RETRY_MINUTES))
+
+
+def refresh_daily_history(ContextInfo, now, days):
+    day, hhmm = now.strftime("%Y%m%d"), now.strftime("%H%M")
+    # 交易日历延迟更新时，也不能在工作日开盘前后启动全市场阻塞下载。
+    if now.weekday() < 5 and "0830" <= hhmm < UPDATE_TIME:
+        return
+    target = bars_target_day(days, day, hhmm)
+    if not target:
+        return
+    close = target == day
+    # 同一进程跨夜时，08:00 开始新的检查窗口，即使此前已读到目标日。
+    window = (target, "close" if close else day + ("_am" if hhmm >= UPDATE_RECHECK_TIME else "_early"))
+    if window != g.bars_target:
+        g.bars_target, g.bars_tries, g.bars_tried_at = window, 0, None
+        g.bars_day = ""
+    if g.bars_day == target or g.bars_tries >= UPDATE_MAX_TRIES:
         return
     if g.bars_tried_at and (now - g.bars_tried_at).total_seconds() < UPDATE_RETRY_MINUTES * 60:
         return
+    g.bars_tried_at = now
     codes = stock_pool(ContextInfo)
     if not codes:
+        print("[%s] 日线核对失败：股票池为空，稍后重试" % STRATEGY_NAME)
         return
-    g.bars_tried_at = now
-    if not bars_shortfall(ContextInfo, codes, target):
-        g.bars_day = target
-        print("[%s] 日线已到 %s，不用补" % (STRATEGY_NAME, target))
-        evening_preview(ContextInfo, target)
-        return
+    expected = recent_sessions(days, target)
+    if not close:
+        short = bars_shortfall(ContextInfo, codes, expected)
+        if not short:
+            g.bars_day = target
+            print("[%s] 跨日复核通过 %s..%s，共 %d 个交易日" %
+                  (STRATEGY_NAME, expected[0], target, len(expected)))
+            return
+        print("[%s] 跨日复核未通过 %s" % (STRATEGY_NAME, "，".join(short)))
     g.bars_tries += 1
-    start = (now - _dt.timedelta(days=UPDATE_DAYS_BACK)).strftime("%Y%m%d")
-    print("[%s] 开始补日线到 %s（股票池 %d 只，从 %s 起，第 %d 次）" % (STRATEGY_NAME, target, len(codes), start, g.bars_tries))
+    start = min(expected[0], (now - _dt.timedelta(days=UPDATE_DAYS_BACK)).strftime("%Y%m%d"))
+    print("[%s] 开始补日线到 %s（%s，股票池 %d 只，从 %s 起，第 %d 次）" %
+          (STRATEGY_NAME, target, "盘后强制" if close else "跨日补缺", len(codes), start, g.bars_tries))
     failed = 0
-    for code in codes:
+    for i, code in enumerate(codes):
+        current = _dt.datetime.now()
+        if (current.date() != now.date() or
+                (current.weekday() < 5 and "0830" <= current.strftime("%H%M") < UPDATE_TIME)):
+            print("[%s] 日线下载窗口结束，已请求 %d/%d，未标记完成" % (STRATEGY_NAME, i, len(codes)))
+            return
         try:
-            download_history_data(code, "1d", start, "")
-        except Exception:
+            if download_history_data(code, "1d", start, "") is False:
+                failed += 1
+        except Exception as exc:
+            if failed < 3:
+                print("[%s] 下载异常 %s %s: %s" % (STRATEGY_NAME, code, type(exc).__name__, exc))
             failed += 1
-    cost = (_dt.datetime.now() - now).total_seconds()
-    short = bars_shortfall(ContextInfo, codes, target)
-    if not short:
+    short = bars_shortfall(ContextInfo, codes, expected)
+    g.bars_tried_at = _dt.datetime.now()
+    cost = (g.bars_tried_at - now).total_seconds()
+    print("[%s] 日线请求 %d，调用正常 %d，失败 %d，用时 %.0f 秒；回读 %s..%s %s" %
+          (STRATEGY_NAME, len(codes), len(codes) - failed, failed, cost, expected[0], target,
+           "缺失 " + "，".join(short) if short else "逐日覆盖通过"))
+    if not short and not failed:
         g.bars_day = target
-        print("[%s] 日线已补到 %s，用时 %.0f 秒%s" % (STRATEGY_NAME, target, cost, "（%d 只下载出错）" % failed if failed else ""))
-        evening_preview(ContextInfo, target)
-        return
-    detail = "，".join("%s %d 只里有 %d 只" % s for s in short)
-    if g.bars_tries < UPDATE_MAX_TRIES:
-        print("[%s] 补日线到 %s：用时 %.0f 秒，还不全（%s），%d 分钟后再试"
-              % (STRATEGY_NAME, target, cost, detail, UPDATE_RETRY_MINUTES))
+        if close:
+            evening_preview(ContextInfo, target)
+    elif g.bars_tries < UPDATE_MAX_TRIES:
+        print("[%s] 补日线未完成，%d 分钟后在允许窗口重试" % (STRATEGY_NAME, UPDATE_RETRY_MINUTES))
     else:
-        print("[%s] 警告：补了 %d 次日线还不全（%s），请在「数据管理」手动补充沪深A股日线"
-              % (STRATEGY_NAME, UPDATE_MAX_TRIES, detail))
+        print("[%s] 警告：补了 %d 次日线还不全，请在「数据管理」核对沪深A股日线"
+              % (STRATEGY_NAME, UPDATE_MAX_TRIES))
 
 
 def load_daily_bars(ContextInfo, codes, today):
@@ -1273,8 +1423,9 @@ def coverage_shortfall(codes, bars, signal_day):
     """沪、深分别统计信号日有日线的股票，不到股票池 MIN_COVERAGE 的返回 [(交易所, 股票池只数, 有日线只数)]"""
     out = []
     for ex in (".SH", ".SZ"):
-        n = sum(1 for c in codes if c.endswith(ex))
-        k = sum(1 for c, bar in bars.items() if c.endswith(ex) and bar["dates"][-1] == signal_day)
+        pool = {c for c in codes if c.endswith(ex)}
+        n = len(pool)
+        k = sum(1 for c in pool if c in bars and signal_day in bars[c]["dates"])
         if n and k < n * MIN_COVERAGE:
             out.append((ex[1:], n, k))
     return out
@@ -1327,7 +1478,7 @@ def compute_signal(ContextInfo, today):
         return
     g.ranks, g.signal_day, g.stale = result
     if (is_rebalance_day(trading_days(ContextInfo), today) and not g.stale
-            and _dt.datetime.now().strftime("%H%M") < CHECK_DEADLINE and not ordered_today()):
+            and _dt.datetime.now().strftime("%H%M") < CHECK_TIME and not ordered_today()):
         preview_rebalance(ContextInfo, g.ranks, g.signal_day, "今天调仓预览（%s:%s 执行）" % (CHECK_TIME[:2], CHECK_TIME[2:]),
                           drop_limit(today))
 
@@ -1346,7 +1497,7 @@ def signal_for(ContextInfo, today, record=False):
         print("[%s] 核对日期：浦发银行 %s" % (STRATEGY_NAME, list(zip(sample["dates"][-3:], sample["close"][-3:]))))
     if not bars:
         print("[%s] 取不到日线，请在「数据管理」补充沪深A股日线" % STRATEGY_NAME)
-        return None
+        return {}, "", True
 
     days = [d for d in trading_days(ContextInfo) if d < today]
     signal_day = max(bar["dates"][-1] for bar in bars.values())
@@ -1354,12 +1505,14 @@ def signal_for(ContextInfo, today, record=False):
     if stale:
         print("[%s] 警告：最新日线是 %s，不是上一个交易日 %s。策略收盘后会自动补，也可以在「数据管理」手动补；"
               "今天只做 ST、止损、止盈检查，不调仓" % (STRATEGY_NAME, signal_day, days[-1] if days else "?"))
-    short = coverage_shortfall(codes, bars, signal_day)
+    short = missing_sessions(codes, bars, recent_sessions(days, days[-1])) if days else []
+    if len(days) < UPDATE_CHECK_SESSIONS:
+        short.append("交易日历不足 %d 天" % UPDATE_CHECK_SESSIONS)
     if short:
         stale = True
-        print("[%s] 警告：%s 日线不全（%s）。请在「数据管理」补充沪深A股日线；今天只做 ST、止损、止盈检查，不调仓"
-              % (STRATEGY_NAME, signal_day, "，".join("%s 股票池 %d 只、有 %s 日线的 %d 只" % (ex, n, signal_day, k)
-                                                     for ex, n, k in short)))
+        print("[%s] 警告：日线缺失 %s，暂停排名、调仓和补仓，保留风险检查" % (STRATEGY_NAME, "，".join(short)))
+    if stale:
+        return {}, signal_day, True
     factors = compute_factor_table(bars, signal_day)
     names = dict((c, ContextInfo.get_stock_name(c)) for c in factors)
     factors = dict((c, f) for c, f in factors.items() if not is_st_name(names[c]))
@@ -1369,7 +1522,7 @@ def signal_for(ContextInfo, today, record=False):
         scores = two_stage_scores(scores, factors)
         print("[%s] 两段式选股：现行得分前 %d%%、成交额 >= %.0f 万的股票里按非流动性选" % (
             STRATEGY_NAME, int(POOL_KEEP * 100), POOL_MIN_AMOUNT / 1e4))
-    if record and not stale:
+    if record:
         try:
             emit_scores(today, signal_day, factors, base, scores)
         except Exception as exc:
@@ -1407,6 +1560,167 @@ def get_capital():
     return min(value + available, MAX_CAPITAL), available
 
 
+def performance_key():
+    return STRATEGY_NAME + "_performance_v1_" + ACCOUNT
+
+
+def performance_base(last):
+    day, value, _, volumes = last
+    return dict(start=day, day=day, capital=MAX_CAPITAL, pnl=0.0, last_pnl=None,
+                high=0.0, worst=0.0, value=round(value, 2), volumes=volumes)
+
+
+def advance_performance(book, last, pnl):
+    """独立账本，金额按分累加，收益相对期初预算。只在已核对的收盘点更新峰值。"""
+    day, value, _, volumes = last
+    if day <= book["day"] or not math.isfinite(pnl):
+        raise ValueError("收益日期或金额异常")
+    total = round(book["pnl"] + round(pnl, 2), 2)
+    gain = total / book["capital"]
+    high = max(book["high"], gain)
+    worst = min(book["worst"], (gain - high) / (1 + high))
+    return dict(book, day=day, pnl=total, last_pnl=round(pnl, 2), high=high, worst=worst,
+                value=round(value, 2), volumes=volumes)
+
+
+def performance_matches(book, last):
+    if not book or not last:
+        return False
+    day, value, _, volumes = last
+    return (book["day"] == day and book["start"] <= day and book["capital"] == MAX_CAPITAL
+            and book["volumes"] == volumes and abs(book["value"] - value) < 0.01
+            and all(math.isfinite(book[k]) for k in ("pnl", "high", "worst"))
+            and book["high"] >= max(0, book["pnl"] / MAX_CAPITAL) - 1e-10
+            and book["worst"] <= 0)
+
+
+def restore_performance():
+    """收益统计读写不影响风控及下单。换版后若正好跨一个断点，可用已核对的成交补齐。"""
+    try:
+        text, err, _ = get_py_key(performance_key())
+        if err:
+            raise ValueError("收益记录暂不可读")
+        book = json.loads(text) if text else None
+        seed = PERF_HISTORY if PERF_HISTORY and PERF_HISTORY["account"] == ACCOUNT else None
+        if seed and (not book or book["day"] < seed["day"] <= g.dd_day):
+            book = seed["book"]
+        if book and book["day"] < g.dd_day and book["capital"] == MAX_CAPITAL:
+            raw, err, _ = get_py_key(checkpoint_key(g.dd_day))
+            if raw and not err:
+                anchor, volumes, deals, _ = json.loads(raw)
+                if (anchor == book["day"] and volumes == g.dd_last[3]
+                        and volumes_match(book["volumes"], deals, volumes)):
+                    pnl = g.dd_last[1] - book["value"] + deals_net_cash(deals)
+                    if abs(pnl) <= MAX_CAPITAL * DD_MAX_DAY_MOVE:
+                        book = advance_performance(book, g.dd_last, pnl)
+        if performance_matches(book, g.dd_last):
+            g.perf = book
+            return
+        print("[%s] 缺少匹配的历史盈亏账本，按 %s 收盘重新建立金额基准，原风控净值保留"
+              % (STRATEGY_NAME, g.dd_day))
+    except Exception as exc:
+        print("[%s] 收益账本读取异常，历史金额待核 %s" % (STRATEGY_NAME, type(exc).__name__))
+        return
+    g.perf = performance_base(g.dd_last)
+
+
+def record_performance(last, rate):
+    try:
+        if not g.dd_last:
+            g.perf = performance_base(last)
+        else:
+            book = getattr(g, "perf", None)
+            if not performance_matches(book, g.dd_last):
+                if book is None:
+                    restore_performance()
+                    book = g.perf
+                if not performance_matches(book, g.dd_last):
+                    raise ValueError("收益基准不匹配")
+            g.perf = advance_performance(book, last, rate * g.dd_last[2])
+        g.perf_dirty = True
+    except Exception as exc:
+        g.perf, g.perf_dirty = None, False
+        print("[%s] 统计未更新，累计盈亏待核 %s" % (STRATEGY_NAME, type(exc).__name__))
+
+
+def save_performance():
+    try:
+        if not performance_matches(g.perf, g.dd_last):
+            raise ValueError("收盘点不匹配")
+        payload = json.dumps(g.perf, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        if not checked_write(performance_key(), payload):
+            raise ValueError("收益账本未确认")
+        g.perf_dirty = False
+    except Exception as exc:
+        print("[%s] 收益统计未保存，将重试 %s" % (STRATEGY_NAME, type(exc).__name__))
+
+
+def intraday_pnl(now, days):
+    today = now.strftime("%Y%m%d")
+    prev = [d for d in days if d < today]
+    if (today not in days or not prev or prev[-1] != g.dd_day or now.strftime("%H%M") < "0930"
+            or not account_ready(today)):
+        return None
+    positions = own_positions()
+    volumes = {c: p.m_nVolume for c, p in positions}
+    deals = today_deals(today)
+    if (len(volumes) != len(positions) or not volumes_match(g.dd_last[3], deals, volumes)
+            or any(not math.isfinite(p.m_dMarketValue) or p.m_dMarketValue <= 0 for _, p in positions)):
+        return None
+    pnl = sum(p.m_dMarketValue for _, p in positions) + deals_net_cash(deals) - g.dd_last[1]
+    if not math.isfinite(pnl) or abs(pnl) > g.dd_last[2] * DD_MAX_DAY_MOVE:
+        return None
+    return round(pnl, 2)
+
+
+def print_performance(now, days, label, live):
+    """打印已结算的收益和独立盘中估算，绝不把盘中数写回账本。"""
+    try:
+        prefix = "[%s] 绩效%s" % (STRATEGY_NAME, label)
+        if not g.dd_loaded or not g.dd_last:
+            print("%s 尚无可核对的收盘基准，收益待核" % prefix)
+            return
+        today = now.strftime("%Y%m%d")
+        book = getattr(g, "perf", None)
+        if not performance_matches(book, g.dd_last):
+            book = None
+        base = PERF_HISTORY if PERF_HISTORY and PERF_HISTORY["account"] == ACCOUNT else None
+        nav = g.dd_index
+        asof = g.dd_day + "收盘"
+        delta = 0.0
+        daily = book["last_pnl"] if book and g.dd_day == today else None
+        if live and g.dd_day < today:
+            try:
+                daily = intraday_pnl(now, days)
+            except Exception as exc:
+                print("%s 盘中回报待核 %s，保留收盘统计" % (prefix, type(exc).__name__))
+            if daily is not None:
+                delta = daily
+                nav *= 1 + daily / g.dd_last[2]
+                asof = now.strftime("%Y%m%d %H:%M:%S") + "盘中估算"
+        print("%s 截至%s，当日盈亏 %s" %
+              (prefix, asof, "%+.2f 元" % daily if daily is not None else "待核（无当日有效估值）"))
+        print("%s 策略净值 %.6f，累计收益率 %+.3f%%，风控当前回撤 %.3f%%" %
+              (prefix, nav, (nav - 1) * 100, min(0, nav / g.dd_peak - 1) * 100))
+        print("%s 风控收盘高点 %.6f，对应收益率 %+.3f%%（清仓期结束后重置）" %
+              (prefix, g.dd_peak, (g.dd_peak - 1) * 100))
+        if book:
+            if daily is None and book["last_pnl"] is not None and book["day"] < today:
+                print("%s 最近已核对日 %s 盈亏 %+.2f 元" % (prefix, book["day"], book["last_pnl"]))
+            total = book["pnl"] + delta
+            print("%s 自%s收盘，累计盈亏 %+.2f 元，累计收益率 %+.3f%%（基准 %.0f 元）" %
+                  (prefix, book["start"], total, total / book["capital"] * 100, book["capital"]))
+            print("%s 自%s至%s收盘，历史最高收益率 %+.3f%%，历史最大回撤 %.3f%%" %
+                  (prefix, book["start"], book["day"], 100 * book["high"], 100 * book["worst"]))
+            if base and book["start"] == base["book"]["start"] and base.get("bridge"):
+                print("%s 估算自%s起（含首日）累计收益率 %+.3f%%，净值记录始于%s收盘，早期费用估算" %
+                      (prefix, base["from_day"], (base["bridge"] * nav - 1) * 100, base["nav_day"]))
+        else:
+            print("%s 累计盈亏、历史最高收益率及最大回撤待核" % prefix)
+    except Exception as exc:
+        print("[%s] 绩效%s 估值待核 %s" % (STRATEGY_NAME, label, type(exc).__name__))
+
+
 def load_dd_state():
     """
     读回 QMT 服务器上存的组合回撤状态，读成功一次就不再读
@@ -1423,6 +1737,7 @@ def load_dd_state():
         print("[%s] 警告：读 QMT 里存的组合回撤状态失败（%s），稍后再试" % (STRATEGY_NAME, errmsg or errid))
         return
     g.dd_loaded = True
+    g.perf, g.perf_dirty = None, False
     state = decode_dd_state(text) if text else None
     if text and not state:
         g.dd_loaded = False
@@ -1436,6 +1751,7 @@ def load_dd_state():
         return
     g.dd_index, g.dd_peak, g.dd_fire_day, g.dd_last = state
     g.dd_day, g.dd_empty_wait, g.dd_state_known = g.dd_last[0], "", True
+    restore_performance()
     print("[%s] 接着 %s 收盘的组合回撤算：净值 %.4f，最高 %.4f，回撤 %.2f%%%s"
           % (STRATEGY_NAME, g.dd_day, g.dd_index, g.dd_peak, (g.dd_index / g.dd_peak - 1) * 100,
              "，清仓触发日 %s" % g.dd_fire_day if g.dd_fire_day else ""))
@@ -1457,6 +1773,8 @@ def save_dd_state():
     except Exception as e:
         return "警告：状态没存上（%s: %s），重启会丢" % (type(e).__name__, e)
     g.dd_dirty = False
+    if getattr(g, "perf_dirty", False):
+        save_performance()
     return "状态已存"
 
 
@@ -1609,11 +1927,13 @@ def recover_gap(ctx, today, days):
     if not volumes_match(before, today_deals(today), current):
         return False
     for d, rate, last in recovered:
+        record_performance(last, rate)
         g.dd_index, g.dd_peak, g.dd_fire_day = update_drawdown(
             g.dd_index, g.dd_peak, g.dd_fire_day, d, rate, halt_elapsed(days,d,g.dd_fire_day))
         g.dd_day, g.dd_last = d, last
         print("[%s] 恢复净值 %s %+.4f%% %.6f" % (STRATEGY_NAME,d,rate*100,g.dd_index))
     save_dd_state()
+    print_performance(_dt.datetime.now(), days, "断点恢复", False)
     return not g.dd_dirty
 
 
@@ -1678,17 +1998,19 @@ def drawdown_close(ContextInfo, now):
         if not math.isfinite(rate) or abs(rate) > DD_MAX_DAY_MOVE:
             print("[%s] 净值待核：日收益异常" % STRATEGY_NAME)
             return
+    last = (today, value, max(capital, value), volumes)
+    record_performance(last, rate)
     g.dd_day = today
     was_halted = g.dd_fire_day
     g.dd_index, g.dd_peak, g.dd_fire_day = update_drawdown(g.dd_index, g.dd_peak, g.dd_fire_day, today, rate,
                                                            halt_elapsed(days, today, g.dd_fire_day))
     # 缩减预算不会自动卖出旧仓。过渡期分母至少覆盖仍在管理的股票市值，
     # 不能把 20 万旧仓的盈亏当成只投入 5 万的收益率。
-    capital = max(capital, value)
-    g.dd_last = (today, value, capital, volumes)
+    g.dd_last = last
     drawdown = g.dd_index / g.dd_peak - 1
     print("[%s] 组合净值 %s：今天 %+.2f%%，净值 %.4f，最高 %.4f，回撤 %.2f%%（清仓线 %.0f%%）%s，%s"
           % (STRATEGY_NAME, today, rate * 100, g.dd_index, g.dd_peak, drawdown * 100, DD_LIMIT * 100, note, save_dd_state()))
+    print_performance(now, days, "收盘", False)
     if g.dd_fire_day == today:
         print("[%s] 警告：组合回撤 %.2f%%，触发清仓：下一个交易日 %s:%s 全部卖出，之后空仓 %d 个交易日"
               % (STRATEGY_NAME, drawdown * 100, CHECK_TIME[:2], CHECK_TIME[2:], DD_COOLDOWN_DAYS))
@@ -1757,11 +2079,24 @@ def evening_preview(ContextInfo, day):
     g.preview_day = day
     after = (_dt.datetime.strptime(day, "%Y%m%d") + _dt.timedelta(days=1)).strftime("%Y%m%d")
     result = signal_for(ContextInfo, after)
-    if not result:
+    if not result or result[2]:
         return
     nxt = rebalance_after(trading_days(ContextInfo), day)
     title = "下次调仓 %s（%s 之后第 %d 个交易日）预览" % (nxt[1], day, nxt[0]) if nxt else "调仓预览"
     preview_rebalance(ContextInfo, result[0], result[1], title, drop_limit(nxt[1] if nxt else ""))
+
+
+def decision_event(code, action, reason, quantity=0, limit=0, last=0):
+    """只记录决策。ASCII 校验帧避免中文日志截断，记录失败不干扰交易。"""
+    try:
+        rank = (getattr(g, "ranks", None) or {}).get(code)
+        fields = (STRATEGY_NAME, _dt.datetime.now().strftime("%Y%m%d%H%M%S%f"),
+                  getattr(g, "signal_day", "") or "-", code, action,
+                  str(reason).encode("utf8").hex(), str(rank + 1 if rank is not None else 0),
+                  str(quantity), "%.2f" % limit, "%.2f" % last)
+        print("DA1|" + score_frame("|".join(fields))[4:])
+    except Exception:
+        print("[ashare20w] AUDIT_WRITE_FAILED")
 
 
 def order(ContextInfo, code, side, volume, price, reason, last=0.0, retry=False):
@@ -1771,7 +2106,9 @@ def order(ContextInfo, code, side, volume, price, reason, last=0.0, retry=False)
                                                  "【空跑未下单】" if DRY_RUN else ""))
     if DRY_RUN:
         return
+    decision_event(code, "BUY" if side == "买" else "SELL", reason, volume, price, last)
     if not prepare_order(code, side, volume, price, retry):
+        decision_event(code, "BLOCK", "下单检查未通过", volume, price, last)
         print("[%s] %s 下单检查未通过" % (STRATEGY_NAME, code))
         return False
     op = 23 if side == "买" else 24
@@ -1817,6 +2154,7 @@ def daily_check(ContextInfo, today, risk_only=False):
         _, can_sell, _ = holdings[code]
         price, traded, _, down, _, bid = q[code]
         if can_sell <= 0 or not traded or not price or (down and price <= down + 0.001):
+            decision_event(code, "WAIT", reason + "/" + ("不可卖" if can_sell <= 0 else "行情无效" if not traded or not price else "跌停"), can_sell, 0, price or 0)
             g.pending_exit[code] = reason              # 跌停、停牌、T+1：明天再卖
             continue
         if order(ContextInfo, code, "卖", can_sell, sell_limit(price, bid, down), reason, price) is False:
@@ -1825,6 +2163,9 @@ def daily_check(ContextInfo, today, risk_only=False):
         if reason in ("止损", "止盈"):
             g.exited[code] = today
 
+    for code in holdings:
+        if code not in sells:
+            decision_event(code, "HOLD", "本轮未安排卖出", 0, 0, q[code][0] or 0)
     g.sell_sent_at = _dt.datetime.now() if g.planned_sells else None   # 跌停、停牌的没发单，不用等，也不算"没报到账户"
     if risk_only:
         g.phase, g.refill_limit, g.rebalance_today = "bought", 0, False
@@ -1922,14 +2263,17 @@ def try_buy(ContextInfo):
         if bought >= need:
             break
         if is_st_name(ContextInfo.get_stock_name(code)):
+            decision_event(code, "SKIP", "ST")
             continue
         price, traded, up, _, ask, _ = q[code]
         if not traded or not price or (up and price >= up - 0.001):
+            decision_event(code, "SKIP", "行情无效" if not traded or not price else "涨停", 0, 0, price or 0)
             continue
         limit_price = buy_limit(price, ask, up)
         budget = min(value, available, remaining)
         volume = buy_volume(limit_price, budget)
         if not volume:
+            decision_event(code, "SKIP", "预算不足 %.2f" % budget, 0, limit_price, price)
             continue
         if order(ContextInfo, code, "买", volume, limit_price, "补仓", price) is False:
             break

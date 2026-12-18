@@ -93,6 +93,12 @@ def make_new_stock(repair=None):
     if 'ACCOUNT = ""' not in text or 'MAX_CAPITAL = 200000.0' not in text:
         raise ValueError("NEW 参数生成失败")
     stem = "new_stock_20w"
+    history_path = HERE.parents[3] / "qmt_archive" / "data" / "new_performance.json"
+    if history_path.is_file():
+        history = json.loads(history_path.read_text(encoding="utf8"))
+        if history["account"] != (repair["account"] if repair else local_account()):
+            raise ValueError("NEW 收益记录与本机账号不一致")
+        text = text.replace("PERF_HISTORY = None", "PERF_HISTORY = " + repr(history), 1)
     if repair:
         text = text.replace("DD_REPAIR = None", "DD_REPAIR = " + repr(repair), 1)
         stem += "_restore"

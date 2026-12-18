@@ -128,6 +128,93 @@ def test_account_block(feed, field, value):
     assert not q.order(feed.ctx, "600000.SH", "买", 500, 5.05, "测试")
 
 
+def test_startup_stats_use_matched_intraday_pnl_without_saving(feed, capsys):
+    last = ("20261214", 5000, 50000, {"600000.SH": 500})
+    q.g.dd_day, q.g.dd_last = last[0], last
+    q.g.perf = q.performance_base(last)
+    feed.position = [NS(m_strInstrumentID="600000", m_strExchangeID="SH",
+                        m_nVolume=500, m_dMarketValue=5250)]
+    days = q.trading_days(feed.ctx)
+    q.print_performance(feed.now, days, "启动", True)
+    out = capsys.readouterr().out
+    assert "当日盈亏 +250.00 元" in out and "累计盈亏 +250.00 元" in out
+    assert "累计收益率 +0.500%" in out and "历史最高收益率 +0.000%" in out
+    assert not feed.store and not feed.sent and q.g.perf == q.performance_base(last)
+    feed.position[0].m_nVolume = 600
+    q.print_performance(feed.now, days, "启动", True)
+    assert "当日盈亏 待核" in capsys.readouterr().out
+
+
+def test_ledger_maximum_survives_risk_reset_and_restart(feed, capsys):
+    previous = ("20261210", 10000, 50000, {})
+    q.g.dd_last = previous
+    q.g.perf = q.performance_base(previous)
+    for day, rate in [("20261211", 0.10), ("20261214", -0.05), ("20261215", 0.02)]:
+        last = (day, 10000, 50000, {})
+        q.record_performance(last, rate)
+        q.g.dd_last, q.g.dd_day = last, day
+    q.g.dd_index = q.g.dd_peak = 1.02
+    q.save_dd_state()
+    q.g.dd_loaded = False
+    q.g.perf = None
+    q.load_dd_state()
+    q.print_performance(feed.now, q.trading_days(feed.ctx), "启动", True)
+    out = capsys.readouterr().out
+    assert "历史最高收益率 +10.000%" in out and "历史最大回撤 -4.545%" in out
+    assert "累计盈亏 +3500.00 元" in out and "当日盈亏 +1000.00 元" in out
+    assert q.g.perf["pnl"] == 3500
+    q.drawdown_close(feed.ctx, feed.now.replace(hour=15, minute=12))
+    assert q.g.perf["pnl"] == 3500
+
+
+def test_restore_archive_requires_matching_holdings_and_account(feed, monkeypatch):
+    last = ("20261214", 500, 50000, {"600000.SH": 100})
+    seed = dict(day=last[0], account=q.ACCOUNT, book=dict(q.performance_base(last),
+                start="20261203", pnl=120, high=0.02, last_pnl=20))
+    monkeypatch.setattr(q, "PERF_HISTORY", seed)
+    q.g.dd_last, q.g.dd_day = last, last[0]
+    q.restore_performance()
+    assert q.g.perf["pnl"] == 120
+    q.g.dd_last = (last[0], 500, 50000, {"600001.SH": 100})
+    q.restore_performance()
+    assert q.g.perf["start"] == last[0]
+    q.g.dd_last = last
+    seed["account"] = "other"
+    q.restore_performance()
+    assert q.g.perf["start"] == last[0]
+
+
+def test_performance_replays_one_checked_close_only_once(feed):
+    import json
+    prev = ("20261211", 4000, 50000, {"600000.SH": 500})
+    base = q.performance_base(prev)
+    feed.store[q.performance_key()] = json.dumps(base)
+    feed.store[q.checkpoint_key("20261214")] = json.dumps(
+        [prev[0], prev[3], [], 50000]
+    )
+    q.g.dd_last = ("20261214", 4123, 50000, prev[3])
+    q.g.dd_day = "20261214"
+    for _ in range(2):
+        q.restore_performance()
+        assert q.g.perf["pnl"] == 123
+        assert q.g.perf["start"] == "20261211"
+        assert q.g.perf["high"] == pytest.approx(123 / 50000)
+
+
+def test_stats_write_failure_cannot_block_strategy_state(feed, monkeypatch):
+    q.g.dd_last = ("20261215", 0, 50000, {})
+    q.g.perf = q.performance_base(q.g.dd_last)
+    q.g.perf_dirty = True
+    save = q.save_py_key
+    monkeypatch.setattr(q, "save_py_key", lambda k, v: (1, "err") if k == q.performance_key() else save(k, v))
+    q.save_dd_state()
+    assert q.g.perf_dirty and not q.g.dd_dirty
+    assert q.decode_dd_state(feed.store[q.DD_STATE_KEY])[3][0] == "20261215"
+    monkeypatch.setattr(q, "save_py_key", save)
+    q.save_performance()
+    assert not q.g.perf_dirty
+
+
 def test_one_retry_across_restart_and_partial_fill(feed):
     assert q.order(feed.ctx, "600000.SH", "买", 500, 5.05, "测试")
     old = row()
@@ -191,6 +278,121 @@ def test_late_risk_only(feed, hm):
     q.handlebar(feed.ctx)
     assert [a[0] for a in feed.sent] == [24]
     assert not q.g.rebalance_today and q.g.refill_limit == 0
+
+
+@pytest.fixture
+def scheduled_open(feed, monkeypatch):
+    # 真实调仓锚点到 12 月 18 日共 30 个工作日，柜台回报仅在本进程构造。
+    days = [(dt.date(2026, 11, 6) + dt.timedelta(days=i)) for i in range(43)]
+    cal = [d.strftime("%Y%m%d") for d in days if d.weekday() < 5]
+    assert q.is_rebalance_day(cal, "20261218")
+    feed.ctx.get_trading_dates = lambda *a: cal
+    feed.now = dt.datetime(2026, 12, 18, 10, 20)
+    feed.account[0].m_strTradingDate = "20261218"
+    feed.position = [NS(m_strInstrumentID="600000", m_strExchangeID="SH", m_nVolume=500,
+                        m_nCanUseVolume=500, m_dOpenPrice=5, m_dMarketValue=2500)]
+    feed.ctx.get_stock_list_in_sector = lambda *a: ["600000.SH", "000001.SZ"]
+    feed.good = True
+    feed.downloads = []
+    def score(ctx, today, record=False):
+        if not feed.good:
+            return {}, "20261214", True
+        return {"600000.SH": 20, "000001.SZ": 0}, "20261217", False
+    monkeypatch.setattr(q, "signal_for", score)
+    monkeypatch.setattr(q, "download_history_data", lambda *a: feed.downloads.append(a), raising=False)
+    q.new_day(feed.ctx, "20261218")
+    return feed
+
+
+@pytest.mark.parametrize("hour,minute", [(9, 31), (10, 0), (11, 29), (13, 0), (14, 51)])
+def test_scheduled_open_sells_then_buys_once(scheduled_open, hour, minute):
+    f = scheduled_open
+    f.now = f.now.replace(hour=hour, minute=minute)
+    q.handlebar(f.ctx)
+    assert [(a[0], a[3]) for a in f.sent] == [(24, "600000.SH")]
+    assert not f.downloads
+    sell = row(55, 100)
+    sell.m_nOffsetFlag = 49
+    sell.m_strInsertDate = sell.m_strTradeDate = "20261218"
+    f.order = [sell]
+    f.deal = [sell]
+    q.handlebar(f.ctx)
+    assert len(f.sent) == 1
+    sell.m_nOrderStatus = 56
+    sell.m_nVolume = sell.m_nVolumeTraded = 500
+    f.position = []
+    q.handlebar(f.ctx)
+    f.now += dt.timedelta(seconds=q.CASH_SETTLE_SECONDS + 1)
+    q.handlebar(f.ctx)
+    q.handlebar(f.ctx)
+    assert [(a[0], a[3]) for a in f.sent] == [(24, "600000.SH"), (23, "000001.SZ")]
+    q.new_day(f.ctx, "20261218")
+    q.handlebar(f.ctx)
+    assert len(f.sent) == 2, "重启时在途买单不能重报"
+
+
+@pytest.mark.parametrize("hour,minute", [(9, 25), (11, 30), (12, 55), (14, 57), (15, 1)])
+def test_startup_waits_for_session(scheduled_open, hour, minute):
+    f = scheduled_open
+    f.now = f.now.replace(hour=hour, minute=minute)
+    q.handlebar(f.ctx)
+    assert not f.sent
+    if hour < 14:
+        f.now = f.now.replace(hour=13, minute=0)
+        q.handlebar(f.ctx)
+        assert [a[0] for a in f.sent] == [24]
+
+
+def test_scheduled_missing_history_rechecks_before_orders(scheduled_open, monkeypatch):
+    f = scheduled_open
+    f.good = False
+    monkeypatch.setattr(q, "STARTUP_HISTORY_BATCH", 1)
+    q.handlebar(f.ctx)
+    assert not f.sent and q.g.phase == "history"
+    q.handlebar(f.ctx)
+    assert len(f.downloads) == 1 and not f.sent
+    f.good = True
+    q.handlebar(f.ctx)
+    assert len(f.downloads) == 2 and not f.sent
+    assert all(a[3] == "20261217235959" for a in f.downloads)
+    f.account[0].m_strStatus = "未登录"
+    q.handlebar(f.ctx)
+    assert not f.sent
+    f.account[0].m_strStatus = "登录成功"
+    q.handlebar(f.ctx)
+    assert [a[0] for a in f.sent] == [24]
+
+
+def test_scheduled_stale_after_repair_stays_blocked(scheduled_open):
+    f = scheduled_open
+    f.good = False
+    for _ in range(4):
+        q.handlebar(f.ctx)
+    assert not f.sent and len(f.downloads) == 2
+    assert q.g.phase == "history"
+    f.now += dt.timedelta(minutes=q.UPDATE_RETRY_MINUTES)
+    q.handlebar(f.ctx)
+    assert not f.sent and len(f.downloads) == 4
+
+
+def test_startup_checks_risk_before_repair(scheduled_open):
+    f = scheduled_open
+    f.good = False
+    f.position[0].m_dOpenPrice = 10
+    q.handlebar(f.ctx)
+    q.handlebar(f.ctx)
+    assert [a[0] for a in f.sent] == [24] and not f.downloads
+    assert not q.g.rebalance_today
+
+
+def test_scheduled_restart_unmatched_broker_order(scheduled_open):
+    f = scheduled_open
+    o = row(50)
+    o.m_strInsertDate = "20261218"
+    f.order = [o]
+    q.handlebar(f.ctx)
+    q.handlebar(f.ctx)
+    assert not f.sent and not q.g.rebalance_today
 
 
 def test_recover_single_missed_close(feed):

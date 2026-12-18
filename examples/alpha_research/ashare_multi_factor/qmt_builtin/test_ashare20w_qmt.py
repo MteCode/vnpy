@@ -189,11 +189,15 @@ def test_bars_target_day() -> None:
 
 
 class _Bars:
-    def __init__(self, day: str) -> None:
-        self.index = [day]
+    def __init__(self, *days: str) -> None:
+        self.index = list(days)
 
     def __len__(self) -> int:
-        return 1
+        return len(self.index)
+
+    def __getitem__(self, field):
+        assert field in ("close", "volume")
+        return [1.0] * len(self.index)
 
 
 def test_update_bars_after_close_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,7 +222,7 @@ def test_update_bars_after_close_and_retry(monkeypatch: pytest.MonkeyPatch) -> N
             return codes
 
         def get_market_data_ex(self, fields, stock_codes, **kwargs):
-            return dict((c, _Bars(local[c])) for c in stock_codes)
+            return {c: _Bars(*(d for d in self.get_trading_dates() if d <= local[c])) for c in stock_codes}
 
     clock = {"now": dt.datetime(2026, 11, 3, 14, 0)}
 
@@ -284,6 +288,105 @@ def test_update_bars_gives_up_after_max_tries(monkeypatch: pytest.MonkeyPatch) -
         clock["now"] = dt.datetime(2026, 11, 3, 15, 40) + dt.timedelta(minutes=11 * i)
         q.update_bars(Ctx())
     assert len(downloads) == q.UPDATE_MAX_TRIES
+
+
+@pytest.fixture
+def daily_cache(monkeypatch):
+    import datetime as dt
+    from types import SimpleNamespace as NS
+
+    clock = NS(now=dt.datetime(2026, 12, 17, 15, 36))
+    days = ["20261211", "20261214", "20261215", "20261216", "20261217", "20261218"]
+    codes = ["600000.SH", "000001.SZ"]
+    frames = {c: _Bars(*days[:-1]) for c in codes}
+    requests, previews = [], []
+
+    def read(fields, stocks, **kwargs):
+        assert not kwargs["fill_data"] and not kwargs["subscribe"]
+        assert kwargs["count"] == 5 and kwargs["end_time"] == "20261217235959"
+        return frames
+
+    ctx = NS(get_stock_list_in_sector=lambda sector: codes, get_market_data_ex=read,
+             get_trading_dates=lambda *a: days)
+    monkeypatch.setattr(q, "g", NS(bars_target=None, bars_day=""))
+    monkeypatch.setattr(q, "_dt", NS(datetime=NS(now=lambda: clock.now), timedelta=dt.timedelta))
+    monkeypatch.setattr(q, "download_history_data", lambda *a: requests.append(a), raising=False)
+    monkeypatch.setattr(q, "evening_preview", lambda ctx, day: previews.append(day))
+    return NS(clock=clock, days=days, codes=codes, frames=frames, ctx=ctx, requests=requests,
+              previews=previews, run=lambda: q.refresh_daily_history(ctx, clock.now, days))
+
+
+def test_forced_close_then_independent_morning_check(daily_cache, monkeypatch):
+    f = daily_cache
+    f.run()
+    f.run()
+    assert f.requests == [(c, "1d", "20261202", "") for c in f.codes]
+    assert f.previews == ["20261217"]
+    f.clock.now = f.clock.now.replace(day=18, hour=7, minute=59)
+    f.run()
+    assert len(f.requests) == 2
+    # 前晚和凌晨读到的当天缓存失效，跨日后实际历史只到 14 日。
+    for code in f.codes:
+        f.frames[code] = _Bars("20261211", "20261214")
+
+    def download(code, *args):
+        f.requests.append((code, *args))
+        f.frames[code] = _Bars(*f.days[:-1])
+
+    monkeypatch.setattr(q, "download_history_data", download)
+    f.clock.now = f.clock.now.replace(hour=8, minute=0)
+    f.run()
+    assert len(f.requests) == 4 and q.g.bars_day == "20261217"
+    assert f.previews == ["20261217"]
+
+
+def test_middle_gap_blocks_completion_and_scoring(daily_cache, monkeypatch, capsys):
+    f = daily_cache
+    f.frames["000001.SZ"] = _Bars("20261211", "20261214", "20261217")
+    f.run()
+    assert not q.g.bars_day and not f.previews
+    bars = {c: {"dates": df.index, "close": df["close"]} for c, df in f.frames.items()}
+    monkeypatch.setattr(q, "load_daily_bars", lambda *a: bars)
+    monkeypatch.setattr(q, "compute_factor_table", lambda *a: pytest.fail("缺日线不能打分"))
+    assert q.signal_for(f.ctx, "20261218", record=True) == ({}, "20261217", True)
+    output = capsys.readouterr().out
+    assert "20261215 SZ 0/1" in output and "20261216 SZ 0/1" in output
+
+
+def test_cache_cannot_mask_api_failure(daily_cache, monkeypatch):
+    def fail(code, *args):
+        if code.endswith(".SH"):
+            raise RuntimeError("timeout")
+        return False
+
+    monkeypatch.setattr(q, "download_history_data", fail)
+    daily_cache.run()
+    assert not q.g.bars_day and not daily_cache.previews
+
+
+def test_zero_volume_and_duplicate_dates_cannot_fill_gap(daily_cache):
+    f = daily_cache
+    import pandas as pd
+
+    f.frames["600000.SH"] = pd.DataFrame(
+        {"close": [1]*5, "volume": [1, 1, 0, 1, 1]},
+        index=["20261211", "20261214", "20261215", "20261217", "20261217"])
+    assert q.bars_shortfall(f.ctx, f.codes, f.days[:-1]) == ["20261215 SH 0/1", "20261216 SH 0/1"]
+
+
+def test_early_download_stops_at_cutoff(daily_cache, monkeypatch):
+    f = daily_cache
+    f.clock.now = f.clock.now.replace(day=18, hour=8, minute=29)
+    f.frames.clear()
+
+    def slow_download(*args):
+        f.requests.append(args)
+        f.clock.now = f.clock.now.replace(minute=30)
+
+    monkeypatch.setattr(q, "download_history_data", slow_download)
+    f.run()
+    f.run()
+    assert len(f.requests) == 1 and not q.g.bars_day
 
 
 def test_copies_default_to_live_trading() -> None:

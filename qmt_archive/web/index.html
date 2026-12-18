@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>衡序量化 · 策略监控</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><img src="/mark.svg" width="36" alt="" />衡序量化</div>
+      <nav></nav>
+      <div class="foot">
+        <div><i class="dot"></i>本机只读服务</div>
+        <small>NEW–QMT　股票 · 1162</small>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div id="crumb"></div>
+        <div class="tools">
+          <span id="clock"></span><button id="auto">自动刷新 · 15 秒</button
+          ><button id="refresh" aria-label="立即刷新" title="立即刷新"></button>
+        </div>
+      </header>
+      <div id="error" role="alert" hidden></div>
+      <div id="view"><section>正在连接本机数据…</section></div>
+    </main>
+    <dialog>
+      <form method="dialog">
+        <button title="关闭" aria-label="关闭">×</button>
+      </form>
+      <article></article>
+    </dialog>
+  </body>
+</html>
